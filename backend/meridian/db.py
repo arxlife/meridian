@@ -1,0 +1,878 @@
+"""SQLite persistence layer for Meridian with WAL mode and thread safety."""
+
+from __future__ import annotations
+
+import json
+import sqlite3
+import threading
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any, Optional
+
+from meridian.models import (
+    AIResponse,
+    AssetClass,
+    Fill,
+    NewsItem,
+    Order,
+    OrderSide,
+    OrderStatus,
+    OrderType,
+    Position,
+    StrategySignal,
+)
+
+
+def utc_now_iso() -> str:
+    return datetime.now(timezone.utc).isoformat()
+
+
+class Database:
+    """Thread-safe SQLite store with WAL mode."""
+
+    def __init__(self, db_path: str | Path) -> None:
+        self.db_path = Path(db_path)
+        self.db_path.parent.mkdir(parents=True, exist_ok=True)
+        self._lock = threading.RLock()
+        self._conn = sqlite3.connect(str(self.db_path), check_same_thread=False)
+        self._conn.row_factory = sqlite3.Row
+        with self._lock:
+            self._conn.execute("PRAGMA journal_mode=WAL;")
+            self._conn.execute("PRAGMA busy_timeout=5000;")
+            self._conn.execute("PRAGMA foreign_keys=ON;")
+            self._init_schema()
+
+    def _init_schema(self) -> None:
+        self._conn.executescript(
+            """
+            CREATE TABLE IF NOT EXISTS engine_state (
+                key TEXT PRIMARY KEY,
+                value_json TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS orders (
+                order_id TEXT PRIMARY KEY,
+                client_order_id TEXT,
+                broker TEXT NOT NULL,
+                symbol TEXT NOT NULL,
+                asset_class TEXT NOT NULL,
+                side TEXT NOT NULL,
+                order_type TEXT NOT NULL,
+                qty REAL NOT NULL,
+                filled_qty REAL NOT NULL,
+                limit_price REAL,
+                stop_price REAL,
+                avg_fill_price REAL,
+                status TEXT NOT NULL,
+                strategy_id TEXT,
+                stop_loss REAL,
+                take_profit REAL,
+                reason TEXT,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL,
+                meta_json TEXT NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_orders_created_at ON orders(created_at DESC);
+
+            CREATE TABLE IF NOT EXISTS fills (
+                fill_id TEXT PRIMARY KEY,
+                order_id TEXT NOT NULL,
+                broker TEXT NOT NULL,
+                symbol TEXT NOT NULL,
+                side TEXT NOT NULL,
+                qty REAL NOT NULL,
+                price REAL NOT NULL,
+                commission REAL NOT NULL,
+                realized_pnl REAL NOT NULL,
+                timestamp TEXT NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_fills_ts ON fills(timestamp DESC);
+
+            CREATE TABLE IF NOT EXISTS positions (
+                symbol TEXT NOT NULL,
+                broker TEXT NOT NULL,
+                asset_class TEXT NOT NULL,
+                qty REAL NOT NULL,
+                side TEXT NOT NULL,
+                avg_entry_price REAL NOT NULL,
+                market_price REAL NOT NULL,
+                contract_multiplier REAL NOT NULL,
+                unrealized_pnl REAL NOT NULL,
+                realized_pnl REAL NOT NULL,
+                stop_loss REAL,
+                take_profit REAL,
+                initial_risk_per_unit REAL,
+                trailing_atr REAL,
+                high_water_mark REAL,
+                low_water_mark REAL,
+                breakeven_activated INTEGER NOT NULL DEFAULT 0,
+                strategy_id TEXT,
+                opened_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL,
+                PRIMARY KEY (symbol, broker)
+            );
+
+            CREATE TABLE IF NOT EXISTS equity_curve (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                timestamp TEXT NOT NULL,
+                broker TEXT NOT NULL,
+                equity REAL NOT NULL,
+                cash REAL NOT NULL,
+                unrealized_pnl REAL NOT NULL,
+                realized_pnl REAL NOT NULL,
+                drawdown_pct REAL NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS signals (
+                signal_id TEXT PRIMARY KEY,
+                strategy_id TEXT NOT NULL,
+                symbol TEXT NOT NULL,
+                action TEXT NOT NULL,
+                confidence REAL NOT NULL,
+                price REAL NOT NULL,
+                stop_loss REAL,
+                take_profit REAL,
+                reason TEXT NOT NULL,
+                metadata_json TEXT NOT NULL,
+                timestamp TEXT NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_signals_ts ON signals(timestamp DESC);
+
+            CREATE TABLE IF NOT EXISTS strategy_configs (
+                strategy_id TEXT PRIMARY KEY,
+                enabled INTEGER NOT NULL DEFAULT 1,
+                version INTEGER NOT NULL DEFAULT 1,
+                params_json TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS strategy_versions (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                strategy_id TEXT NOT NULL,
+                version INTEGER NOT NULL,
+                params_json TEXT NOT NULL,
+                source TEXT NOT NULL,
+                note TEXT,
+                created_at TEXT NOT NULL,
+                UNIQUE(strategy_id, version)
+            );
+
+            CREATE TABLE IF NOT EXISTS lab_runs (
+                run_id TEXT PRIMARY KEY,
+                strategy_id TEXT NOT NULL,
+                symbol TEXT NOT NULL,
+                result_json TEXT NOT NULL,
+                promoted INTEGER NOT NULL DEFAULT 0,
+                created_at TEXT NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_lab_runs_ts ON lab_runs(created_at DESC);
+
+            CREATE TABLE IF NOT EXISTS news_items (
+                news_id TEXT PRIMARY KEY,
+                headline TEXT NOT NULL,
+                body TEXT NOT NULL,
+                source TEXT NOT NULL,
+                category TEXT NOT NULL,
+                symbols_json TEXT NOT NULL,
+                sentiment_score REAL NOT NULL,
+                sentiment_label TEXT NOT NULL,
+                confidence REAL NOT NULL,
+                published_at TEXT NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_news_published ON news_items(published_at DESC);
+
+            CREATE TABLE IF NOT EXISTS webhook_events (
+                event_id TEXT PRIMARY KEY,
+                alert_id TEXT,
+                payload_hash TEXT NOT NULL,
+                symbol TEXT NOT NULL,
+                action TEXT NOT NULL,
+                status TEXT NOT NULL,
+                order_id TEXT,
+                detail TEXT,
+                payload_json TEXT NOT NULL,
+                received_at TEXT NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_webhook_hash ON webhook_events(payload_hash);
+
+            CREATE TABLE IF NOT EXISTS ai_invocations (
+                invocation_id TEXT PRIMARY KEY,
+                harness_id TEXT NOT NULL,
+                model TEXT NOT NULL,
+                ok INTEGER NOT NULL,
+                prompt TEXT NOT NULL,
+                response_text TEXT NOT NULL,
+                latency_ms REAL NOT NULL,
+                error TEXT,
+                created_at TEXT NOT NULL
+            );
+            """
+        )
+        self._conn.commit()
+
+    def close(self) -> None:
+        with self._lock:
+            self._conn.close()
+
+    # --- Engine State ---
+
+    def set_state(self, key: str, value: Any) -> None:
+        with self._lock:
+            self._conn.execute(
+                """
+                INSERT INTO engine_state (key, value_json, updated_at)
+                VALUES (?, ?, ?)
+                ON CONFLICT(key) DO UPDATE SET
+                    value_json = excluded.value_json,
+                    updated_at = excluded.updated_at
+                """,
+                (key, json.dumps(value), utc_now_iso()),
+            )
+            self._conn.commit()
+
+    def get_state(self, key: str, default: Any = None) -> Any:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT value_json FROM engine_state WHERE key = ?",
+                (key,),
+            ).fetchone()
+            if row is None:
+                return default
+            return json.loads(row["value_json"])
+
+    # --- Orders ---
+
+    def save_order(self, order: Order) -> None:
+        with self._lock:
+            self._conn.execute(
+                """
+                INSERT INTO orders (
+                    order_id, client_order_id, broker, symbol, asset_class, side,
+                    order_type, qty, filled_qty, limit_price, stop_price,
+                    avg_fill_price, status, strategy_id, stop_loss, take_profit,
+                    reason, created_at, updated_at, meta_json
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(order_id) DO UPDATE SET
+                    filled_qty = excluded.filled_qty,
+                    avg_fill_price = excluded.avg_fill_price,
+                    status = excluded.status,
+                    reason = excluded.reason,
+                    updated_at = excluded.updated_at,
+                    meta_json = excluded.meta_json
+                """,
+                (
+                    order.order_id,
+                    order.client_order_id,
+                    order.broker,
+                    order.symbol,
+                    order.asset_class.value,
+                    order.side.value,
+                    order.order_type.value,
+                    order.qty,
+                    order.filled_qty,
+                    order.limit_price,
+                    order.stop_price,
+                    order.avg_fill_price,
+                    order.status.value,
+                    order.strategy_id,
+                    order.stop_loss,
+                    order.take_profit,
+                    order.reason,
+                    order.created_at,
+                    order.updated_at,
+                    json.dumps(order.meta),
+                ),
+            )
+            self._conn.commit()
+
+    def _row_to_order(self, row: sqlite3.Row) -> Order:
+        return Order(
+            order_id=row["order_id"],
+            client_order_id=row["client_order_id"],
+            broker=row["broker"],
+            symbol=row["symbol"],
+            asset_class=AssetClass(row["asset_class"]),
+            side=OrderSide(row["side"]),
+            order_type=OrderType(row["order_type"]),
+            qty=row["qty"],
+            filled_qty=row["filled_qty"],
+            limit_price=row["limit_price"],
+            stop_price=row["stop_price"],
+            avg_fill_price=row["avg_fill_price"],
+            status=OrderStatus(row["status"]),
+            strategy_id=row["strategy_id"],
+            stop_loss=row["stop_loss"],
+            take_profit=row["take_profit"],
+            reason=row["reason"],
+            created_at=row["created_at"],
+            updated_at=row["updated_at"],
+            meta=json.loads(row["meta_json"]),
+        )
+
+    def get_order(self, order_id: str) -> Optional[Order]:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT * FROM orders WHERE order_id = ?",
+                (order_id,),
+            ).fetchone()
+            return self._row_to_order(row) if row else None
+
+    def list_orders(
+        self,
+        broker: Optional[str] = None,
+        status: Optional[str] = None,
+        limit: int = 100,
+    ) -> list[Order]:
+        with self._lock:
+            clauses: list[str] = []
+            params: list[Any] = []
+            if broker:
+                clauses.append("broker = ?")
+                params.append(broker)
+            if status:
+                clauses.append("status = ?")
+                params.append(status)
+            where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+            params.append(limit)
+            rows = self._conn.execute(
+                f"SELECT * FROM orders {where} ORDER BY created_at DESC LIMIT ?",
+                params,
+            ).fetchall()
+            return [self._row_to_order(r) for r in rows]
+
+    # --- Fills ---
+
+    def save_fill(self, fill: Fill) -> None:
+        with self._lock:
+            self._conn.execute(
+                """
+                INSERT OR REPLACE INTO fills (
+                    fill_id, order_id, broker, symbol, side, qty, price,
+                    commission, realized_pnl, timestamp
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    fill.fill_id,
+                    fill.order_id,
+                    fill.broker,
+                    fill.symbol,
+                    fill.side.value,
+                    fill.qty,
+                    fill.price,
+                    fill.commission,
+                    fill.realized_pnl,
+                    fill.timestamp,
+                ),
+            )
+            self._conn.commit()
+
+    def list_fills(self, broker: Optional[str] = None, limit: int = 100) -> list[Fill]:
+        with self._lock:
+            if broker:
+                rows = self._conn.execute(
+                    "SELECT * FROM fills WHERE broker = ? ORDER BY timestamp DESC LIMIT ?",
+                    (broker, limit),
+                ).fetchall()
+            else:
+                rows = self._conn.execute(
+                    "SELECT * FROM fills ORDER BY timestamp DESC LIMIT ?",
+                    (limit,),
+                ).fetchall()
+            return [
+                Fill(
+                    fill_id=r["fill_id"],
+                    order_id=r["order_id"],
+                    broker=r["broker"],
+                    symbol=r["symbol"],
+                    side=OrderSide(r["side"]),
+                    qty=r["qty"],
+                    price=r["price"],
+                    commission=r["commission"],
+                    realized_pnl=r["realized_pnl"],
+                    timestamp=r["timestamp"],
+                )
+                for r in rows
+            ]
+
+    # --- Positions ---
+
+    def save_position(self, pos: Position) -> None:
+        with self._lock:
+            self._conn.execute(
+                """
+                INSERT INTO positions (
+                    symbol, broker, asset_class, qty, side, avg_entry_price,
+                    market_price, contract_multiplier, unrealized_pnl, realized_pnl,
+                    stop_loss, take_profit, initial_risk_per_unit, trailing_atr,
+                    high_water_mark, low_water_mark, breakeven_activated,
+                    strategy_id, opened_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(symbol, broker) DO UPDATE SET
+                    qty = excluded.qty,
+                    side = excluded.side,
+                    avg_entry_price = excluded.avg_entry_price,
+                    market_price = excluded.market_price,
+                    contract_multiplier = excluded.contract_multiplier,
+                    unrealized_pnl = excluded.unrealized_pnl,
+                    realized_pnl = excluded.realized_pnl,
+                    stop_loss = excluded.stop_loss,
+                    take_profit = excluded.take_profit,
+                    initial_risk_per_unit = excluded.initial_risk_per_unit,
+                    trailing_atr = excluded.trailing_atr,
+                    high_water_mark = excluded.high_water_mark,
+                    low_water_mark = excluded.low_water_mark,
+                    breakeven_activated = excluded.breakeven_activated,
+                    strategy_id = excluded.strategy_id,
+                    updated_at = excluded.updated_at
+                """,
+                (
+                    pos.symbol,
+                    pos.broker,
+                    pos.asset_class.value,
+                    pos.qty,
+                    pos.side,
+                    pos.avg_entry_price,
+                    pos.market_price,
+                    pos.contract_multiplier,
+                    pos.unrealized_pnl,
+                    pos.realized_pnl,
+                    pos.stop_loss,
+                    pos.take_profit,
+                    pos.initial_risk_per_unit,
+                    pos.trailing_atr,
+                    pos.high_water_mark,
+                    pos.low_water_mark,
+                    1 if pos.breakeven_activated else 0,
+                    pos.strategy_id,
+                    pos.opened_at,
+                    pos.updated_at,
+                ),
+            )
+            self._conn.commit()
+
+    def delete_position(self, symbol: str, broker: str = "paper") -> None:
+        with self._lock:
+            self._conn.execute(
+                "DELETE FROM positions WHERE symbol = ? AND broker = ?",
+                (symbol, broker),
+            )
+            self._conn.commit()
+
+    def list_positions(self, broker: Optional[str] = None) -> list[Position]:
+        with self._lock:
+            if broker:
+                rows = self._conn.execute(
+                    "SELECT * FROM positions WHERE broker = ? ORDER BY opened_at ASC",
+                    (broker,),
+                ).fetchall()
+            else:
+                rows = self._conn.execute(
+                    "SELECT * FROM positions ORDER BY opened_at ASC"
+                ).fetchall()
+            return [
+                Position(
+                    symbol=r["symbol"],
+                    broker=r["broker"],
+                    asset_class=AssetClass(r["asset_class"]),
+                    qty=r["qty"],
+                    side=r["side"],
+                    avg_entry_price=r["avg_entry_price"],
+                    market_price=r["market_price"],
+                    contract_multiplier=r["contract_multiplier"],
+                    unrealized_pnl=r["unrealized_pnl"],
+                    realized_pnl=r["realized_pnl"],
+                    stop_loss=r["stop_loss"],
+                    take_profit=r["take_profit"],
+                    initial_risk_per_unit=r["initial_risk_per_unit"],
+                    trailing_atr=r["trailing_atr"],
+                    high_water_mark=r["high_water_mark"],
+                    low_water_mark=r["low_water_mark"],
+                    breakeven_activated=bool(r["breakeven_activated"]),
+                    strategy_id=r["strategy_id"],
+                    opened_at=r["opened_at"],
+                    updated_at=r["updated_at"],
+                )
+                for r in rows
+            ]
+
+    # --- Equity Curve ---
+
+    def append_equity_point(
+        self,
+        timestamp: str,
+        broker: str,
+        equity: float,
+        cash: float,
+        unrealized_pnl: float,
+        realized_pnl: float,
+        drawdown_pct: float,
+    ) -> None:
+        with self._lock:
+            self._conn.execute(
+                """
+                INSERT INTO equity_curve (
+                    timestamp, broker, equity, cash, unrealized_pnl, realized_pnl, drawdown_pct
+                ) VALUES (?, ?, ?, ?, ?, ?, ?)
+                """,
+                (timestamp, broker, equity, cash, unrealized_pnl, realized_pnl, drawdown_pct),
+            )
+            self._conn.commit()
+
+    def list_equity_curve(self, limit: int = 300) -> list[dict[str, Any]]:
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT * FROM equity_curve ORDER BY id DESC LIMIT ?",
+                (limit,),
+            ).fetchall()
+            return [dict(r) for r in reversed(rows)]
+
+    # --- Signals ---
+
+    def save_signal(self, signal: StrategySignal) -> None:
+        with self._lock:
+            self._conn.execute(
+                """
+                INSERT OR REPLACE INTO signals (
+                    signal_id, strategy_id, symbol, action, confidence, price,
+                    stop_loss, take_profit, reason, metadata_json, timestamp
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    signal.signal_id,
+                    signal.strategy_id,
+                    signal.symbol,
+                    signal.action.value,
+                    signal.confidence,
+                    signal.price,
+                    signal.stop_loss,
+                    signal.take_profit,
+                    signal.reason,
+                    json.dumps(signal.metadata),
+                    signal.timestamp,
+                ),
+            )
+            self._conn.commit()
+
+    def list_signals(self, strategy_id: Optional[str] = None, limit: int = 100) -> list[StrategySignal]:
+        with self._lock:
+            if strategy_id:
+                rows = self._conn.execute(
+                    "SELECT * FROM signals WHERE strategy_id = ? ORDER BY timestamp DESC LIMIT ?",
+                    (strategy_id, limit),
+                ).fetchall()
+            else:
+                rows = self._conn.execute(
+                    "SELECT * FROM signals ORDER BY timestamp DESC LIMIT ?",
+                    (limit,),
+                ).fetchall()
+            return [
+                StrategySignal(
+                    signal_id=r["signal_id"],
+                    strategy_id=r["strategy_id"],
+                    symbol=r["symbol"],
+                    action=r["action"],
+                    confidence=r["confidence"],
+                    price=r["price"],
+                    stop_loss=r["stop_loss"],
+                    take_profit=r["take_profit"],
+                    reason=r["reason"],
+                    metadata=json.loads(r["metadata_json"]),
+                    timestamp=r["timestamp"],
+                )
+                for r in rows
+            ]
+
+    # --- Strategy Configs & Versions ---
+
+    def get_strategy_config(self, strategy_id: str) -> Optional[dict[str, Any]]:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT * FROM strategy_configs WHERE strategy_id = ?",
+                (strategy_id,),
+            ).fetchone()
+            if not row:
+                return None
+            return {
+                "strategy_id": row["strategy_id"],
+                "enabled": bool(row["enabled"]),
+                "version": row["version"],
+                "params": json.loads(row["params_json"]),
+                "updated_at": row["updated_at"],
+            }
+
+    def save_strategy_config(
+        self,
+        strategy_id: str,
+        enabled: bool,
+        version: int,
+        params: dict[str, Any],
+        source: str = "system",
+        note: str = "",
+        record_version: bool = True,
+    ) -> None:
+        now = utc_now_iso()
+        with self._lock:
+            self._conn.execute(
+                """
+                INSERT INTO strategy_configs (strategy_id, enabled, version, params_json, updated_at)
+                VALUES (?, ?, ?, ?, ?)
+                ON CONFLICT(strategy_id) DO UPDATE SET
+                    enabled = excluded.enabled,
+                    version = excluded.version,
+                    params_json = excluded.params_json,
+                    updated_at = excluded.updated_at
+                """,
+                (strategy_id, 1 if enabled else 0, version, json.dumps(params), now),
+            )
+            if record_version:
+                self._conn.execute(
+                    """
+                    INSERT OR IGNORE INTO strategy_versions (
+                        strategy_id, version, params_json, source, note, created_at
+                    ) VALUES (?, ?, ?, ?, ?, ?)
+                    """,
+                    (strategy_id, version, json.dumps(params), source, note, now),
+                )
+            self._conn.commit()
+
+    def list_strategy_versions(self, strategy_id: str) -> list[dict[str, Any]]:
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT * FROM strategy_versions WHERE strategy_id = ? ORDER BY version DESC",
+                (strategy_id,),
+            ).fetchall()
+            return [
+                {
+                    "strategy_id": r["strategy_id"],
+                    "version": r["version"],
+                    "params": json.loads(r["params_json"]),
+                    "source": r["source"],
+                    "note": r["note"],
+                    "created_at": r["created_at"],
+                }
+                for r in rows
+            ]
+
+    def get_strategy_version(self, strategy_id: str, version: int) -> Optional[dict[str, Any]]:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT * FROM strategy_versions WHERE strategy_id = ? AND version = ?",
+                (strategy_id, version),
+            ).fetchone()
+            if not row:
+                return None
+            return {
+                "strategy_id": row["strategy_id"],
+                "version": row["version"],
+                "params": json.loads(row["params_json"]),
+                "source": row["source"],
+                "note": row["note"],
+                "created_at": row["created_at"],
+            }
+
+    # --- Walk-Forward Lab Runs ---
+
+    def save_lab_run(
+        self,
+        run_id: str,
+        strategy_id: str,
+        symbol: str,
+        result: dict[str, Any],
+        promoted: bool,
+        created_at: str,
+    ) -> None:
+        with self._lock:
+            self._conn.execute(
+                """
+                INSERT INTO lab_runs (run_id, strategy_id, symbol, result_json, promoted, created_at)
+                VALUES (?, ?, ?, ?, ?, ?)
+                ON CONFLICT(run_id) DO UPDATE SET
+                    result_json = excluded.result_json,
+                    promoted = excluded.promoted
+                """,
+                (run_id, strategy_id, symbol, json.dumps(result), 1 if promoted else 0, created_at),
+            )
+            self._conn.commit()
+
+    def get_lab_run(self, run_id: str) -> Optional[dict[str, Any]]:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT result_json FROM lab_runs WHERE run_id = ?",
+                (run_id,),
+            ).fetchone()
+            return json.loads(row["result_json"]) if row else None
+
+    def list_lab_runs(self, limit: int = 50) -> list[dict[str, Any]]:
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT result_json FROM lab_runs ORDER BY created_at DESC LIMIT ?",
+                (limit,),
+            ).fetchall()
+            return [json.loads(r["result_json"]) for r in rows]
+
+    # --- News Items ---
+
+    def save_news_item(self, item: NewsItem) -> None:
+        with self._lock:
+            self._conn.execute(
+                """
+                INSERT OR REPLACE INTO news_items (
+                    news_id, headline, body, source, category, symbols_json,
+                    sentiment_score, sentiment_label, confidence, published_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    item.news_id,
+                    item.headline,
+                    item.body,
+                    item.source,
+                    item.category,
+                    json.dumps(item.symbols),
+                    item.sentiment_score,
+                    item.sentiment_label,
+                    item.confidence,
+                    item.published_at,
+                ),
+            )
+            self._conn.commit()
+
+    def list_news_items(self, symbol: Optional[str] = None, limit: int = 100) -> list[NewsItem]:
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT * FROM news_items ORDER BY published_at DESC LIMIT ?",
+                (limit * 2 if symbol else limit,),
+            ).fetchall()
+            items: list[NewsItem] = []
+            for r in rows:
+                syms = json.loads(r["symbols_json"])
+                if symbol and symbol.upper() not in [s.upper() for s in syms]:
+                    continue
+                items.append(
+                    NewsItem(
+                        news_id=r["news_id"],
+                        headline=r["headline"],
+                        body=r["body"],
+                        source=r["source"],
+                        category=r["category"],
+                        symbols=syms,
+                        sentiment_score=r["sentiment_score"],
+                        sentiment_label=r["sentiment_label"],
+                        confidence=r["confidence"],
+                        published_at=r["published_at"],
+                    )
+                )
+                if len(items) >= limit:
+                    break
+            return items
+
+    # --- Webhook Events ---
+
+    def is_duplicate_webhook(self, alert_id: Optional[str], payload_hash: str) -> bool:
+        with self._lock:
+            if alert_id:
+                row = self._conn.execute(
+                    "SELECT 1 FROM webhook_events WHERE alert_id = ? LIMIT 1",
+                    (alert_id,),
+                ).fetchone()
+                if row is not None:
+                    return True
+            row = self._conn.execute(
+                "SELECT 1 FROM webhook_events WHERE payload_hash = ? LIMIT 1",
+                (payload_hash,),
+            ).fetchone()
+            return row is not None
+
+    def save_webhook_event(
+        self,
+        event_id: str,
+        alert_id: Optional[str],
+        payload_hash: str,
+        symbol: str,
+        action: str,
+        status: str,
+        order_id: Optional[str],
+        detail: Optional[str],
+        payload: dict[str, Any],
+    ) -> None:
+        with self._lock:
+            self._conn.execute(
+                """
+                INSERT INTO webhook_events (
+                    event_id, alert_id, payload_hash, symbol, action, status,
+                    order_id, detail, payload_json, received_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    event_id,
+                    alert_id,
+                    payload_hash,
+                    symbol,
+                    action,
+                    status,
+                    order_id,
+                    detail,
+                    json.dumps(payload),
+                    utc_now_iso(),
+                ),
+            )
+            self._conn.commit()
+
+    def list_webhook_events(self, limit: int = 50) -> list[dict[str, Any]]:
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT * FROM webhook_events ORDER BY received_at DESC LIMIT ?",
+                (limit,),
+            ).fetchall()
+            out: list[dict[str, Any]] = []
+            for r in rows:
+                item = dict(r)
+                item["payload"] = json.loads(item.pop("payload_json"))
+                out.append(item)
+            return out
+
+    # --- AI Invocations ---
+
+    def save_ai_invocation(self, prompt: str, response: AIResponse) -> None:
+        with self._lock:
+            self._conn.execute(
+                """
+                INSERT INTO ai_invocations (
+                    invocation_id, harness_id, model, ok, prompt,
+                    response_text, latency_ms, error, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    response.invocation_id,
+                    response.harness_id,
+                    response.model,
+                    1 if response.ok else 0,
+                    prompt,
+                    response.content,
+                    response.latency_ms,
+                    response.error,
+                    response.created_at,
+                ),
+            )
+            self._conn.commit()
+
+    def list_ai_invocations(self, limit: int = 30) -> list[dict[str, Any]]:
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT * FROM ai_invocations ORDER BY created_at DESC LIMIT ?",
+                (limit,),
+            ).fetchall()
+            return [
+                {
+                    "invocation_id": r["invocation_id"],
+                    "harness_id": r["harness_id"],
+                    "model": r["model"],
+                    "ok": bool(r["ok"]),
+                    "prompt": r["prompt"],
+                    "content": r["response_text"],
+                    "latency_ms": r["latency_ms"],
+                    "error": r["error"],
+                    "created_at": r["created_at"],
+                }
+                for r in rows
+            ]

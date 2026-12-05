@@ -1,0 +1,54 @@
+import React from "react";
+
+export type NavTab = "terminal" | "strategies" | "options" | "news" | "adapters" | "ai";
+
+interface SidebarProps {
+  activeTab: NavTab;
+  onSelect: (tab: NavTab) => void;
+  openPositionsCount: number;
+  enabledStrategiesCount: number;
+}
+
+const NAV_ITEMS: Array<{ id: NavTab; label: string; badgeKey?: "pos" | "strat" | "const"; badgeText?: string }> = [
+  { id: "terminal", label: "Execution Terminal", badgeKey: "pos" },
+  { id: "strategies", label: "Strategies & Lab", badgeKey: "strat" },
+  { id: "options", label: "Options & Greeks", badgeKey: "const", badgeText: "BSM" },
+  { id: "news", label: "News & Sentiment", badgeKey: "const", badgeText: "NLP" },
+  { id: "adapters", label: "Adapters & Webhooks", badgeKey: "const", badgeText: "7" },
+  { id: "ai", label: "AI / CLI Harnesses", badgeKey: "const", badgeText: "7" },
+];
+
+export const Sidebar: React.FC<SidebarProps> = ({
+  activeTab,
+  onSelect,
+  openPositionsCount,
+  enabledStrategiesCount,
+}) => {
+  return (
+    <aside className="sidebar">
+      <nav className="nav-list" aria-label="Workspace sections">
+        {NAV_ITEMS.map((item) => {
+          let badge = item.badgeText ?? "";
+          if (item.badgeKey === "pos") badge = String(openPositionsCount);
+          if (item.badgeKey === "strat") badge = `${enabledStrategiesCount}/6`;
+          return (
+            <button
+              key={item.id}
+              id={`nav-tab-${item.id}`}
+              className={`nav-btn ${activeTab === item.id ? "active" : ""}`}
+              onClick={() => onSelect(item.id)}
+            >
+              <span>{item.label}</span>
+              <span className="nav-badge">{badge}</span>
+            </button>
+          );
+        })}
+      </nav>
+
+      <div className="sidebar-footer">
+        <span className="mono">Meridian v0.1.0</span>
+        <span>Multi-Asset Quant Engine</span>
+      </div>
+    </aside>
+  );
+};

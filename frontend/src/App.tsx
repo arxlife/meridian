@@ -1,0 +1,200 @@
+import React, { useCallback, useEffect, useState } from "react";
+import { api, createMeridianSocket } from "./api/client";
+import { AdaptersView } from "./components/AdaptersView";
+import { AIView } from "./components/AIView";
+import { NewsView } from "./components/NewsView";
+import { OptionsView } from "./components/OptionsView";
+import { Sidebar, type NavTab } from "./components/Sidebar";
+import { StrategiesLabView } from "./components/StrategiesLabView";
+import { TerminalView } from "./components/TerminalView";
+import { TopBar } from "./components/TopBar";
+import type {
+  AccountSnapshot,
+  Bar,
+  BrokerAdapterInfo,
+  EngineStatus,
+  EquityPoint,
+  Fill,
+  Order,
+  Position,
+  Quote,
+} from "./types/meridian";
+
+export const App: React.FC = () => {
+  const [activeTab, setActiveTab] = useState<NavTab>("terminal");
+  const [wsConnected, setWsConnected] = useState(false);
+  const [status, setStatus] = useState<EngineStatus | null>(null);
+  const [account, setAccount] = useState<AccountSnapshot | null>(null);
+  const [quotes, setQuotes] = useState<Quote[]>([]);
+  const [selectedSymbol, setSelectedSymbol] = useState("SPY");
+  const [bars, setBars] = useState<Bar[]>([]);
+  const [positions, setPositions] = useState<Position[]>([]);
+  const [orders, setOrders] = useState<Order[]>([]);
+  const [fills, setFills] = useState<Fill[]>([]);
+  const [equityCurve, setEquityCurve] = useState<EquityPoint[]>([]);
+  const [adapters, setAdapters] = useState<BrokerAdapterInfo[]>([]);
+  const [notice, setNotice] = useState<{ text: string; isError: boolean } | null>(null);
+
+  const notify = useCallback((text: string, isError = false) => {
+    setNotice({ text, isError });
+  }, []);
+
+  const refreshState = useCallback(async () => {
+    try {
+      const [st, port, qs, adps] = await Promise.all([
+        api.getStatus(),
+        api.getPortfolio(),
+        api.getQuotes(),
+        api.getAdapters(),
+      ]);
+      setStatus(st);
+      setAccount(port.account);
+      setPositions(port.positions);
+      setOrders(port.orders);
+      setFills(port.fills);
+      setEquityCurve(port.equity_curve);
+      setQuotes(qs);
+      setAdapters(adps);
+    } catch (err) {
+      notify(err instanceof Error ? err.message : "Failed to load terminal state", true);
+    }
+  }, [notify]);
+
+  const refreshBars = useCallback(async (sym: string) => {
+    try {
+      const data = await api.getBars(sym, 160);
+      setBars(data);
+    } catch {
+      // ignore missing symbol while switching
+    }
+  }, []);
+
+  useEffect(() => {
+    void refreshState();
+  }, [refreshState]);
+
+  useEffect(() => {
+    void refreshBars(selectedSymbol);
+  }, [selectedSymbol, status?.tick_count, refreshBars]);
+
+  useEffect(() => {
+    const disconnect = createMeridianSocket(
+      (frame) => {
+        setStatus(frame.status);
+        setAccount(frame.account);
+        setQuotes(frame.quotes);
+        setPositions(frame.positions);
+        setOrders(frame.orders);
+        setFills(frame.fills);
+        setEquityCurve(frame.equity_curve);
+      },
+      (connected) => setWsConnected(connected)
+    );
+    return disconnect;
+  }, []);
+
+  const handleToggleAutonomous = async () => {
+    try {
+      const next = status?.autonomous_enabled ? await api.stopEngine() : await api.startEngine();
+      setStatus(next);
+      notify(next.autonomous_enabled ? "Autonomous trading enabled" : "Autonomous trading paused");
+    } catch (err) {
+      notify(err instanceof Error ? err.message : "Failed to toggle autonomous loop", true);
+    }
+  };
+
+  const handleStep = async () => {
+    try {
+      const frame = await api.stepEngine();
+      setStatus(frame.status);
+      setAccount(frame.account);
+      setQuotes(frame.quotes);
+      setPositions(frame.positions);
+      setOrders(frame.orders);
+      setFills(frame.fills);
+      setEquityCurve(frame.equity_curve);
+    } catch (err) {
+      notify(err instanceof Error ? err.message : "Step tick failed", true);
+    }
+  };
+
+  const handleKillSwitch = async () => {
+    try {
+      const activating = !status?.kill_switch_active;
+      const next = await api.setKillSwitch(activating, "Operator triggered emergency kill switch");
+      setStatus(next);
+      notify(
+        next.kill_switch_active ? "KILL SWITCH ACTIVE — all new autonomous & manual entries halted" : "Kill switch reset",
+        next.kill_switch_active
+      );
+    } catch (err) {
+      notify(err instanceof Error ? err.message : "Kill switch failed", true);
+    }
+  };
+
+  return (
+    <div className="app-shell">
+      <TopBar
+        status={status}
+        account={account}
+        wsConnected={wsConnected}
+        onToggleAutonomous={handleToggleAutonomous}
+        onStep={handleStep}
+        onKillSwitch={handleKillSwitch}
+      />
+
+      <Sidebar
+        activeTab={activeTab}
+        onSelect={setActiveTab}
+        openPositionsCount={positions.length}
+        enabledStrategiesCount={status?.enabled_strategies.length ?? 6}
+      />
+
+      <main className="main-workspace">
+        {status?.kill_switch_active && (
+          <div className="notice-banner error">
+            <strong>EMERGENCY KILL SWITCH ACTIVE:</strong> {status.kill_switch_reason || "Trading halted"}
+          </div>
+        )}
+
+        {notice && (
+          <div className={`notice-banner ${notice.isError ? "error" : "success"}`}>
+            <span>{notice.text}</span>
+            <button className="btn btn-sm" onClick={() => setNotice(null)}>
+              Dismiss
+            </button>
+          </div>
+        )}
+
+        {activeTab === "terminal" && (
+          <TerminalView
+            quotes={quotes}
+            selectedSymbol={selectedSymbol}
+            onSelectSymbol={setSelectedSymbol}
+            bars={bars}
+            positions={positions}
+            orders={orders}
+            fills={fills}
+            equityCurve={equityCurve}
+            adapters={adapters}
+            activeBroker={status?.active_broker ?? "paper"}
+            onRefresh={refreshState}
+            onNotify={notify}
+          />
+        )}
+
+        {activeTab === "strategies" && <StrategiesLabView quotes={quotes} onNotify={notify} />}
+
+        {activeTab === "options" && <OptionsView selectedSymbol={selectedSymbol} quotes={quotes} onNotify={notify} />}
+
+        {activeTab === "news" && <NewsView onNotify={notify} />}
+
+        {activeTab === "adapters" && <AdaptersView onRefresh={refreshState} onNotify={notify} />}
+
+        {activeTab === "ai" && <AIView selectedSymbol={selectedSymbol} quotes={quotes} onNotify={notify} />}
+      </main>
+    </div>
+  );
+};
+
+export default App;

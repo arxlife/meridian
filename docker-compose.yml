@@ -1,0 +1,74 @@
+services:
+  meridian:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: meridian-terminal
+    ports:
+      - "${MERIDIAN_PORT:-8000}:8000"
+    environment:
+      MERIDIAN_HOST: "0.0.0.0"
+      MERIDIAN_PORT: "8000"
+      MERIDIAN_DATA_DIR: "/data"
+      MERIDIAN_HEADLESS: "0"
+      MERIDIAN_AUTONOMOUS: "${MERIDIAN_AUTONOMOUS:-0}"
+      MERIDIAN_TICK_INTERVAL: "${MERIDIAN_TICK_INTERVAL:-1.5}"
+      MERIDIAN_DEFAULT_BROKER: "${MERIDIAN_DEFAULT_BROKER:-paper}"
+      MERIDIAN_INITIAL_CAPITAL: "${MERIDIAN_INITIAL_CAPITAL:-100000.0}"
+      MERIDIAN_WEBHOOK_SECRET: "${MERIDIAN_WEBHOOK_SECRET:-}"
+      OPENROUTER_API_KEY: "${OPENROUTER_API_KEY:-}"
+      AI_GATEWAY_API_KEY: "${AI_GATEWAY_API_KEY:-}"
+      LM_STUDIO_BASE_URL: "${LM_STUDIO_BASE_URL:-http://host.docker.internal:1234/v1}"
+      APCA_API_KEY_ID: "${APCA_API_KEY_ID:-}"
+      APCA_API_SECRET_KEY: "${APCA_API_SECRET_KEY:-}"
+      APCA_API_BASE_URL: "${APCA_API_BASE_URL:-https://paper-api.alpaca.markets}"
+      KRAKEN_API_KEY: "${KRAKEN_API_KEY:-}"
+      KRAKEN_API_SECRET: "${KRAKEN_API_SECRET:-}"
+    volumes:
+      - meridian_data:/data
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8000/api/health"]
+      interval: 20s
+      timeout: 5s
+      retries: 3
+      start_period: 10s
+    restart: unless-stopped
+
+  meridian-headless:
+    profiles:
+      - headless
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: meridian-headless
+    ports:
+      - "${MERIDIAN_HEADLESS_PORT:-8001}:8000"
+    environment:
+      MERIDIAN_HOST: "0.0.0.0"
+      MERIDIAN_PORT: "8000"
+      MERIDIAN_DATA_DIR: "/data"
+      MERIDIAN_HEADLESS: "1"
+      MERIDIAN_AUTONOMOUS: "1"
+      MERIDIAN_TICK_INTERVAL: "${MERIDIAN_TICK_INTERVAL:-1.5}"
+      MERIDIAN_DEFAULT_BROKER: "${MERIDIAN_DEFAULT_BROKER:-paper}"
+      MERIDIAN_INITIAL_CAPITAL: "${MERIDIAN_INITIAL_CAPITAL:-100000.0}"
+      MERIDIAN_WEBHOOK_SECRET: "${MERIDIAN_WEBHOOK_SECRET:-}"
+      OPENROUTER_API_KEY: "${OPENROUTER_API_KEY:-}"
+      AI_GATEWAY_API_KEY: "${AI_GATEWAY_API_KEY:-}"
+      APCA_API_KEY_ID: "${APCA_API_KEY_ID:-}"
+      APCA_API_SECRET_KEY: "${APCA_API_SECRET_KEY:-}"
+      KRAKEN_API_KEY: "${KRAKEN_API_KEY:-}"
+      KRAKEN_API_SECRET: "${KRAKEN_API_SECRET:-}"
+    volumes:
+      - meridian_headless_data:/data
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8000/api/health"]
+      interval: 20s
+      timeout: 5s
+      retries: 3
+      start_period: 10s
+    restart: unless-stopped
+
+volumes:
+  meridian_data:
+  meridian_headless_data:

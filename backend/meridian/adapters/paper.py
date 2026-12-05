@@ -1,0 +1,451 @@
+"""Stateful multi-asset Paper execution adapter backed by SQLite + MarketDataHub."""
+
+from __future__ import annotations
+
+import threading
+import uuid
+from datetime import datetime, timezone
+from typing import Any, Optional
+
+from meridian.adapters.base import BrokerAdapter
+from meridian.config import Settings
+from meridian.db import Database
+from meridian.market_data import MarketDataHub
+from meridian.models import (
+    AccountSnapshot,
+    AssetClass,
+    Fill,
+    Order,
+    OrderRequest,
+    OrderSide,
+    OrderStatus,
+    OrderType,
+    Position,
+)
+
+
+def _now_iso() -> str:
+    return datetime.now(timezone.utc).isoformat()
+
+
+class PaperAdapter(BrokerAdapter):
+    """Full-featured multi-asset paper simulator with slippage, commissions, pending limit/stop, and PnL accounting."""
+
+    adapter_id = "paper"
+    display_name = "Meridian Paper Engine"
+    supported_assets = [
+        AssetClass.EQUITY,
+        AssetClass.CRYPTO,
+        AssetClass.FUTURES,
+        AssetClass.OPTIONS,
+        AssetClass.FOREX,
+    ]
+    capabilities = [
+        "market_orders",
+        "limit_orders",
+        "stop_orders",
+        "stop_limit_orders",
+        "short_selling",
+        "trailing_sl_tp",
+        "multi_asset_multipliers",
+    ]
+
+    def __init__(
+        self,
+        settings: Settings,
+        market_data: MarketDataHub,
+        db: Optional[Database] = None,
+    ) -> None:
+        self.settings = settings
+        self.market_data = market_data
+        self.db = db
+        self._lock = threading.RLock()
+
+        saved_state = self.db.get_state("paper_account") if self.db else None
+        if saved_state:
+            self._cash = float(saved_state["cash"])
+            self._realized_pnl = float(saved_state["realized_pnl"])
+            self._day_start_equity = float(saved_state["day_start_equity"])
+        else:
+            self._cash = float(settings.initial_capital)
+            self._realized_pnl = 0.0
+            self._day_start_equity = float(settings.initial_capital)
+            self._persist_account_state()
+
+        self._orders: dict[str, Order] = {}
+        self._fills: list[Fill] = []
+        self._positions: dict[str, Position] = {}
+
+        if self.db:
+            for o in self.db.list_orders(broker=self.adapter_id, limit=250):
+                self._orders[o.order_id] = o
+            self._fills = list(self.db.list_fills(broker=self.adapter_id, limit=250))
+            for p in self.db.list_positions(broker=self.adapter_id):
+                self._positions[p.symbol] = p
+
+    def _persist_account_state(self) -> None:
+        if self.db:
+            self.db.set_state(
+                "paper_account",
+                {
+                    "cash": round(self._cash, 4),
+                    "realized_pnl": round(self._realized_pnl, 4),
+                    "day_start_equity": round(self._day_start_equity, 4),
+                },
+            )
+
+    def is_configured(self) -> bool:
+        return True
+
+    async def health_check(self) -> dict[str, Any]:
+        return {
+            "adapter_id": self.adapter_id,
+            "ok": True,
+            "configured": True,
+            "status": "ready",
+            "mode": "simulation",
+            "open_positions": len(self._positions),
+        }
+
+    def _mark_price(self, symbol: str) -> float:
+        q = self.market_data.get_quote(symbol)
+        if q is not None:
+            return q.last
+        pos = self._positions.get(symbol.upper())
+        return pos.market_price if pos else 100.0
+
+    def _compute_snapshot(self) -> AccountSnapshot:
+        unrealized = 0.0
+        gross_exposure = 0.0
+        now = _now_iso()
+        for sym, pos in self._positions.items():
+            mark = self._mark_price(sym)
+            pos.market_price = mark
+            direction = 1.0 if pos.side == "long" else -1.0
+            pos.unrealized_pnl = round(
+                (mark - pos.avg_entry_price) * direction * pos.qty * pos.contract_multiplier,
+                2,
+            )
+            pos.updated_at = now
+            unrealized += pos.unrealized_pnl
+            gross_exposure += abs(pos.qty * mark * pos.contract_multiplier)
+
+        equity = self._cash + unrealized
+        day_pnl = equity - self._day_start_equity
+        peak = max(self._day_start_equity, self.settings.initial_capital)
+        dd_pct = max(0.0, (peak - equity) / peak) if peak > 0 else 0.0
+        leverage = (gross_exposure / equity) if equity > 0 else 0.0
+
+        return AccountSnapshot(
+            broker=self.adapter_id,
+            equity=round(equity, 2),
+            cash=round(self._cash, 2),
+            buying_power=round(max(0.0, equity * self.settings.max_gross_leverage - gross_exposure), 2),
+            realized_pnl=round(self._realized_pnl, 2),
+            unrealized_pnl=round(unrealized, 2),
+            day_pnl=round(day_pnl, 2),
+            day_start_equity=round(self._day_start_equity, 2),
+            drawdown_pct=round(dd_pct, 6),
+            gross_exposure=round(gross_exposure, 2),
+            leverage=round(leverage, 4),
+            updated_at=now,
+        )
+
+    async def get_account(self) -> AccountSnapshot:
+        with self._lock:
+            return self._compute_snapshot()
+
+    async def get_positions(self) -> list[Position]:
+        with self._lock:
+            self._compute_snapshot()
+            return list(self._positions.values())
+
+    async def get_orders(self, limit: int = 100) -> list[Order]:
+        with self._lock:
+            orders = sorted(self._orders.values(), key=lambda x: x.created_at, reverse=True)
+            return orders[:limit]
+
+    async def get_fills(self, limit: int = 100) -> list[Fill]:
+        with self._lock:
+            fills = sorted(self._fills, key=lambda x: x.timestamp, reverse=True)
+            return fills[:limit]
+
+    def update_position_risk(
+        self,
+        symbol: str,
+        stop_loss: Optional[float],
+        take_profit: Optional[float],
+        high_water_mark: Optional[float],
+        low_water_mark: Optional[float],
+        breakeven_activated: bool,
+    ) -> Optional[Position]:
+        with self._lock:
+            pos = self._positions.get(symbol.upper())
+            if not pos:
+                return None
+            pos.stop_loss = stop_loss
+            pos.take_profit = take_profit
+            pos.high_water_mark = high_water_mark
+            pos.low_water_mark = low_water_mark
+            pos.breakeven_activated = breakeven_activated
+            pos.updated_at = _now_iso()
+            if self.db:
+                self.db.save_position(pos)
+            return pos
+
+    def _execute_fill(self, order: Order, raw_price: float) -> None:
+        slip = self.settings.paper_slippage_bps / 10_000.0
+        comm_rate = self.settings.paper_commission_bps / 10_000.0
+        fill_px = raw_price * (1.0 + slip) if order.side == OrderSide.BUY else raw_price * (1.0 - slip)
+        decimals = 4 if order.asset_class == AssetClass.FOREX else 4
+        fill_px = round(max(0.0001, fill_px), decimals)
+
+        mult = self.market_data.get_contract_multiplier(order.symbol)
+        commission = round(fill_px * order.qty * mult * comm_rate, 4)
+        self._cash -= commission
+
+        sym = order.symbol.upper()
+        existing = self._positions.get(sym)
+        realized = 0.0
+        now = _now_iso()
+
+        order_dir = 1.0 if order.side == OrderSide.BUY else -1.0
+
+        if existing is None:
+            init_risk = abs(fill_px - order.stop_loss) if order.stop_loss is not None else None
+            pos = Position(
+                symbol=sym,
+                asset_class=order.asset_class,
+                broker=self.adapter_id,
+                qty=order.qty,
+                side="long" if order_dir > 0 else "short",
+                avg_entry_price=fill_px,
+                market_price=fill_px,
+                contract_multiplier=mult,
+                unrealized_pnl=0.0,
+                realized_pnl=0.0,
+                stop_loss=order.stop_loss,
+                take_profit=order.take_profit,
+                initial_risk_per_unit=init_risk,
+                trailing_atr=None,
+                high_water_mark=fill_px,
+                low_water_mark=fill_px,
+                breakeven_activated=False,
+                strategy_id=order.strategy_id,
+                opened_at=now,
+                updated_at=now,
+            )
+            self._positions[sym] = pos
+            if self.db:
+                self.db.save_position(pos)
+        else:
+            existing_dir = 1.0 if existing.side == "long" else -1.0
+            if existing_dir == order_dir:
+                # Scale in
+                total_qty = existing.qty + order.qty
+                new_avg = (existing.avg_entry_price * existing.qty + fill_px * order.qty) / total_qty
+                existing.qty = round(total_qty, 6)
+                existing.avg_entry_price = round(new_avg, 4)
+                existing.market_price = fill_px
+                if order.stop_loss is not None:
+                    existing.stop_loss = order.stop_loss
+                if order.take_profit is not None:
+                    existing.take_profit = order.take_profit
+                existing.updated_at = now
+                if self.db:
+                    self.db.save_position(existing)
+            else:
+                # Reduce, close, or flip
+                close_qty = min(existing.qty, order.qty)
+                realized = (fill_px - existing.avg_entry_price) * existing_dir * close_qty * mult
+                self._cash += realized
+                self._realized_pnl += realized
+                remaining = round(existing.qty - close_qty, 6)
+
+                if remaining > 1e-8:
+                    existing.qty = remaining
+                    existing.realized_pnl = round(existing.realized_pnl + realized, 2)
+                    existing.market_price = fill_px
+                    existing.updated_at = now
+                    if self.db:
+                        self.db.save_position(existing)
+                else:
+                    leftover = round(order.qty - close_qty, 6)
+                    if leftover > 1e-8:
+                        flipped = Position(
+                            symbol=sym,
+                            asset_class=order.asset_class,
+                            broker=self.adapter_id,
+                            qty=leftover,
+                            side="long" if order_dir > 0 else "short",
+                            avg_entry_price=fill_px,
+                            market_price=fill_px,
+                            contract_multiplier=mult,
+                            unrealized_pnl=0.0,
+                            realized_pnl=0.0,
+                            stop_loss=order.stop_loss,
+                            take_profit=order.take_profit,
+                            initial_risk_per_unit=abs(fill_px - order.stop_loss) if order.stop_loss else None,
+                            high_water_mark=fill_px,
+                            low_water_mark=fill_px,
+                            breakeven_activated=False,
+                            strategy_id=order.strategy_id,
+                            opened_at=now,
+                            updated_at=now,
+                        )
+                        self._positions[sym] = flipped
+                        if self.db:
+                            self.db.save_position(flipped)
+                    else:
+                        del self._positions[sym]
+                        if self.db:
+                            self.db.delete_position(sym, self.adapter_id)
+
+        order.filled_qty = order.qty
+        order.avg_fill_price = fill_px
+        order.status = OrderStatus.FILLED
+        order.updated_at = now
+
+        fill = Fill(
+            fill_id=f"fill-{uuid.uuid4().hex[:12]}",
+            order_id=order.order_id,
+            broker=self.adapter_id,
+            symbol=sym,
+            side=order.side,
+            qty=order.qty,
+            price=fill_px,
+            commission=commission,
+            realized_pnl=round(realized, 2),
+            timestamp=now,
+        )
+        self._fills.insert(0, fill)
+        if self.db:
+            self.db.save_order(order)
+            self.db.save_fill(fill)
+        self._persist_account_state()
+
+    def _should_trigger(self, order: Order, price: float) -> bool:
+        if order.order_type == OrderType.MARKET:
+            return True
+        if order.order_type == OrderType.LIMIT and order.limit_price is not None:
+            if order.side == OrderSide.BUY:
+                return price <= order.limit_price
+            return price >= order.limit_price
+        if order.order_type == OrderType.STOP and order.stop_price is not None:
+            if order.side == OrderSide.BUY:
+                return price >= order.stop_price
+            return price <= order.stop_price
+        if order.order_type == OrderType.STOP_LIMIT and order.stop_price is not None and order.limit_price is not None:
+            if order.side == OrderSide.BUY:
+                return price >= order.stop_price and price <= order.limit_price
+            return price <= order.stop_price and price >= order.limit_price
+        return False
+
+    async def place_order(self, req: OrderRequest) -> Order:
+        with self._lock:
+            sym = req.symbol.upper()
+            asset_class = req.asset_class or self.market_data.get_asset_class(sym)
+            qty = float(req.qty or 0.0)
+            now = _now_iso()
+
+            if qty <= 0.0:
+                rejected = Order(
+                    order_id=f"ord-{uuid.uuid4().hex[:12]}",
+                    client_order_id=req.client_order_id,
+                    broker=self.adapter_id,
+                    symbol=sym,
+                    asset_class=asset_class,
+                    side=req.side,
+                    order_type=req.order_type,
+                    qty=qty,
+                    status=OrderStatus.REJECTED,
+                    strategy_id=req.strategy_id,
+                    reason="Order quantity must be positive",
+                    created_at=now,
+                    updated_at=now,
+                    meta=dict(req.meta),
+                )
+                self._orders[rejected.order_id] = rejected
+                if self.db:
+                    self.db.save_order(rejected)
+                return rejected
+
+            order = Order(
+                order_id=f"ord-{uuid.uuid4().hex[:12]}",
+                client_order_id=req.client_order_id,
+                broker=self.adapter_id,
+                symbol=sym,
+                asset_class=asset_class,
+                side=req.side,
+                order_type=req.order_type,
+                qty=qty,
+                limit_price=req.limit_price,
+                stop_price=req.stop_price,
+                status=OrderStatus.NEW,
+                strategy_id=req.strategy_id,
+                stop_loss=req.stop_loss,
+                take_profit=req.take_profit,
+                reason=req.meta.get("reason") if req.meta else None,
+                created_at=now,
+                updated_at=now,
+                meta=dict(req.meta),
+            )
+            self._orders[order.order_id] = order
+            if self.db:
+                self.db.save_order(order)
+
+            quote = self.market_data.get_quote(sym)
+            ref_px = (quote.ask if req.side == OrderSide.BUY else quote.bid) if quote else self._mark_price(sym)
+            if self._should_trigger(order, ref_px):
+                self._execute_fill(order, ref_px)
+
+            return order
+
+    def process_market_tick(self) -> list[Order]:
+        """Evaluate open limit/stop orders against latest quotes."""
+        with self._lock:
+            filled: list[Order] = []
+            for order in list(self._orders.values()):
+                if order.status != OrderStatus.NEW:
+                    continue
+                quote = self.market_data.get_quote(order.symbol)
+                if not quote:
+                    continue
+                ref_px = quote.ask if order.side == OrderSide.BUY else quote.bid
+                if self._should_trigger(order, ref_px):
+                    self._execute_fill(order, ref_px)
+                    filled.append(order)
+            return filled
+
+    async def cancel_order(self, order_id: str) -> Order:
+        with self._lock:
+            order = self._orders.get(order_id)
+            if not order:
+                raise KeyError(f"Order {order_id} not found")
+            if order.status in {OrderStatus.FILLED, OrderStatus.CANCELED, OrderStatus.REJECTED}:
+                return order
+            order.status = OrderStatus.CANCELED
+            order.reason = "Canceled by user"
+            order.updated_at = _now_iso()
+            if self.db:
+                self.db.save_order(order)
+            return order
+
+    async def close_position(self, symbol: str, reason: str = "manual_close") -> Optional[Order]:
+        with self._lock:
+            sym = symbol.upper()
+            pos = self._positions.get(sym)
+            if not pos:
+                return None
+            close_side = OrderSide.SELL if pos.side == "long" else OrderSide.BUY
+            req = OrderRequest(
+                symbol=sym,
+                side=close_side,
+                qty=pos.qty,
+                order_type=OrderType.MARKET,
+                asset_class=pos.asset_class,
+                broker=self.adapter_id,
+                strategy_id=pos.strategy_id,
+                meta={"reason": reason},
+            )
+        return await self.place_order(req)

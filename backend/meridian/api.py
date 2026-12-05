@@ -1,0 +1,612 @@
+"""FastAPI application, REST endpoints, WebSocket streaming, and conditional SPA serving."""
+
+from __future__ import annotations
+
+from contextlib import asynccontextmanager
+from pathlib import Path
+from typing import Any, Optional
+
+from fastapi import Body, FastAPI, Header, HTTPException, Query, Request, WebSocket, WebSocketDisconnect
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import FileResponse, JSONResponse
+from fastapi.staticfiles import StaticFiles
+from pydantic import BaseModel
+
+from meridian.adapters.tradingview import (
+    WebhookAuthError,
+    WebhookDuplicateError,
+    WebhookRiskError,
+)
+from meridian.config import Settings
+from meridian.engine import MeridianEngine
+from meridian.models import (
+    AIRequest,
+    ImpliedVolRequest,
+    OptionPriceRequest,
+    OptionType,
+    OrderRequest,
+    OrderSide,
+    WalkForwardRequest,
+)
+from meridian.quant.black_scholes import (
+    aggregate_portfolio_greeks,
+    generate_option_chain,
+    implied_volatility,
+    price_and_greeks,
+)
+
+
+class KillSwitchPayload(BaseModel):
+    active: bool = True
+    reason: str = "Manual emergency kill switch"
+
+
+class StrategyTogglePayload(BaseModel):
+    enabled: Optional[bool] = None
+
+
+class StrategyParamsPayload(BaseModel):
+    params: dict[str, Any]
+    note: str = "Manual parameter update"
+
+
+class StrategyRollbackPayload(BaseModel):
+    version: int
+
+
+class ActiveAdapterPayload(BaseModel):
+    adapter_id: str
+
+
+class NewsIngestPayload(BaseModel):
+    headline: str
+    body: str = ""
+    source: str = "manual-feed"
+    symbols: Optional[list[str]] = None
+
+
+class SizePreviewPayload(BaseModel):
+    symbol: str
+    side: OrderSide = OrderSide.BUY
+
+
+class PortfolioGreeksPayload(BaseModel):
+    positions: list[dict[str, Any]]
+
+
+def _resolve_frontend_dist() -> Optional[Path]:
+    candidates = [
+        Path(__file__).resolve().parents[2] / "frontend" / "dist",
+        Path.cwd() / "frontend" / "dist",
+        Path("/app/frontend/dist"),
+    ]
+    for p in candidates:
+        if (p / "index.html").is_file():
+            return p
+    return None
+
+
+def create_app(
+    settings: Optional[Settings] = None,
+    autostart_loop: bool = True,
+) -> FastAPI:
+    cfg = settings or Settings.from_env()
+    engine = MeridianEngine(settings=cfg)
+
+    @asynccontextmanager
+    async def lifespan(app_instance: FastAPI):
+        if autostart_loop:
+            await engine.start_background()
+        try:
+            yield
+        finally:
+            await engine.stop_background()
+            engine.close()
+
+    app = FastAPI(
+        title="Meridian Autonomous Multi-Asset Trading System",
+        version="0.1.0",
+        lifespan=lifespan,
+    )
+    app.state.engine = engine
+
+    app.add_middleware(
+        CORSMiddleware,
+        allow_origins=["*"],
+        allow_credentials=True,
+        allow_methods=["*"],
+        allow_headers=["*"],
+    )
+
+    # --- Health & Engine Control ---
+
+    @app.get("/api/health")
+    async def health() -> dict[str, Any]:
+        st = engine.status()
+        return {
+            "status": "ok",
+            "headless": st.headless,
+            "running": st.running,
+            "autonomous_enabled": st.autonomous_enabled,
+            "kill_switch_active": st.kill_switch_active,
+            "active_broker": st.active_broker,
+            "tick_count": st.tick_count,
+        }
+
+    @app.get("/api/status")
+    async def get_status() -> dict[str, Any]:
+        return engine.status().model_dump()
+
+    @app.post("/api/engine/start")
+    async def start_engine() -> dict[str, Any]:
+        engine.autonomous_enabled = True
+        if not engine._running and autostart_loop:
+            await engine.start_background()
+        return engine.status().model_dump()
+
+    @app.post("/api/engine/stop")
+    async def stop_engine() -> dict[str, Any]:
+        engine.autonomous_enabled = False
+        return engine.status().model_dump()
+
+    @app.post("/api/engine/step")
+    async def step_engine() -> dict[str, Any]:
+        return await engine.step_once()
+
+    @app.post("/api/engine/kill-switch")
+    async def set_kill_switch(payload: KillSwitchPayload) -> dict[str, Any]:
+        if payload.active:
+            st = engine.activate_kill_switch(payload.reason)
+        else:
+            st = engine.reset_kill_switch()
+        return st.model_dump()
+
+    # --- Market Data ---
+
+    @app.get("/api/market/quotes")
+    async def list_quotes() -> list[dict[str, Any]]:
+        return [q.model_dump() for q in engine.market_data.list_quotes()]
+
+    @app.get("/api/market/bars/{symbol}")
+    async def get_bars(symbol: str, limit: int = Query(default=180, ge=10, le=1000)) -> list[dict[str, Any]]:
+        bars = engine.market_data.get_bars(symbol, limit=limit)
+        if not bars:
+            raise HTTPException(status_code=404, detail=f"Symbol '{symbol}' not found")
+        return [b.model_dump() for b in bars]
+
+    # --- Portfolio & Order Execution ---
+
+    @app.get("/api/portfolio")
+    async def get_portfolio() -> dict[str, Any]:
+        adapter = engine.adapters.get()
+        try:
+            account = await adapter.get_account()
+            positions = await adapter.get_positions()
+            orders = await adapter.get_orders(limit=100)
+            fills = await adapter.get_fills(limit=100)
+        except Exception:
+            account = await engine.adapters.paper.get_account()
+            positions = await engine.adapters.paper.get_positions()
+            orders = await engine.adapters.paper.get_orders(limit=100)
+            fills = await engine.adapters.paper.get_fills(limit=100)
+
+        return {
+            "account": account.model_dump(),
+            "positions": [p.model_dump() for p in positions],
+            "orders": [o.model_dump() for o in orders],
+            "fills": [f.model_dump() for f in fills],
+            "equity_curve": engine.db.list_equity_curve(limit=240),
+            "risk": {
+                "max_daily_drawdown_pct": engine.settings.max_daily_drawdown_pct,
+                "max_gross_leverage": engine.settings.max_gross_leverage,
+                "max_open_positions": engine.settings.max_open_positions,
+                "risk_per_trade_pct": engine.settings.risk_per_trade_pct,
+                "kelly_fraction": engine.settings.kelly_fraction,
+                "kill_switch_active": engine.kill_switch_active,
+            },
+        }
+
+    @app.post("/api/risk/size-preview")
+    async def preview_risk_size(payload: SizePreviewPayload) -> dict[str, Any]:
+        sym = payload.symbol.upper()
+        quote = engine.market_data.get_quote(sym)
+        if not quote:
+            raise HTTPException(status_code=404, detail=f"Unknown symbol '{sym}'")
+        account = await engine.adapters.get().get_account()
+        sent = engine.sentiment.get_symbol_sentiment(sym)
+        sizing = engine.risk.size_position(
+            equity=account.equity,
+            entry_price=quote.last,
+            atr=quote.atr,
+            side=payload.side,
+            contract_multiplier=quote.contract_multiplier,
+            asset_class=quote.asset_class,
+            sentiment_score=sent,
+        )
+        return {
+            "symbol": sym,
+            "side": payload.side.value,
+            "entry_price": quote.last,
+            "atr_qty": sizing.atr_qty,
+            "kelly_qty": sizing.kelly_qty,
+            "notional_cap_qty": sizing.notional_cap_qty,
+            "final_qty": sizing.final_qty,
+            "stop_loss": sizing.stop_loss,
+            "take_profit": sizing.take_profit,
+            "risk_dollars": sizing.risk_dollars,
+            "kelly_fraction_used": sizing.kelly_fraction_used,
+            "atr_used": sizing.atr_used,
+            "sentiment_score": sent,
+        }
+
+    @app.post("/api/orders")
+    async def place_order(req: OrderRequest) -> dict[str, Any]:
+        sym = req.symbol.upper()
+        adapter = engine.adapters.get(req.broker)
+        account = await adapter.get_account()
+        positions = await adapter.get_positions()
+        quote = engine.market_data.get_quote(sym)
+        ref_px = quote.last if quote else 100.0
+        cur_atr = quote.atr if quote else ref_px * 0.015
+        asset_class = req.asset_class or engine.market_data.get_asset_class(sym)
+        mult = engine.market_data.get_contract_multiplier(sym)
+        sent = engine.sentiment.get_symbol_sentiment(sym)
+
+        if req.auto_size or req.qty is None or req.qty <= 0:
+            sizing = engine.risk.size_position(
+                equity=account.equity,
+                entry_price=ref_px,
+                atr=cur_atr,
+                side=req.side,
+                contract_multiplier=mult,
+                asset_class=asset_class,
+                sentiment_score=sent,
+            )
+            req.qty = sizing.final_qty
+            if req.stop_loss is None:
+                req.stop_loss = sizing.stop_loss
+            if req.take_profit is None:
+                req.take_profit = sizing.take_profit
+
+        notional = float(req.qty) * ref_px * mult
+        check = engine.risk.check_pre_trade_risk(
+            account=account,
+            positions=positions,
+            order_notional=notional,
+            side=req.side,
+            symbol=sym,
+            kill_switch_active=engine.kill_switch_active,
+            sentiment_score=sent,
+        )
+        if not check.allowed:
+            raise HTTPException(status_code=400, detail=check.reason)
+
+        order = await adapter.place_order(req)
+        return order.model_dump()
+
+    @app.delete("/api/orders/{order_id}")
+    async def cancel_order(order_id: str, broker: Optional[str] = None) -> dict[str, Any]:
+        adapter = engine.adapters.get(broker)
+        try:
+            order = await adapter.cancel_order(order_id)
+            return order.model_dump()
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc))
+
+    @app.post("/api/positions/{symbol}/close")
+    async def close_position(symbol: str, broker: Optional[str] = None) -> dict[str, Any]:
+        adapter = engine.adapters.get(broker)
+        order = await adapter.close_position(symbol.upper(), reason="api_manual_close")
+        if order is None:
+            raise HTTPException(status_code=404, detail=f"No open position for {symbol.upper()}")
+        return order.model_dump()
+
+    # --- Strategies & Walk-Forward Lab ---
+
+    @app.get("/api/strategies")
+    async def list_strategies() -> list[dict[str, Any]]:
+        return [s.model_dump() for s in engine.strategies.list_strategies()]
+
+    @app.post("/api/strategies/{strategy_id}/toggle")
+    async def toggle_strategy(strategy_id: str, payload: Optional[StrategyTogglePayload] = Body(default=None)) -> dict[str, Any]:
+        try:
+            info = engine.strategies.toggle(strategy_id, enabled=payload.enabled if payload else None)
+            return info.model_dump()
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc))
+
+    @app.put("/api/strategies/{strategy_id}/params")
+    async def update_strategy_params(strategy_id: str, payload: StrategyParamsPayload) -> dict[str, Any]:
+        try:
+            info = engine.strategies.update_params(strategy_id, payload.params, source="manual", note=payload.note)
+            return info.model_dump()
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc))
+
+    @app.get("/api/strategies/signals")
+    async def list_signals(strategy_id: Optional[str] = None, limit: int = 60) -> list[dict[str, Any]]:
+        sigs = engine.db.list_signals(strategy_id=strategy_id, limit=limit)
+        if not sigs:
+            # Generate current snapshot signals across primary symbols for immediate visibility
+            out: list[dict[str, Any]] = []
+            for sym in ["SPY", "NVDA", "BTC-USD", "ES"]:
+                bars = engine.market_data.get_bars(sym, limit=120)
+                bench = engine.market_data.get_pair_benchmark(sym)
+                ctx = {"benchmark_symbol": bench, "benchmark_bars": engine.market_data.get_bars(bench, 120)} if bench else None
+                for info in engine.strategies.list_strategies():
+                    if strategy_id and info.strategy_id != strategy_id:
+                        continue
+                    strat = engine.strategies.get(info.strategy_id)
+                    sig = strat.evaluate(sym, bars, context=ctx)
+                    out.append(sig.model_dump())
+            return out[:limit]
+        return [s.model_dump() for s in sigs]
+
+    @app.get("/api/strategies/{strategy_id}/versions")
+    async def list_strategy_versions(strategy_id: str) -> list[dict[str, Any]]:
+        try:
+            return engine.strategies.list_versions(strategy_id)
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc))
+
+    @app.post("/api/strategies/{strategy_id}/rollback")
+    async def rollback_strategy(strategy_id: str, payload: StrategyRollbackPayload) -> dict[str, Any]:
+        try:
+            info = engine.strategies.rollback(strategy_id, payload.version)
+            return info.model_dump()
+        except (KeyError, ValueError) as exc:
+            raise HTTPException(status_code=404, detail=str(exc))
+
+    @app.get("/api/lab/runs")
+    async def list_lab_runs(limit: int = 30) -> list[dict[str, Any]]:
+        return engine.db.list_lab_runs(limit=limit)
+
+    @app.post("/api/lab/run")
+    async def run_lab_optimization(req: WalkForwardRequest) -> dict[str, Any]:
+        bars = engine.market_data.get_bars(req.symbol, limit=340)
+        if not bars:
+            raise HTTPException(status_code=404, detail=f"Unknown symbol '{req.symbol}'")
+        bench = engine.market_data.get_pair_benchmark(req.symbol)
+        ctx = {"benchmark_symbol": bench, "benchmark_bars": engine.market_data.get_bars(bench, 340)} if bench else None
+        try:
+            res = engine.lab.run_walk_forward(
+                strategy_id=req.strategy_id,
+                symbol=req.symbol,
+                bars=bars,
+                n_folds=req.n_folds,
+                train_ratio=req.train_ratio,
+                embargo_bars=req.embargo_bars,
+                auto_promote=req.auto_promote,
+                initial_capital=req.initial_capital,
+                context=ctx,
+            )
+            return res.model_dump()
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc))
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
+
+    @app.post("/api/lab/runs/{run_id}/promote")
+    async def promote_lab_run(run_id: str) -> dict[str, Any]:
+        try:
+            res = engine.lab.promote_run(run_id)
+            return res.model_dump()
+        except ValueError as exc:
+            raise HTTPException(status_code=404, detail=str(exc))
+
+    # --- Options & Black-Scholes Greeks ---
+
+    @app.post("/api/options/price")
+    async def options_price(req: OptionPriceRequest) -> dict[str, Any]:
+        res = price_and_greeks(
+            spot=req.spot,
+            strike=req.strike,
+            time_to_expiry=req.dte_days / 365.0,
+            rate=req.rate,
+            volatility=req.volatility,
+            option_type=req.option_type,
+            dividend_yield=req.dividend_yield,
+        )
+        return res.model_dump()
+
+    @app.post("/api/options/iv")
+    async def options_implied_vol(req: ImpliedVolRequest) -> dict[str, Any]:
+        try:
+            iv = implied_volatility(
+                market_price=req.market_price,
+                spot=req.spot,
+                strike=req.strike,
+                time_to_expiry=req.dte_days / 365.0,
+                rate=req.rate,
+                option_type=req.option_type,
+                dividend_yield=req.dividend_yield,
+            )
+            greeks = price_and_greeks(
+                spot=req.spot,
+                strike=req.strike,
+                time_to_expiry=req.dte_days / 365.0,
+                rate=req.rate,
+                volatility=iv,
+                option_type=req.option_type,
+                dividend_yield=req.dividend_yield,
+            )
+            return {"implied_volatility": round(iv, 6), "greeks": greeks.model_dump()}
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
+
+    @app.get("/api/options/chain/{symbol}")
+    async def options_chain(
+        symbol: str,
+        dte_days: float = Query(default=30.0, gt=0.0, le=730.0),
+        rate: float = Query(default=0.045),
+        base_vol: Optional[float] = Query(default=None, gt=0.0, le=3.0),
+    ) -> dict[str, Any]:
+        sym = symbol.upper()
+        quote = engine.market_data.get_quote(sym)
+        if not quote:
+            raise HTTPException(status_code=404, detail=f"Symbol '{sym}' not found")
+        spec = engine.market_data.get_spec(sym)
+        vol = base_vol if base_vol is not None else (spec.annual_vol if spec else 0.25)
+        chain = generate_option_chain(spot=quote.last, dte_days=dte_days, rate=rate, base_vol=vol)
+        return {"symbol": sym, "spot": quote.last, "dte_days": dte_days, "base_vol": vol, "chain": chain}
+
+    @app.post("/api/options/portfolio-greeks")
+    async def portfolio_greeks(payload: PortfolioGreeksPayload) -> dict[str, Any]:
+        return aggregate_portfolio_greeks(payload.positions)
+
+    @app.get("/api/options/portfolio-greeks")
+    async def current_portfolio_greeks() -> dict[str, Any]:
+        # Sample synthetic book or active option positions
+        positions = await engine.adapters.get().get_positions()
+        opt_pos = [
+            {
+                "spot": p.market_price,
+                "strike": round(p.market_price, 0),
+                "dte_days": 30.0,
+                "volatility": 0.25,
+                "qty": p.qty if p.side == "long" else -p.qty,
+                "contract_multiplier": p.contract_multiplier,
+                "option_type": OptionType.CALL,
+            }
+            for p in positions
+            if p.asset_class.value == "options"
+        ]
+        return aggregate_portfolio_greeks(opt_pos)
+
+    # --- News & Sentiment ---
+
+    @app.get("/api/news")
+    async def list_news(symbol: Optional[str] = None, limit: int = 50) -> list[dict[str, Any]]:
+        return [n.model_dump() for n in engine.sentiment.list_items(symbol=symbol, limit=limit)]
+
+    @app.get("/api/news/sentiment")
+    async def get_sentiment_summary() -> dict[str, Any]:
+        return engine.sentiment.summary(engine.market_data.symbols()).model_dump()
+
+    @app.post("/api/news/ingest")
+    async def ingest_news(payload: NewsIngestPayload) -> dict[str, Any]:
+        item = engine.sentiment.ingest_item(
+            headline=payload.headline,
+            body=payload.body,
+            source=payload.source,
+            symbols=payload.symbols,
+        )
+        return item.model_dump()
+
+    # --- Broker Adapters & TradingView Webhooks ---
+
+    @app.get("/api/adapters")
+    async def list_adapters() -> list[dict[str, Any]]:
+        return engine.adapters.list_adapters()
+
+    @app.post("/api/adapters/active")
+    async def set_active_adapter(payload: ActiveAdapterPayload) -> dict[str, Any]:
+        try:
+            return engine.adapters.set_active(payload.adapter_id)
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc))
+
+    @app.get("/api/adapters/{adapter_id}/health")
+    async def adapter_health(adapter_id: str) -> dict[str, Any]:
+        try:
+            adapter = engine.adapters.get(adapter_id)
+            return await adapter.health_check()
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc))
+
+    @app.post("/api/webhooks/tradingview")
+    async def tradingview_webhook(
+        request: Request,
+        x_meridian_signature: Optional[str] = Header(default=None),
+    ) -> dict[str, Any]:
+        raw_body = await request.body()
+        try:
+            return await engine.webhooks.handle_alert(
+                raw_body=raw_body,
+                signature_header=x_meridian_signature,
+                kill_switch_active=engine.kill_switch_active,
+            )
+        except WebhookAuthError as exc:
+            raise HTTPException(status_code=401, detail=str(exc))
+        except WebhookDuplicateError as exc:
+            raise HTTPException(status_code=409, detail=str(exc))
+        except (WebhookRiskError, ValueError) as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
+
+    @app.get("/api/webhooks/events")
+    async def list_webhook_events(limit: int = 50) -> list[dict[str, Any]]:
+        return engine.webhooks.list_events(limit=limit)
+
+    # --- AI & CLI Harnesses ---
+
+    @app.get("/api/ai/harnesses")
+    async def list_ai_harnesses() -> list[dict[str, Any]]:
+        return engine.ai.list_harnesses()
+
+    @app.post("/api/ai/complete")
+    async def run_ai_complete(req: AIRequest) -> dict[str, Any]:
+        try:
+            return await engine.run_ai(req)
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc))
+
+    @app.get("/api/ai/history")
+    async def list_ai_history(limit: int = 30) -> list[dict[str, Any]]:
+        return engine.ai.history(limit=limit)
+
+    # --- WebSocket Stream ---
+
+    @app.websocket("/ws")
+    async def websocket_endpoint(ws: WebSocket) -> None:
+        await engine.ws_hub.connect(ws)
+        try:
+            initial = await engine.snapshot_payload(extra={"event": "connected"})
+            await ws.send_json(initial)
+            while True:
+                msg = await ws.receive_text()
+                if msg.strip().lower() == "ping":
+                    await ws.send_json({"type": "pong"})
+                elif msg.strip().lower() == "snapshot":
+                    snap = await engine.snapshot_payload(extra={"event": "requested"})
+                    await ws.send_json(snap)
+        except WebSocketDisconnect:
+            await engine.ws_hub.disconnect(ws)
+        except Exception:
+            await engine.ws_hub.disconnect(ws)
+
+    # --- Conditional SPA Static Serving ---
+
+    dist_dir = None if cfg.headless else _resolve_frontend_dist()
+    if dist_dir is not None:
+        assets_dir = dist_dir / "assets"
+        if assets_dir.is_dir():
+            app.mount("/assets", StaticFiles(directory=str(assets_dir)), name="frontend-assets")
+
+        @app.get("/", include_in_schema=False)
+        async def serve_spa_root() -> FileResponse:
+            return FileResponse(str(dist_dir / "index.html"))
+
+        @app.get("/{full_path:path}", include_in_schema=False)
+        async def serve_spa_fallback(full_path: str) -> Any:
+            if full_path.startswith(("api/", "ws", "docs", "openapi.json", "redoc")):
+                raise HTTPException(status_code=404, detail="Not found")
+            candidate = (dist_dir / full_path).resolve()
+            if candidate.is_file() and str(candidate).startswith(str(dist_dir.resolve())):
+                return FileResponse(str(candidate))
+            return FileResponse(str(dist_dir / "index.html"))
+    else:
+        @app.get("/", include_in_schema=False)
+        async def headless_root() -> JSONResponse:
+            return JSONResponse(
+                {
+                    "service": "meridian",
+                    "mode": "headless" if cfg.headless else "api-only",
+                    "health": "/api/health",
+                    "docs": "/docs",
+                }
+            )
+
+    return app
+
+
+app = create_app()
