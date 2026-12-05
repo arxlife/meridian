@@ -5,7 +5,7 @@ from __future__ import annotations
 import os
 import uuid
 from datetime import datetime, timezone
-from typing import Any, Optional
+from typing import Any, Callable, Optional
 
 import httpx
 
@@ -29,12 +29,12 @@ class TradovateAdapter(BrokerAdapter):
     supported_assets = [AssetClass.FUTURES]
     capabilities = ["cme_futures", "demo_and_live", "low_latency_rest", "oco_brackets"]
 
-    def __init__(self) -> None:
-        self.username = os.getenv("TRADOVATE_USERNAME", "").strip()
-        self.password = os.getenv("TRADOVATE_PASSWORD", "").strip()
-        self.cid = os.getenv("TRADOVATE_CID", "").strip()
-        self.secret = os.getenv("TRADOVATE_SECRET", "").strip()
-        self.env = os.getenv("TRADOVATE_ENV", "demo").strip().lower()
+    def __init__(self, getenv: Callable[[str, str], str] = os.getenv) -> None:
+        self.username = (getenv("TRADOVATE_USERNAME", "") or "").strip()
+        self.password = (getenv("TRADOVATE_PASSWORD", "") or "").strip()
+        self.cid = (getenv("TRADOVATE_CID", "") or "").strip()
+        self.secret = (getenv("TRADOVATE_SECRET", "") or "").strip()
+        self.env = (getenv("TRADOVATE_ENV", "demo") or "demo").strip().lower()
         self.base_url = (
             "https://live.tradovateapi.com/v1" if self.env == "live" else "https://demo.tradovateapi.com/v1"
         )

@@ -207,6 +207,15 @@ class Database:
                 error TEXT,
                 created_at TEXT NOT NULL
             );
+
+            CREATE TABLE IF NOT EXISTS app_settings (
+                key TEXT PRIMARY KEY,
+                value TEXT NOT NULL,
+                is_secret INTEGER NOT NULL DEFAULT 0,
+                category TEXT NOT NULL DEFAULT 'custom',
+                description TEXT NOT NULL DEFAULT '',
+                updated_at TEXT NOT NULL
+            );
             """
         )
         self._conn.commit()
@@ -876,3 +885,70 @@ class Database:
                 }
                 for r in rows
             ]
+
+    # --- Encrypted App Settings & Variables ---
+
+    def upsert_app_setting(
+        self,
+        key: str,
+        value: str,
+        is_secret: bool = False,
+        category: str = "custom",
+        description: str = "",
+    ) -> None:
+        with self._lock:
+            self._conn.execute(
+                """
+                INSERT INTO app_settings (key, value, is_secret, category, description, updated_at)
+                VALUES (?, ?, ?, ?, ?, ?)
+                ON CONFLICT(key) DO UPDATE SET
+                    value = excluded.value,
+                    is_secret = excluded.is_secret,
+                    category = excluded.category,
+                    description = excluded.description,
+                    updated_at = excluded.updated_at
+                """,
+                (key, value, 1 if is_secret else 0, category, description, utc_now_iso()),
+            )
+            self._conn.commit()
+
+    def get_app_setting(self, key: str) -> Optional[dict[str, Any]]:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT * FROM app_settings WHERE key = ?",
+                (key,),
+            ).fetchone()
+            if not row:
+                return None
+            return {
+                "key": row["key"],
+                "value": row["value"],
+                "is_secret": bool(row["is_secret"]),
+                "category": row["category"],
+                "description": row["description"],
+                "updated_at": row["updated_at"],
+            }
+
+    def list_app_settings(self) -> list[dict[str, Any]]:
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT * FROM app_settings ORDER BY key ASC"
+            ).fetchall()
+            return [
+                {
+                    "key": r["key"],
+                    "value": r["value"],
+                    "is_secret": bool(r["is_secret"]),
+                    "category": r["category"],
+                    "description": r["description"],
+                    "updated_at": r["updated_at"],
+                }
+                for r in rows
+            ]
+
+    def delete_app_setting(self, key: str) -> bool:
+        with self._lock:
+            cur = self._conn.execute("DELETE FROM app_settings WHERE key = ?", (key,))
+            self._conn.commit()
+            return cur.rowcount > 0
+

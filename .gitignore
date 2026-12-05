@@ -21,6 +21,8 @@ data/
 *.db
 *.db-wal
 *.db-shm
+.meridian.key
+*.key
 
 # OS / Editor
 .DS_Store

@@ -2,7 +2,8 @@
 
 from __future__ import annotations
 
-from typing import Any, Optional
+import os
+from typing import Any, Callable, Optional
 
 from meridian.ai.base import AIHarness
 from meridian.ai.cli_harnesses import (
@@ -24,19 +25,48 @@ from meridian.models import AIRequest, AIResponse
 class AIHarnessRouter:
     """Manages all 7 HTTP and CLI AI harnesses."""
 
-    def __init__(self, settings: Settings, db: Optional[Database] = None) -> None:
+    def __init__(
+        self,
+        settings: Settings,
+        db: Optional[Database] = None,
+        getenv: Callable[[str, str], str] = os.getenv,
+        env_provider: Optional[Callable[[], dict[str, str]]] = None,
+    ) -> None:
         self.settings = settings
         self.db = db
-        self._harnesses: dict[str, AIHarness] = {
-            "openrouter": OpenRouterHarness(),
-            "vercel_ai_gateway": VercelAIGatewayHarness(),
-            "lm_studio": LMStudioHarness(),
-            "claude": ClaudeCLIHarness(),
-            "codex": CodexCLIHarness(),
-            "agy": AgyCLIHarness(),
-            "hermes": HermesCLIHarness(),
-        }
+        self._getenv = getenv
+        self._env_provider = env_provider
+        self._harnesses: dict[str, AIHarness] = {}
+        self._build_harnesses(getenv, env_provider)
         self._memory_history: list[dict[str, Any]] = []
+
+    def _build_harnesses(
+        self,
+        getenv: Callable[[str, str], str],
+        env_provider: Optional[Callable[[], dict[str, str]]],
+    ) -> None:
+        self._harnesses = {
+            "openrouter": OpenRouterHarness(getenv=getenv),
+            "vercel_ai_gateway": VercelAIGatewayHarness(getenv=getenv),
+            "lm_studio": LMStudioHarness(getenv=getenv),
+            "claude": ClaudeCLIHarness(getenv=getenv, env_provider=env_provider),
+            "codex": CodexCLIHarness(getenv=getenv, env_provider=env_provider),
+            "agy": AgyCLIHarness(getenv=getenv, env_provider=env_provider),
+            "hermes": HermesCLIHarness(getenv=getenv, env_provider=env_provider),
+        }
+
+    def reload(
+        self,
+        settings: Settings,
+        getenv: Optional[Callable[[str, str], str]] = None,
+        env_provider: Optional[Callable[[], dict[str, str]]] = None,
+    ) -> None:
+        self.settings = settings
+        fn = getenv or self._getenv
+        ep = env_provider if env_provider is not None else self._env_provider
+        self._getenv = fn
+        self._env_provider = ep
+        self._build_harnesses(fn, ep)
 
     def list_harnesses(self) -> list[dict[str, Any]]:
         default_id = self.settings.default_ai_harness.lower()

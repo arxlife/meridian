@@ -9,7 +9,7 @@ import shutil
 import time
 import uuid
 from datetime import datetime, timezone
-from typing import Any, Optional
+from typing import Any, Callable, Optional
 
 from meridian.ai.base import AIHarness
 from meridian.models import AIResponse
@@ -28,6 +28,8 @@ class _SubprocessCLIHarness(AIHarness):
         default_bin: str,
         default_model: str,
         timeout_sec: float = 45.0,
+        getenv: Callable[[str, str], str] = os.getenv,
+        env_provider: Optional[Callable[[], dict[str, str]]] = None,
     ) -> None:
         self.harness_id = harness_id
         self.display_name = display_name
@@ -35,11 +37,17 @@ class _SubprocessCLIHarness(AIHarness):
         self.default_bin = default_bin
         self.default_model = default_model
         self.timeout_sec = timeout_sec
+        self.getenv = getenv
+        self.env_provider = env_provider
 
     def _resolve_binary(self) -> Optional[str]:
-        configured = os.getenv(self.env_var, "").strip() or self.default_bin
+        configured = (self.getenv(self.env_var, "") or "").strip() or self.default_bin
         if os.path.isabs(configured) or os.path.sep in configured:
             return configured if os.path.isfile(configured) and os.access(configured, os.X_OK) else None
+        if self.env_provider is not None:
+            custom_path = self.env_provider().get("PATH")
+            if custom_path and custom_path != os.environ.get("PATH"):
+                return shutil.which(configured, path=custom_path)
         return shutil.which(configured)
 
     def _build_args(self, binary: str, prompt: str, system_prompt: Optional[str]) -> list[str]:
@@ -58,7 +66,7 @@ class _SubprocessCLIHarness(AIHarness):
             "kind": self.kind,
             "available": resolved is not None,
             "status": "ready" if resolved else "binary_not_found",
-            "binary": resolved or (os.getenv(self.env_var, "").strip() or self.default_bin),
+            "binary": resolved or ((self.getenv(self.env_var, "") or "").strip() or self.default_bin),
             "default_model": self.default_model,
         }
 
@@ -83,16 +91,18 @@ class _SubprocessCLIHarness(AIHarness):
                 ok=False,
                 content="",
                 latency_ms=0.0,
-                error=f"CLI binary '{os.getenv(self.env_var, self.default_bin)}' not found on PATH",
+                error=f"CLI binary '{(self.getenv(self.env_var, self.default_bin) or self.default_bin)}' not found on PATH",
                 created_at=now,
             )
 
         args = self._build_args(binary, prompt, system_prompt)
         try:
+            proc_env = self.env_provider() if self.env_provider is not None else None
             proc = await asyncio.create_subprocess_exec(
                 *args,
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.PIPE,
+                env=proc_env,
             )
             stdout_b, stderr_b = await asyncio.wait_for(proc.communicate(), timeout=self.timeout_sec)
             elapsed = round((time.perf_counter() - started) * 1000.0, 2)
@@ -155,20 +165,36 @@ class _SubprocessCLIHarness(AIHarness):
 
 
 class ClaudeCLIHarness(_SubprocessCLIHarness):
-    def __init__(self) -> None:
-        super().__init__("claude", "Claude Code CLI", "CLAUDE_CLI_BIN", "claude", "claude-cli")
+    def __init__(
+        self,
+        getenv: Callable[[str, str], str] = os.getenv,
+        env_provider: Optional[Callable[[], dict[str, str]]] = None,
+    ) -> None:
+        super().__init__("claude", "Claude Code CLI", "CLAUDE_CLI_BIN", "claude", "claude-cli", getenv=getenv, env_provider=env_provider)
 
 
 class CodexCLIHarness(_SubprocessCLIHarness):
-    def __init__(self) -> None:
-        super().__init__("codex", "OpenAI Codex CLI", "CODEX_CLI_BIN", "codex", "codex-cli")
+    def __init__(
+        self,
+        getenv: Callable[[str, str], str] = os.getenv,
+        env_provider: Optional[Callable[[], dict[str, str]]] = None,
+    ) -> None:
+        super().__init__("codex", "OpenAI Codex CLI", "CODEX_CLI_BIN", "codex", "codex-cli", getenv=getenv, env_provider=env_provider)
 
 
 class AgyCLIHarness(_SubprocessCLIHarness):
-    def __init__(self) -> None:
-        super().__init__("agy", "Antigravity (agy) CLI", "AGY_CLI_BIN", "agy", "agy-cli")
+    def __init__(
+        self,
+        getenv: Callable[[str, str], str] = os.getenv,
+        env_provider: Optional[Callable[[], dict[str, str]]] = None,
+    ) -> None:
+        super().__init__("agy", "Antigravity (agy) CLI", "AGY_CLI_BIN", "agy", "agy-cli", getenv=getenv, env_provider=env_provider)
 
 
 class HermesCLIHarness(_SubprocessCLIHarness):
-    def __init__(self) -> None:
-        super().__init__("hermes", "Hermes Agent CLI", "HERMES_CLI_BIN", "hermes", "hermes-cli")
+    def __init__(
+        self,
+        getenv: Callable[[str, str], str] = os.getenv,
+        env_provider: Optional[Callable[[], dict[str, str]]] = None,
+    ) -> None:
+        super().__init__("hermes", "Hermes Agent CLI", "HERMES_CLI_BIN", "hermes", "hermes-cli", getenv=getenv, env_provider=env_provider)

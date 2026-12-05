@@ -5,7 +5,7 @@ from __future__ import annotations
 import os
 import uuid
 from datetime import datetime, timezone
-from typing import Any, Optional
+from typing import Any, Callable, Optional
 
 import httpx
 
@@ -29,11 +29,11 @@ class IBKRAdapter(BrokerAdapter):
     supported_assets = [AssetClass.EQUITY, AssetClass.FUTURES, AssetClass.OPTIONS, AssetClass.FOREX]
     capabilities = ["equities", "futures", "options", "forex", "portfolio_margin", "tws_bridge"]
 
-    def __init__(self) -> None:
-        self.base_url = os.getenv("IBKR_BASE_URL", "").strip().rstrip("/")
-        self.account_id = os.getenv("IBKR_ACCOUNT_ID", "").strip()
-        self.tws_host = os.getenv("IBKR_TWS_HOST", "127.0.0.1").strip()
-        self.tws_port = int(os.getenv("IBKR_TWS_PORT", "7497") or "7497")
+    def __init__(self, getenv: Callable[[str, str], str] = os.getenv) -> None:
+        self.base_url = (getenv("IBKR_BASE_URL", "") or "").strip().rstrip("/")
+        self.account_id = (getenv("IBKR_ACCOUNT_ID", "") or "").strip()
+        self.tws_host = (getenv("IBKR_TWS_HOST", "127.0.0.1") or "127.0.0.1").strip()
+        self.tws_port = int((getenv("IBKR_TWS_PORT", "7497") or "7497").strip())
 
     def is_configured(self) -> bool:
         return bool(self.base_url and self.account_id)

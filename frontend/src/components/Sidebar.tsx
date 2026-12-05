@@ -1,6 +1,6 @@
 import React from "react";
 
-export type NavTab = "terminal" | "strategies" | "options" | "news" | "adapters" | "ai";
+export type NavTab = "terminal" | "strategies" | "options" | "news" | "adapters" | "ai" | "settings";
 
 interface SidebarProps {
   activeTab: NavTab;
@@ -16,6 +16,7 @@ const NAV_ITEMS: Array<{ id: NavTab; label: string; badgeKey?: "pos" | "strat" |
   { id: "news", label: "News & Sentiment", badgeKey: "const", badgeText: "NLP" },
   { id: "adapters", label: "Adapters & Webhooks", badgeKey: "const", badgeText: "7" },
   { id: "ai", label: "AI / CLI Harnesses", badgeKey: "const", badgeText: "7" },
+  { id: "settings", label: "Settings & Vault", badgeKey: "const", badgeText: "ENV" },
 ];
 
 export const Sidebar: React.FC<SidebarProps> = ({

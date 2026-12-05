@@ -1,0 +1,59 @@
+services:
+  meridian:
+    image: ghcr.io/arxlife/meridian:latest
+    container_name: meridian-terminal
+    ports:
+      - "${MERIDIAN_PORT:-8000}:8000"
+    environment:
+      MERIDIAN_HOST: "0.0.0.0"
+      MERIDIAN_PORT: "8000"
+      MERIDIAN_DATA_DIR: "/data"
+      MERIDIAN_HEADLESS: "0"
+    volumes:
+      - meridian_data:/data
+    labels:
+      - "com.centurylinklabs.watchtower.enable=true"
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8000/api/health"]
+      interval: 20s
+      timeout: 5s
+      retries: 3
+      start_period: 10s
+    restart: unless-stopped
+
+  meridian-headless:
+    profiles:
+      - headless
+    image: ghcr.io/arxlife/meridian:latest
+    container_name: meridian-headless
+    ports:
+      - "${MERIDIAN_HEADLESS_PORT:-8001}:8000"
+    environment:
+      MERIDIAN_HOST: "0.0.0.0"
+      MERIDIAN_PORT: "8000"
+      MERIDIAN_DATA_DIR: "/data"
+      MERIDIAN_HEADLESS: "1"
+      MERIDIAN_AUTONOMOUS: "1"
+    volumes:
+      - meridian_headless_data:/data
+    labels:
+      - "com.centurylinklabs.watchtower.enable=true"
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8000/api/health"]
+      interval: 20s
+      timeout: 5s
+      retries: 3
+      start_period: 10s
+    restart: unless-stopped
+
+  watchtower:
+    image: containrrr/watchtower:latest
+    container_name: meridian-watchtower
+    command: --label-enable --cleanup --interval 120
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock
+    restart: unless-stopped
+
+volumes:
+  meridian_data:
+  meridian_headless_data:

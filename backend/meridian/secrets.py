@@ -1,0 +1,309 @@
+"""Encrypted SQLite credential & variable vault backed by Fernet (zero .env management)."""
+
+from __future__ import annotations
+
+import os
+import re
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any, Optional
+
+from cryptography.fernet import Fernet, InvalidToken
+
+from meridian.db import Database
+
+
+_VALID_KEY_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+_MASK_PREFIX = "••••"
+
+
+@dataclass(frozen=True)
+class VariableSpec:
+    key: str
+    label: str
+    category: str  # "core" | "risk" | "brokers" | "ai" | "custom"
+    is_secret: bool = False
+    default: str = ""
+    input_type: str = "text"  # "text" | "password" | "number" | "boolean" | "select"
+    options: tuple[str, ...] = ()
+    description: str = ""
+
+
+KNOWN_VARIABLES: tuple[VariableSpec, ...] = (
+    # --- Core Engine ---
+    VariableSpec("MERIDIAN_DEFAULT_BROKER", "Active Default Broker", "core", False, "paper", "select", ("paper", "alpaca", "kraken", "ibkr", "tradovate", "ninjatrader", "tastytrade"), "Default execution broker adapter on startup."),
+    VariableSpec("MERIDIAN_AUTONOMOUS", "Autonomous Mode on Boot", "core", False, "0", "boolean", ("0", "1"), "Start autonomous trading loop automatically."),
+    VariableSpec("MERIDIAN_TICK_INTERVAL", "Engine Tick Interval (sec)", "core", False, "1.5", "number", (), "Background market/risk step interval in seconds."),
+    VariableSpec("MERIDIAN_INITIAL_CAPITAL", "Initial Paper Capital ($)", "core", False, "100000.0", "number", (), "Starting equity for fresh paper accounts."),
+    VariableSpec("MERIDIAN_WEBHOOK_SECRET", "TradingView Webhook Secret", "core", True, "", "password", (), "HMAC-SHA256 / passphrase secret protecting /api/webhooks/tradingview."),
+    VariableSpec("MERIDIAN_ALERT_WEBHOOK_URL", "Out-of-Band Alert Webhook URL", "core", True, "", "password", (), "Discord, Slack, or ntfy webhook URL for kill-switch and fill alerts."),
+    VariableSpec("MERIDIAN_AI_HARNESS", "Default AI / CLI Harness", "core", False, "openrouter", "select", ("openrouter", "vercel_ai_gateway", "lm_studio", "claude", "codex", "agy", "hermes"), "Primary AI model or CLI harness."),
+
+    # --- Risk Management ---
+    VariableSpec("MERIDIAN_RISK_PER_TRADE_PCT", "Risk Per Trade (fraction)", "risk", False, "0.01", "number", (), "Fraction of equity risked per trade stop distance (e.g. 0.01 = 1%)."),
+    VariableSpec("MERIDIAN_KELLY_FRACTION", "Kelly Multiplier", "risk", False, "0.25", "number", (), "Fractional Kelly scaling factor (0.25 = quarter Kelly)."),
+    VariableSpec("MERIDIAN_MAX_KELLY_CAP", "Max Kelly Allocation Cap", "risk", False, "0.10", "number", (), "Hard cap on fractional Kelly notional allocation per trade."),
+    VariableSpec("MERIDIAN_ATR_SL_MULT", "Initial Stop-Loss ATR Multiplier", "risk", False, "2.0", "number", (), "ATR multiple for initial stop-loss placement."),
+    VariableSpec("MERIDIAN_ATR_TP_MULT", "Take-Profit ATR Multiplier", "risk", False, "3.5", "number", (), "ATR multiple for initial take-profit target."),
+    VariableSpec("MERIDIAN_BREAKEVEN_TRIGGER_R", "Breakeven Trigger (R-multiple)", "risk", False, "1.0", "number", (), "Move SL to entry once unrealized profit reaches this R multiple."),
+    VariableSpec("MERIDIAN_TRAILING_ATR_MULT", "Trailing Stop ATR Multiplier", "risk", False, "1.75", "number", (), "ATR distance for monotonic trailing stop ratchet."),
+    VariableSpec("MERIDIAN_MAX_DAILY_DRAWDOWN_PCT", "Daily Drawdown Kill-Switch", "risk", False, "0.05", "number", (), "Halt autonomous trading if daily drawdown hits threshold (e.g. 0.05 = 5%)."),
+    VariableSpec("MERIDIAN_MAX_GROSS_LEVERAGE", "Max Gross Leverage", "risk", False, "2.0", "number", (), "Maximum gross portfolio exposure / equity."),
+    VariableSpec("MERIDIAN_MAX_OPEN_POSITIONS", "Max Open Positions", "risk", False, "12", "number", (), "Maximum concurrent open positions."),
+    VariableSpec("MERIDIAN_SENTIMENT_VETO_THRESHOLD", "Sentiment Veto Threshold", "risk", False, "-0.75", "number", (), "Block long entries when symbol sentiment falls below this score."),
+
+    # --- Broker Credentials ---
+    VariableSpec("APCA_API_KEY_ID", "Alpaca API Key ID", "brokers", False, "", "text", (), "Alpaca Markets API Key ID."),
+    VariableSpec("APCA_API_SECRET_KEY", "Alpaca API Secret Key", "brokers", True, "", "password", (), "Alpaca Markets API Secret Key."),
+    VariableSpec("APCA_API_BASE_URL", "Alpaca Base URL", "brokers", False, "https://paper-api.alpaca.markets", "text", (), "Use paper-api.alpaca.markets or api.alpaca.markets."),
+
+    VariableSpec("KRAKEN_API_KEY", "Kraken API Key", "brokers", False, "", "text", (), "Kraken Spot/Margin API Key."),
+    VariableSpec("KRAKEN_API_SECRET", "Kraken API Private Secret (b64)", "brokers", True, "", "password", (), "Kraken base64 private key for HMAC-SHA512 request signing."),
+
+    VariableSpec("IBKR_BASE_URL", "IBKR Client Portal URL", "brokers", False, "https://localhost:5000/v1/api", "text", (), "IBKR Client Portal Gateway REST URL."),
+    VariableSpec("IBKR_ACCOUNT_ID", "IBKR Account ID", "brokers", False, "", "text", (), "Interactive Brokers account identifier."),
+    VariableSpec("IBKR_TWS_HOST", "IBKR TWS / Gateway Host", "brokers", False, "127.0.0.1", "text", (), "TWS or IB Gateway socket host."),
+    VariableSpec("IBKR_TWS_PORT", "IBKR TWS / Gateway Port", "brokers", False, "7497", "number", (), "7497 paper / 7496 live."),
+
+    VariableSpec("TRADOVATE_USERNAME", "Tradovate Username", "brokers", False, "", "text", (), "Tradovate account login username."),
+    VariableSpec("TRADOVATE_PASSWORD", "Tradovate Password", "brokers", True, "", "password", (), "Tradovate account login password."),
+    VariableSpec("TRADOVATE_CID", "Tradovate Client ID (CID)", "brokers", False, "", "text", (), "Tradovate API client ID."),
+    VariableSpec("TRADOVATE_SECRET", "Tradovate API Secret", "brokers", True, "", "password", (), "Tradovate API secret."),
+    VariableSpec("TRADOVATE_ENV", "Tradovate Environment", "brokers", False, "demo", "select", ("demo", "live"), "demo or live Tradovate endpoint."),
+
+    VariableSpec("NINJATRADER_BRIDGE_URL", "NinjaTrader ATI Bridge URL", "brokers", False, "", "text", (), "HTTP bridge endpoint relaying OIF commands to NT8."),
+    VariableSpec("NINJATRADER_ACCOUNT", "NinjaTrader Account Name", "brokers", False, "Sim101", "text", (), "Target NinjaTrader account (e.g. Sim101)."),
+    VariableSpec("NINJATRADER_ATI_HOST", "NinjaTrader ATI Host", "brokers", False, "127.0.0.1", "text", (), "NinjaTrader 8 Automated Trading Interface host."),
+    VariableSpec("NINJATRADER_ATI_PORT", "NinjaTrader ATI Port", "brokers", False, "36973", "number", (), "Default NinjaTrader 8 ATI port 36973."),
+
+    VariableSpec("TASTYTRADE_USERNAME", "TastyTrade Username", "brokers", False, "", "text", (), "TastyTrade login username."),
+    VariableSpec("TASTYTRADE_PASSWORD", "TastyTrade Password", "brokers", True, "", "password", (), "TastyTrade password."),
+    VariableSpec("TASTYTRADE_ACCOUNT", "TastyTrade Account Number", "brokers", False, "", "text", (), "TastyTrade account identifier."),
+    VariableSpec("TASTYTRADE_ENV", "TastyTrade Environment", "brokers", False, "sandbox", "select", ("sandbox", "live"), "sandbox (cert) or live TastyTrade API."),
+
+    # --- AI & CLI Harnesses ---
+    VariableSpec("OPENROUTER_API_KEY", "OpenRouter API Key", "ai", True, "", "password", (), "Bearer API key for openrouter.ai."),
+    VariableSpec("OPENROUTER_MODEL", "OpenRouter Default Model", "ai", False, "anthropic/claude-3.5-sonnet", "text", (), "Model slug on OpenRouter."),
+    VariableSpec("AI_GATEWAY_API_KEY", "Vercel AI Gateway API Key", "ai", True, "", "password", (), "API key for Vercel AI Gateway."),
+    VariableSpec("VERCEL_AI_GATEWAY_URL", "Vercel AI Gateway URL", "ai", False, "https://ai-gateway.vercel.sh/v1", "text", (), "OpenAI-compatible gateway URL."),
+    VariableSpec("VERCEL_AI_MODEL", "Vercel AI Default Model", "ai", False, "openai/gpt-4o-mini", "text", (), "Default model identifier for Vercel AI Gateway."),
+    VariableSpec("LM_STUDIO_BASE_URL", "LM Studio Base URL", "ai", False, "http://localhost:1234/v1", "text", (), "Local LM Studio OpenAI-compatible URL."),
+    VariableSpec("LM_STUDIO_MODEL", "LM Studio Model", "ai", False, "local-model", "text", (), "Loaded local model name in LM Studio."),
+    VariableSpec("LM_STUDIO_API_KEY", "LM Studio API Key", "ai", True, "lm-studio", "password", (), "Optional API key if LM Studio auth is enabled."),
+    VariableSpec("CLAUDE_CLI_BIN", "Claude CLI Binary", "ai", False, "claude", "text", (), "Executable name or full path for Claude Code CLI."),
+    VariableSpec("CODEX_CLI_BIN", "Codex CLI Binary", "ai", False, "codex", "text", (), "Executable name or full path for OpenAI Codex CLI."),
+    VariableSpec("AGY_CLI_BIN", "Antigravity CLI Binary", "ai", False, "agy", "text", (), "Executable name or full path for agy CLI."),
+    VariableSpec("HERMES_CLI_BIN", "Hermes CLI Binary", "ai", False, "hermes", "text", (), "Executable name or full path for hermes CLI."),
+)
+
+KNOWN_SPEC_MAP: dict[str, VariableSpec] = {spec.key: spec for spec in KNOWN_VARIABLES}
+
+
+def mask_secret(value: str) -> str:
+    if not value:
+        return ""
+    if len(value) <= 6:
+        return _MASK_PREFIX
+    return f"{_MASK_PREFIX}{value[-4:]}"
+
+
+def is_valid_key(key: str) -> bool:
+    return bool(_VALID_KEY_RE.match(key.strip()))
+
+
+class SettingsVault:
+    """Fernet-encrypted SQLite variable store layered over os.environ (without mutating os.environ)."""
+
+    def __init__(self, db: Database, data_dir: Path) -> None:
+        self.db = db
+        self.data_dir = Path(data_dir)
+        self.data_dir.mkdir(parents=True, exist_ok=True)
+        self.key_file = self.data_dir / ".meridian.key"
+        self._fernet = self._init_fernet()
+
+    def _init_fernet(self) -> Fernet:
+        env_key = os.getenv("MERIDIAN_VAULT_KEY", "").strip()
+        if env_key:
+            return Fernet(env_key.encode("utf-8"))
+
+        if self.key_file.is_file():
+            raw_key = self.key_file.read_bytes().strip()
+            try:
+                os.chmod(self.key_file, 0o600)
+            except OSError:
+                pass
+            return Fernet(raw_key)
+
+        generated = Fernet.generate_key()
+        self.key_file.write_bytes(generated)
+        try:
+            os.chmod(self.key_file, 0o600)
+        except OSError:
+            pass
+        return Fernet(generated)
+
+    def _encrypt(self, plaintext: str) -> str:
+        return self._fernet.encrypt(plaintext.encode("utf-8")).decode("utf-8")
+
+    def _decrypt(self, ciphertext: str) -> str:
+        try:
+            return self._fernet.decrypt(ciphertext.encode("utf-8")).decode("utf-8")
+        except (InvalidToken, Exception):
+            # Fallback if stored plaintext previously or invalid token
+            return ""
+
+    def has_vault_key(self, key: str) -> bool:
+        return self.db.get_app_setting(key.strip()) is not None
+
+    def get_value(self, key: str, default: Optional[str] = None) -> Optional[str]:
+        row = self.db.get_app_setting(key.strip())
+        if row is not None:
+            raw = row["value"]
+            return self._decrypt(raw) if row["is_secret"] else raw
+        env_val = os.getenv(key)
+        if env_val is not None and env_val != "":
+            return env_val
+        spec = KNOWN_SPEC_MAP.get(key)
+        if default is not None:
+            return default
+        return spec.default if spec else None
+
+    def get_str(self, key: str, default: str = "") -> str:
+        val = self.get_value(key, default)
+        return val if val is not None else default
+
+    def resolved_env_map(self) -> dict[str, str]:
+        """Return merged os.environ + decrypted vault variables for CLI subprocesses."""
+        merged = dict(os.environ)
+        for row in self.db.list_app_settings():
+            val = self._decrypt(row["value"]) if row["is_secret"] else row["value"]
+            if val != "":
+                merged[row["key"]] = val
+        return merged
+
+    def set_var(
+        self,
+        key: str,
+        value: str,
+        is_secret: Optional[bool] = None,
+        category: Optional[str] = None,
+        description: Optional[str] = None,
+    ) -> bool:
+        clean_key = key.strip()
+        if not is_valid_key(clean_key):
+            raise ValueError(f"Invalid variable name '{key}': must match ^[A-Za-z_][A-Za-z0-9_]*$")
+
+        # Never overwrite an existing secret with its masked display placeholder
+        if value.startswith(_MASK_PREFIX):
+            return False
+
+        spec = KNOWN_SPEC_MAP.get(clean_key)
+        existing = self.db.get_app_setting(clean_key)
+
+        resolved_secret = (
+            bool(is_secret)
+            if is_secret is not None
+            else (spec.is_secret if spec else (existing["is_secret"] if existing else False))
+        )
+        resolved_cat = category or (spec.category if spec else (existing["category"] if existing else "custom"))
+        resolved_desc = (
+            description
+            if description is not None
+            else (spec.description if spec else (existing["description"] if existing else ""))
+        )
+
+        stored_val = self._encrypt(value) if resolved_secret else value
+        self.db.upsert_app_setting(
+            key=clean_key,
+            value=stored_val,
+            is_secret=resolved_secret,
+            category=resolved_cat,
+            description=resolved_desc,
+        )
+        return True
+
+    def set_many(self, updates: list[dict[str, Any]]) -> int:
+        changed = 0
+        for item in updates:
+            key = str(item.get("key", "")).strip()
+            value = str(item.get("value", ""))
+            if not key:
+                continue
+            did_write = self.set_var(
+                key=key,
+                value=value,
+                is_secret=item.get("is_secret"),
+                category=item.get("category"),
+                description=item.get("description"),
+            )
+            if did_write:
+                changed += 1
+        return changed
+
+    def delete_var(self, key: str) -> bool:
+        return self.db.delete_app_setting(key.strip())
+
+    def list_masked(self) -> list[dict[str, Any]]:
+        rows_by_key = {r["key"]: r for r in self.db.list_app_settings()}
+        out: list[dict[str, Any]] = []
+
+        for spec in KNOWN_VARIABLES:
+            row = rows_by_key.pop(spec.key, None)
+            env_val = os.getenv(spec.key, "")
+            if row is not None:
+                plain = self._decrypt(row["value"]) if row["is_secret"] else row["value"]
+                source = "vault"
+                updated_at = row["updated_at"]
+            elif env_val != "":
+                plain = env_val
+                source = "env"
+                updated_at = None
+            elif spec.default != "":
+                plain = spec.default
+                source = "default"
+                updated_at = None
+            else:
+                plain = ""
+                source = "unset"
+                updated_at = None
+
+            out.append(
+                {
+                    "key": spec.key,
+                    "label": spec.label,
+                    "category": spec.category,
+                    "is_secret": spec.is_secret,
+                    "value": mask_secret(plain) if spec.is_secret else plain,
+                    "configured": bool(plain),
+                    "source": source,
+                    "input_type": spec.input_type,
+                    "options": list(spec.options),
+                    "description": spec.description,
+                    "default": "" if spec.is_secret else spec.default,
+                    "is_custom": False,
+                    "updated_at": updated_at,
+                }
+            )
+
+        # Include arbitrary custom variables added through Web UI
+        for key, row in sorted(rows_by_key.items()):
+            plain = self._decrypt(row["value"]) if row["is_secret"] else row["value"]
+            out.append(
+                {
+                    "key": key,
+                    "label": key,
+                    "category": row["category"] or "custom",
+                    "is_secret": row["is_secret"],
+                    "value": mask_secret(plain) if row["is_secret"] else plain,
+                    "configured": bool(plain),
+                    "source": "vault",
+                    "input_type": "password" if row["is_secret"] else "text",
+                    "options": [],
+                    "description": row["description"] or "Custom environment variable",
+                    "default": "",
+                    "is_custom": True,
+                    "updated_at": row["updated_at"],
+                }
+            )
+
+        return out

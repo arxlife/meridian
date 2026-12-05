@@ -4,6 +4,7 @@ import { AdaptersView } from "./components/AdaptersView";
 import { AIView } from "./components/AIView";
 import { NewsView } from "./components/NewsView";
 import { OptionsView } from "./components/OptionsView";
+import { SettingsView } from "./components/SettingsView";
 import { Sidebar, type NavTab } from "./components/Sidebar";
 import { StrategiesLabView } from "./components/StrategiesLabView";
 import { TerminalView } from "./components/TerminalView";
@@ -192,6 +193,8 @@ export const App: React.FC = () => {
         {activeTab === "adapters" && <AdaptersView onRefresh={refreshState} onNotify={notify} />}
 
         {activeTab === "ai" && <AIView selectedSymbol={selectedSymbol} quotes={quotes} onNotify={notify} />}
+
+        {activeTab === "settings" && <SettingsView onRefresh={refreshState} onNotify={notify} />}
       </main>
     </div>
   );

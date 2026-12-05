@@ -1,0 +1,10 @@
+[Unit]
+Description=Meridian GitHub Auto-Update Runner
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+User=__MERIDIAN_USER__
+WorkingDirectory=__MERIDIAN_DIR__
+ExecStart=__MERIDIAN_DIR__/scripts/auto-update.sh

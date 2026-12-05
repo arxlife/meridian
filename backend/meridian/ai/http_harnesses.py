@@ -6,7 +6,7 @@ import os
 import time
 import uuid
 from datetime import datetime, timezone
-from typing import Any, Optional
+from typing import Any, Callable, Optional
 
 import httpx
 
@@ -130,13 +130,13 @@ class _OpenAICompatHarness(AIHarness):
 
 
 class OpenRouterHarness(_OpenAICompatHarness):
-    def __init__(self) -> None:
+    def __init__(self, getenv: Callable[[str, str], str] = os.getenv) -> None:
         super().__init__(
             harness_id="openrouter",
             display_name="OpenRouter",
             base_url="https://openrouter.ai/api/v1",
-            api_key=os.getenv("OPENROUTER_API_KEY", "").strip(),
-            default_model=os.getenv("OPENROUTER_MODEL", "anthropic/claude-3.5-sonnet").strip() or "anthropic/claude-3.5-sonnet",
+            api_key=(getenv("OPENROUTER_API_KEY", "") or "").strip(),
+            default_model=(getenv("OPENROUTER_MODEL", "anthropic/claude-3.5-sonnet") or "").strip() or "anthropic/claude-3.5-sonnet",
             require_api_key=True,
             extra_headers={
                 "HTTP-Referer": "https://github.com/arxlife/meridian",
@@ -146,26 +146,26 @@ class OpenRouterHarness(_OpenAICompatHarness):
 
 
 class VercelAIGatewayHarness(_OpenAICompatHarness):
-    def __init__(self) -> None:
-        api_key = os.getenv("AI_GATEWAY_API_KEY", "").strip() or os.getenv("VERCEL_AI_GATEWAY_API_KEY", "").strip()
+    def __init__(self, getenv: Callable[[str, str], str] = os.getenv) -> None:
+        api_key = (getenv("AI_GATEWAY_API_KEY", "") or "").strip() or (getenv("VERCEL_AI_GATEWAY_API_KEY", "") or "").strip()
         super().__init__(
             harness_id="vercel_ai_gateway",
             display_name="Vercel AI Gateway",
-            base_url=os.getenv("VERCEL_AI_GATEWAY_URL", "https://ai-gateway.vercel.sh/v1").strip() or "https://ai-gateway.vercel.sh/v1",
+            base_url=(getenv("VERCEL_AI_GATEWAY_URL", "https://ai-gateway.vercel.sh/v1") or "").strip() or "https://ai-gateway.vercel.sh/v1",
             api_key=api_key,
-            default_model=os.getenv("VERCEL_AI_MODEL", "openai/gpt-4o-mini").strip() or "openai/gpt-4o-mini",
+            default_model=(getenv("VERCEL_AI_MODEL", "openai/gpt-4o-mini") or "").strip() or "openai/gpt-4o-mini",
             require_api_key=True,
         )
 
 
 class LMStudioHarness(_OpenAICompatHarness):
-    def __init__(self) -> None:
+    def __init__(self, getenv: Callable[[str, str], str] = os.getenv) -> None:
         super().__init__(
             harness_id="lm_studio",
             display_name="LM Studio (Local OpenAI API)",
-            base_url=os.getenv("LM_STUDIO_BASE_URL", "http://localhost:1234/v1").strip() or "http://localhost:1234/v1",
-            api_key=os.getenv("LM_STUDIO_API_KEY", "lm-studio").strip(),
-            default_model=os.getenv("LM_STUDIO_MODEL", "local-model").strip() or "local-model",
+            base_url=(getenv("LM_STUDIO_BASE_URL", "http://localhost:1234/v1") or "").strip() or "http://localhost:1234/v1",
+            api_key=(getenv("LM_STUDIO_API_KEY", "lm-studio") or "").strip(),
+            default_model=(getenv("LM_STUDIO_MODEL", "local-model") or "").strip() or "local-model",
             require_api_key=False,
         )
 

@@ -1,0 +1,20 @@
+[Unit]
+Description=Meridian Autonomous Multi-Asset Trading System
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=__MERIDIAN_USER__
+WorkingDirectory=__MERIDIAN_DIR__
+Environment=PYTHONUNBUFFERED=1
+Environment=MERIDIAN_HOST=0.0.0.0
+Environment=MERIDIAN_PORT=8000
+Environment=MERIDIAN_DATA_DIR=__MERIDIAN_DIR__/data
+Environment=PYTHONPATH=__MERIDIAN_DIR__/backend
+ExecStart=__MERIDIAN_DIR__/.venv/bin/uvicorn meridian.api:app --host 0.0.0.0 --port 8000
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target

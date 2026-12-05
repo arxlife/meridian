@@ -299,3 +299,35 @@ export interface SnapshotFrame {
   equity_curve: EquityPoint[];
   sentiment: SentimentSummary;
 }
+
+export type SettingCategory = "core" | "risk" | "brokers" | "ai" | "custom";
+
+export interface SettingVariable {
+  key: string;
+  label: string;
+  category: SettingCategory;
+  is_secret: boolean;
+  value: string;
+  configured: boolean;
+  source: "vault" | "env" | "default" | "unset";
+  input_type: "text" | "password" | "number" | "boolean" | "select";
+  options: string[];
+  description: string;
+  default: string;
+  is_custom: boolean;
+  updated_at?: string | null;
+}
+
+export interface SettingsPayload {
+  variables: SettingVariable[];
+  categories: SettingCategory[];
+  vault_encrypted: boolean;
+  key_file: string;
+  custom_count: number;
+  updated_count?: number;
+  deleted?: string;
+  generated_secret?: string;
+  adapters?: BrokerAdapterInfo[];
+  harnesses?: AIHarnessInfo[];
+}
+

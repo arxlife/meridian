@@ -10,7 +10,7 @@ import time
 import urllib.parse
 import uuid
 from datetime import datetime, timezone
-from typing import Any, Optional
+from typing import Any, Callable, Optional
 
 import httpx
 
@@ -53,9 +53,9 @@ class KrakenAdapter(BrokerAdapter):
     supported_assets = [AssetClass.CRYPTO]
     capabilities = ["spot_crypto", "margin_crypto", "hmac_sha512_auth", "limit_and_market"]
 
-    def __init__(self) -> None:
-        self.api_key = os.getenv("KRAKEN_API_KEY", "").strip()
-        self.api_secret = os.getenv("KRAKEN_API_SECRET", "").strip()
+    def __init__(self, getenv: Callable[[str, str], str] = os.getenv) -> None:
+        self.api_key = (getenv("KRAKEN_API_KEY", "") or "").strip()
+        self.api_secret = (getenv("KRAKEN_API_SECRET", "") or "").strip()
         self.base_url = "https://api.kraken.com"
 
     def is_configured(self) -> bool:

@@ -1,0 +1,10 @@
+[Unit]
+Description=Run Meridian auto-update check every 2 minutes
+
+[Timer]
+OnBootSec=1min
+OnUnitActiveSec=2min
+Unit=meridian-updater.service
+
+[Install]
+WantedBy=timers.target

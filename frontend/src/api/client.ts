@@ -12,6 +12,7 @@ import type {
   OrderType,
   Quote,
   SentimentSummary,
+  SettingsPayload,
   SnapshotFrame,
   StrategyInfo,
   StrategySignal,
@@ -174,6 +175,21 @@ export const api = {
     symbol?: string;
   }) => req<AIResponse>("/api/ai/complete", { method: "POST", body: JSON.stringify(payload) }),
   getAIHistory: () => req<Array<AIResponse & { prompt: string }>>("/api/ai/history"),
+
+  getSettings: () => req<SettingsPayload>("/api/settings"),
+  updateSettings: (
+    updates: Array<{
+      key: string;
+      value: string;
+      is_secret?: boolean;
+      category?: string;
+      description?: string;
+    }>
+  ) => req<SettingsPayload>("/api/settings", { method: "PUT", body: JSON.stringify({ updates }) }),
+  deleteSetting: (key: string) =>
+    req<SettingsPayload>(`/api/settings/${encodeURIComponent(key)}`, { method: "DELETE" }),
+  generateWebhookSecret: () =>
+    req<SettingsPayload>("/api/settings/generate-webhook-secret", { method: "POST" }),
 };
 
 export function createMeridianSocket(

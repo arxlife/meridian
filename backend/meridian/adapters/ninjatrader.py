@@ -5,7 +5,7 @@ from __future__ import annotations
 import os
 import uuid
 from datetime import datetime, timezone
-from typing import Any, Optional
+from typing import Any, Callable, Optional
 
 import httpx
 
@@ -47,11 +47,11 @@ class NinjaTraderAdapter(BrokerAdapter):
     supported_assets = [AssetClass.FUTURES, AssetClass.FOREX, AssetClass.EQUITY]
     capabilities = ["ati_oif_commands", "futures", "forex", "sim_and_live_accounts"]
 
-    def __init__(self) -> None:
-        self.bridge_url = os.getenv("NINJATRADER_BRIDGE_URL", "").strip().rstrip("/")
-        self.account = os.getenv("NINJATRADER_ACCOUNT", "Sim101").strip()
-        self.ati_host = os.getenv("NINJATRADER_ATI_HOST", "127.0.0.1").strip()
-        self.ati_port = int(os.getenv("NINJATRADER_ATI_PORT", "36973") or "36973")
+    def __init__(self, getenv: Callable[[str, str], str] = os.getenv) -> None:
+        self.bridge_url = (getenv("NINJATRADER_BRIDGE_URL", "") or "").strip().rstrip("/")
+        self.account = (getenv("NINJATRADER_ACCOUNT", "Sim101") or "Sim101").strip()
+        self.ati_host = (getenv("NINJATRADER_ATI_HOST", "127.0.0.1") or "127.0.0.1").strip()
+        self.ati_port = int((getenv("NINJATRADER_ATI_PORT", "36973") or "36973").strip())
 
     def is_configured(self) -> bool:
         return bool(self.bridge_url)

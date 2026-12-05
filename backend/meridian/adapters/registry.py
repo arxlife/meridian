@@ -2,7 +2,8 @@
 
 from __future__ import annotations
 
-from typing import Any, Optional
+import os
+from typing import Any, Callable, Optional
 
 from meridian.adapters.alpaca import AlpacaAdapter
 from meridian.adapters.base import BrokerAdapter
@@ -25,23 +26,44 @@ class AdapterRegistry:
         settings: Settings,
         market_data: MarketDataHub,
         db: Optional[Database] = None,
+        getenv: Callable[[str, str], str] = os.getenv,
     ) -> None:
         self.settings = settings
         self.db = db
+        self._getenv = getenv
         self.paper = PaperAdapter(settings=settings, market_data=market_data, db=db)
-        self._adapters: dict[str, BrokerAdapter] = {
-            "paper": self.paper,
-            "alpaca": AlpacaAdapter(),
-            "kraken": KrakenAdapter(),
-            "ibkr": IBKRAdapter(),
-            "tradovate": TradovateAdapter(),
-            "ninjatrader": NinjaTraderAdapter(),
-            "tastytrade": TastyTradeAdapter(),
-        }
+        self._adapters: dict[str, BrokerAdapter] = {}
+        self._rebuild_external(getenv)
         requested = settings.default_broker.lower()
         saved_active = db.get_state("active_broker") if db else None
         candidate = str(saved_active or requested).lower()
         self.active_broker: str = candidate if candidate in self._adapters else "paper"
+
+    def _rebuild_external(self, getenv: Callable[[str, str], str]) -> None:
+        self._adapters = {
+            "paper": self.paper,
+            "alpaca": AlpacaAdapter(getenv=getenv),
+            "kraken": KrakenAdapter(getenv=getenv),
+            "ibkr": IBKRAdapter(getenv=getenv),
+            "tradovate": TradovateAdapter(getenv=getenv),
+            "ninjatrader": NinjaTraderAdapter(getenv=getenv),
+            "tastytrade": TastyTradeAdapter(getenv=getenv),
+        }
+
+    def reload(
+        self,
+        settings: Settings,
+        getenv: Optional[Callable[[str, str], str]] = None,
+    ) -> None:
+        self.settings = settings
+        self.paper.settings = settings
+        fn = getenv or self._getenv
+        self._getenv = fn
+        self._rebuild_external(fn)
+        if settings.default_broker.lower() in self._adapters:
+            saved_active = self.db.get_state("active_broker") if self.db else None
+            if not saved_active:
+                self.active_broker = settings.default_broker.lower()
 
     def list_adapters(self) -> list[dict[str, Any]]:
         return [a.descriptor(self.active_broker) for a in self._adapters.values()]

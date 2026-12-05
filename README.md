@@ -18,18 +18,40 @@ Meridian is an institutional multi-asset autonomous trading workstation combinin
 - **7 Pluggable Execution Broker Adapters + TradingView Webhooks**:
   - `paper` (full stateful multi-asset simulator), `alpaca`, `kraken` (HMAC-SHA512), `ibkr`, `tradovate`, `ninjatrader` (ATI/OIF commands), `tastytrade`
   - `POST /api/webhooks/tradingview` with HMAC-SHA256 / passphrase verification and replay/duplicate protection
+- **Encrypted Web UI Settings Vault (Zero `.env` Needed)**: Configure broker credentials, AI keys, risk thresholds, TradingView webhook secrets, and arbitrary custom environment variables directly in the **Settings & Vault** tab (`GET/PUT /api/settings`). Secrets are encrypted at rest with Fernet (`data/.meridian.key`) inside SQLite (`app_settings`) and hot-reload adapters and AI harnesses immediately without restarting or editing `.env`.
 - **7 AI & CLI Harnesses**: `openrouter`, `vercel_ai_gateway`, `lm_studio`, `claude`, `codex`, `agy`, `hermes` (safe `asyncio.create_subprocess_exec`, never `shell=True`).
 
-## Quick Start
+## Quick Start (Zero `.env` Required)
 
 ```bash
-cp .env.example .env
 ./start.sh               # Full UI + API on http://localhost:8000
 ./start.sh --dev         # Backend reload (:8000) + Vite HMR (:5173)
 ./start.sh --headless    # API-only autonomous mode (MERIDIAN_HEADLESS=1)
 ```
 
-### Docker & Headless Profile
+Once running, open the **Settings & Vault** tab in the Web UI to add broker API keys, AI keys, risk parameters, or custom variables.
+
+### Home Container Auto-Update (CI/CD)
+
+Every push to `main` triggers [`.github/workflows/ci-cd.yml`](.github/workflows/ci-cd.yml) to run `pytest`, build the frontend, and publish multi-arch container images (`linux/amd64`, `linux/arm64`) to `ghcr.io/arxlife/meridian:latest`.
+
+**Option A — Docker Container + Watchtower (Auto-pulls every 2 minutes):**
+
+```bash
+docker compose -f docker-compose.prod.yml up -d
+# Or headless autonomous mode:
+docker compose -f docker-compose.prod.yml --profile headless up -d
+```
+
+**Option B — Native Linux / Proxmox LXC (`systemd` + Auto-Rollback):**
+
+```bash
+sudo ./scripts/install-systemd.sh
+```
+
+This installs `meridian.service` and `meridian-updater.timer` (running [`scripts/auto-update.sh`](scripts/auto-update.sh) every 2 minutes with `flock` locking, incremental dependency/frontend rebuilds, `/api/health` verification, and automatic `git reset` rollback if an update fails health checks).
+
+### Local Docker Build
 
 ```bash
 docker compose up --build -d
@@ -47,8 +69,13 @@ docker compose --profile headless up --build -d meridian-headless
 ./meridian-cli adapters list
 ```
 
+### Architecture & Strategy Research
+
+See [`docs/AUTONOMY_AND_STRATEGY_RESEARCH.md`](docs/AUTONOMY_AND_STRATEGY_RESEARCH.md) for the full 23/5 equities & 24/7 crypto autonomy roadmap and empirical day-trading / scalping strategy research.
+
 ### Running Tests
 
 ```bash
 .venv/bin/pytest -v
 ```
+

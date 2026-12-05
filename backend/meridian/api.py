@@ -70,8 +70,24 @@ class SizePreviewPayload(BaseModel):
     side: OrderSide = OrderSide.BUY
 
 
+import secrets as py_secrets
+
+
 class PortfolioGreeksPayload(BaseModel):
     positions: list[dict[str, Any]]
+
+
+class SettingUpdateItem(BaseModel):
+    key: str
+    value: str
+    is_secret: Optional[bool] = None
+    category: Optional[str] = None
+    description: Optional[str] = None
+
+
+class SettingsUpdatePayload(BaseModel):
+    updates: list[SettingUpdateItem]
+
 
 
 def _resolve_frontend_dist() -> Optional[Path]:
@@ -553,6 +569,62 @@ def create_app(
     @app.get("/api/ai/history")
     async def list_ai_history(limit: int = 30) -> list[dict[str, Any]]:
         return engine.ai.history(limit=limit)
+
+    # --- Encrypted Settings & Credential Vault ---
+
+    def _settings_response() -> dict[str, Any]:
+        vars_list = engine.vault.list_masked()
+        return {
+            "variables": vars_list,
+            "categories": ["core", "risk", "brokers", "ai", "custom"],
+            "vault_encrypted": True,
+            "key_file": str(engine.vault.key_file),
+            "custom_count": sum(1 for v in vars_list if v.get("is_custom")),
+        }
+
+    @app.get("/api/settings")
+    async def get_settings() -> dict[str, Any]:
+        return _settings_response()
+
+    @app.put("/api/settings")
+    async def update_settings(payload: SettingsUpdatePayload) -> dict[str, Any]:
+        try:
+            updates_raw = [u.model_dump() for u in payload.updates]
+            changed = engine.vault.set_many(updates_raw)
+            changed_keys = {u.key.strip() for u in payload.updates if not u.value.startswith("••••")}
+            await engine.reload_from_vault(changed_keys=changed_keys)
+            return {
+                "updated_count": changed,
+                **_settings_response(),
+                "adapters": engine.adapters.list_adapters(),
+                "harnesses": engine.ai.list_harnesses(),
+            }
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
+
+    @app.delete("/api/settings/{key}")
+    async def delete_setting(key: str) -> dict[str, Any]:
+        deleted = engine.vault.delete_var(key)
+        if not deleted:
+            raise HTTPException(status_code=404, detail=f"Setting override '{key}' not found in vault")
+        await engine.reload_from_vault(changed_keys={key})
+        return {
+            "deleted": key,
+            **_settings_response(),
+            "adapters": engine.adapters.list_adapters(),
+            "harnesses": engine.ai.list_harnesses(),
+        }
+
+    @app.post("/api/settings/generate-webhook-secret")
+    async def generate_webhook_secret() -> dict[str, Any]:
+        token = py_secrets.token_urlsafe(32)
+        engine.vault.set_var("MERIDIAN_WEBHOOK_SECRET", token, is_secret=True, category="core")
+        await engine.reload_from_vault(changed_keys={"MERIDIAN_WEBHOOK_SECRET"})
+        return {
+            "key": "MERIDIAN_WEBHOOK_SECRET",
+            "generated_secret": token,
+            **_settings_response(),
+        }
 
     # --- WebSocket Stream ---
 

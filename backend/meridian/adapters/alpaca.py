@@ -5,7 +5,7 @@ from __future__ import annotations
 import os
 import uuid
 from datetime import datetime, timezone
-from typing import Any, Optional
+from typing import Any, Callable, Optional
 
 import httpx
 
@@ -33,10 +33,10 @@ class AlpacaAdapter(BrokerAdapter):
     supported_assets = [AssetClass.EQUITY, AssetClass.CRYPTO, AssetClass.OPTIONS]
     capabilities = ["equities", "crypto", "options", "paper_and_live", "bracket_orders"]
 
-    def __init__(self) -> None:
-        self.api_key = os.getenv("APCA_API_KEY_ID", "").strip()
-        self.api_secret = os.getenv("APCA_API_SECRET_KEY", "").strip()
-        self.base_url = os.getenv("APCA_API_BASE_URL", "https://paper-api.alpaca.markets").rstrip("/")
+    def __init__(self, getenv: Callable[[str, str], str] = os.getenv) -> None:
+        self.api_key = (getenv("APCA_API_KEY_ID", "") or "").strip()
+        self.api_secret = (getenv("APCA_API_SECRET_KEY", "") or "").strip()
+        self.base_url = (getenv("APCA_API_BASE_URL", "https://paper-api.alpaca.markets") or "https://paper-api.alpaca.markets").rstrip("/")
 
     def is_configured(self) -> bool:
         return bool(self.api_key and self.api_secret)

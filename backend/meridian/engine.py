@@ -4,8 +4,9 @@ from __future__ import annotations
 
 import asyncio
 import logging
+from dataclasses import replace
 from datetime import datetime, timezone
-from typing import Any, Optional
+from typing import Any, Callable, Optional
 
 from fastapi import WebSocket
 
@@ -25,10 +26,31 @@ from meridian.models import (
     SignalAction,
 )
 from meridian.risk.manager import RiskManager
+from meridian.secrets import SettingsVault
 from meridian.sentiment.engine import SentimentEngine
 from meridian.strategies.implementations import StrategyRegistry
 
 logger = logging.getLogger("meridian.engine")
+
+_VAULT_SETTINGS_MAP: dict[str, tuple[str, Callable[[str], Any]]] = {
+    "MERIDIAN_AUTONOMOUS": ("autonomous", lambda v: v.strip().lower() in {"1", "true", "yes", "on"}),
+    "MERIDIAN_TICK_INTERVAL": ("tick_interval", lambda v: float(v.strip())),
+    "MERIDIAN_DEFAULT_BROKER": ("default_broker", lambda v: v.strip().lower()),
+    "MERIDIAN_INITIAL_CAPITAL": ("initial_capital", lambda v: float(v.strip())),
+    "MERIDIAN_WEBHOOK_SECRET": ("webhook_secret", lambda v: v.strip()),
+    "MERIDIAN_RISK_PER_TRADE_PCT": ("risk_per_trade_pct", lambda v: float(v.strip())),
+    "MERIDIAN_KELLY_FRACTION": ("kelly_fraction", lambda v: float(v.strip())),
+    "MERIDIAN_MAX_KELLY_CAP": ("max_kelly_cap", lambda v: float(v.strip())),
+    "MERIDIAN_ATR_SL_MULT": ("atr_sl_mult", lambda v: float(v.strip())),
+    "MERIDIAN_ATR_TP_MULT": ("atr_tp_mult", lambda v: float(v.strip())),
+    "MERIDIAN_BREAKEVEN_TRIGGER_R": ("breakeven_trigger_r", lambda v: float(v.strip())),
+    "MERIDIAN_TRAILING_ATR_MULT": ("trailing_atr_mult", lambda v: float(v.strip())),
+    "MERIDIAN_MAX_DAILY_DRAWDOWN_PCT": ("max_daily_drawdown_pct", lambda v: float(v.strip())),
+    "MERIDIAN_MAX_GROSS_LEVERAGE": ("max_gross_leverage", lambda v: float(v.strip())),
+    "MERIDIAN_MAX_OPEN_POSITIONS": ("max_open_positions", lambda v: int(float(v.strip()))),
+    "MERIDIAN_SENTIMENT_VETO_THRESHOLD": ("sentiment_veto_threshold", lambda v: float(v.strip())),
+    "MERIDIAN_AI_HARNESS": ("default_ai_harness", lambda v: v.strip().lower()),
+}
 
 
 class WebSocketHub:
@@ -68,14 +90,22 @@ class MeridianEngine:
     """Core autonomous trading orchestrator connecting data, strategies, risk, adapters, sentiment, and AI."""
 
     def __init__(self, settings: Optional[Settings] = None) -> None:
-        self.settings = settings or Settings.from_env()
+        self._base_settings = settings or Settings.from_env()
+        self.settings = replace(self._base_settings)
         self.db = Database(self.settings.resolved_db_path)
+        self.vault = SettingsVault(self.db, self.settings.resolved_data_dir)
+        self._apply_vault_to_settings()
         self.market_data = MarketDataHub()
         self.risk = RiskManager(self.settings)
         self.strategies = StrategyRegistry(db=self.db)
         self.lab = WalkForwardLab(registry=self.strategies, db=self.db)
         self.sentiment = SentimentEngine(db=self.db)
-        self.adapters = AdapterRegistry(settings=self.settings, market_data=self.market_data, db=self.db)
+        self.adapters = AdapterRegistry(
+            settings=self.settings,
+            market_data=self.market_data,
+            db=self.db,
+            getenv=self.vault.get_str,
+        )
         self.webhooks = TradingViewWebhookHandler(
             settings=self.settings,
             adapters=self.adapters,
@@ -84,7 +114,12 @@ class MeridianEngine:
             sentiment=self.sentiment,
             db=self.db,
         )
-        self.ai = AIHarnessRouter(settings=self.settings, db=self.db)
+        self.ai = AIHarnessRouter(
+            settings=self.settings,
+            db=self.db,
+            getenv=self.vault.get_str,
+            env_provider=self.vault.resolved_env_map,
+        )
         self.ws_hub = WebSocketHub()
 
         self._loop_task: Optional[asyncio.Task[None]] = None
@@ -391,3 +426,35 @@ class MeridianEngine:
         ctx = self.build_ai_context(symbol=req.symbol)
         resp = await self.ai.complete(req, context_summary=ctx)
         return resp.model_dump()
+
+    def _apply_vault_to_settings(self) -> None:
+        merged = replace(self._base_settings)
+        for env_key, (attr_name, parser) in _VAULT_SETTINGS_MAP.items():
+            if self.vault.has_vault_key(env_key):
+                raw = self.vault.get_value(env_key)
+                if raw is not None and (raw != "" or env_key == "MERIDIAN_WEBHOOK_SECRET"):
+                    try:
+                        setattr(merged, attr_name, parser(raw))
+                    except (ValueError, TypeError):
+                        pass
+        self.settings = merged
+
+    async def reload_from_vault(self, changed_keys: Optional[set[str]] = None) -> None:
+        self._apply_vault_to_settings()
+        self.risk.settings = self.settings
+        self.webhooks.settings = self.settings
+        self.adapters.reload(self.settings, getenv=self.vault.get_str)
+        if changed_keys and "MERIDIAN_DEFAULT_BROKER" in changed_keys:
+            if self.settings.default_broker in {a["adapter_id"] for a in self.adapters.list_adapters()}:
+                self.adapters.set_active(self.settings.default_broker)
+        self.ai.reload(
+            self.settings,
+            getenv=self.vault.get_str,
+            env_provider=self.vault.resolved_env_map,
+        )
+        try:
+            snap = await self.snapshot_payload(extra={"event": "settings_reloaded"})
+            await self.ws_hub.broadcast(snap)
+        except Exception:
+            pass
+

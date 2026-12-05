@@ -7,29 +7,32 @@ from dataclasses import dataclass
 from pathlib import Path
 
 
-def _env_bool(name: str, default: bool) -> bool:
-    raw = os.getenv(name)
+from typing import Callable, Optional
+
+
+def _env_bool(name: str, default: bool, getenv: Callable[[str, Optional[str]], Optional[str]] = os.getenv) -> bool:
+    raw = getenv(name, None)
     if raw is None or raw.strip() == "":
         return default
     return raw.strip().lower() in {"1", "true", "yes", "on"}
 
 
-def _env_int(name: str, default: int) -> int:
-    raw = os.getenv(name)
+def _env_int(name: str, default: int, getenv: Callable[[str, Optional[str]], Optional[str]] = os.getenv) -> int:
+    raw = getenv(name, None)
     if raw is None or raw.strip() == "":
         return default
     return int(raw.strip())
 
 
-def _env_float(name: str, default: float) -> float:
-    raw = os.getenv(name)
+def _env_float(name: str, default: float, getenv: Callable[[str, Optional[str]], Optional[str]] = os.getenv) -> float:
+    raw = getenv(name, None)
     if raw is None or raw.strip() == "":
         return default
     return float(raw.strip())
 
 
-def _env_str(name: str, default: str) -> str:
-    raw = os.getenv(name)
+def _env_str(name: str, default: str, getenv: Callable[[str, Optional[str]], Optional[str]] = os.getenv) -> str:
+    raw = getenv(name, None)
     if raw is None or raw.strip() == "":
         return default
     return raw.strip()
@@ -85,32 +88,35 @@ class Settings:
         return self.resolved_data_dir / "meridian.db"
 
     @classmethod
-    def from_env(cls) -> "Settings":
+    def from_env(
+        cls,
+        getenv: Callable[[str, Optional[str]], Optional[str]] = os.getenv,
+    ) -> "Settings":
         return cls(
-            host=_env_str("MERIDIAN_HOST", "0.0.0.0"),
-            port=_env_int("MERIDIAN_PORT", 8000),
-            data_dir=_env_str("MERIDIAN_DATA_DIR", "./data"),
-            db_path=_env_str("MERIDIAN_DB_PATH", ""),
-            headless=_env_bool("MERIDIAN_HEADLESS", False),
-            autonomous=_env_bool("MERIDIAN_AUTONOMOUS", False),
-            tick_interval=_env_float("MERIDIAN_TICK_INTERVAL", 1.5),
-            default_broker=_env_str("MERIDIAN_DEFAULT_BROKER", "paper"),
-            initial_capital=_env_float("MERIDIAN_INITIAL_CAPITAL", 100_000.0),
-            webhook_secret=_env_str("MERIDIAN_WEBHOOK_SECRET", ""),
-            log_level=_env_str("MERIDIAN_LOG_LEVEL", "INFO"),
-            risk_per_trade_pct=_env_float("MERIDIAN_RISK_PER_TRADE_PCT", 0.01),
-            kelly_fraction=_env_float("MERIDIAN_KELLY_FRACTION", 0.25),
-            max_kelly_cap=_env_float("MERIDIAN_MAX_KELLY_CAP", 0.10),
-            atr_sl_mult=_env_float("MERIDIAN_ATR_SL_MULT", 2.0),
-            atr_tp_mult=_env_float("MERIDIAN_ATR_TP_MULT", 3.5),
-            breakeven_trigger_r=_env_float("MERIDIAN_BREAKEVEN_TRIGGER_R", 1.0),
-            trailing_atr_mult=_env_float("MERIDIAN_TRAILING_ATR_MULT", 1.75),
-            max_daily_drawdown_pct=_env_float("MERIDIAN_MAX_DAILY_DRAWDOWN_PCT", 0.05),
-            max_gross_leverage=_env_float("MERIDIAN_MAX_GROSS_LEVERAGE", 2.0),
-            max_open_positions=_env_int("MERIDIAN_MAX_OPEN_POSITIONS", 12),
-            max_symbol_exposure_pct=_env_float("MERIDIAN_MAX_SYMBOL_EXPOSURE_PCT", 0.25),
-            sentiment_veto_threshold=_env_float("MERIDIAN_SENTIMENT_VETO_THRESHOLD", -0.75),
-            paper_slippage_bps=_env_float("MERIDIAN_PAPER_SLIPPAGE_BPS", 3.0),
-            paper_commission_bps=_env_float("MERIDIAN_PAPER_COMMISSION_BPS", 2.0),
-            default_ai_harness=_env_str("MERIDIAN_AI_HARNESS", "openrouter"),
+            host=_env_str("MERIDIAN_HOST", "0.0.0.0", getenv),
+            port=_env_int("MERIDIAN_PORT", 8000, getenv),
+            data_dir=_env_str("MERIDIAN_DATA_DIR", "./data", getenv),
+            db_path=_env_str("MERIDIAN_DB_PATH", "", getenv),
+            headless=_env_bool("MERIDIAN_HEADLESS", False, getenv),
+            autonomous=_env_bool("MERIDIAN_AUTONOMOUS", False, getenv),
+            tick_interval=_env_float("MERIDIAN_TICK_INTERVAL", 1.5, getenv),
+            default_broker=_env_str("MERIDIAN_DEFAULT_BROKER", "paper", getenv),
+            initial_capital=_env_float("MERIDIAN_INITIAL_CAPITAL", 100_000.0, getenv),
+            webhook_secret=_env_str("MERIDIAN_WEBHOOK_SECRET", "", getenv),
+            log_level=_env_str("MERIDIAN_LOG_LEVEL", "INFO", getenv),
+            risk_per_trade_pct=_env_float("MERIDIAN_RISK_PER_TRADE_PCT", 0.01, getenv),
+            kelly_fraction=_env_float("MERIDIAN_KELLY_FRACTION", 0.25, getenv),
+            max_kelly_cap=_env_float("MERIDIAN_MAX_KELLY_CAP", 0.10, getenv),
+            atr_sl_mult=_env_float("MERIDIAN_ATR_SL_MULT", 2.0, getenv),
+            atr_tp_mult=_env_float("MERIDIAN_ATR_TP_MULT", 3.5, getenv),
+            breakeven_trigger_r=_env_float("MERIDIAN_BREAKEVEN_TRIGGER_R", 1.0, getenv),
+            trailing_atr_mult=_env_float("MERIDIAN_TRAILING_ATR_MULT", 1.75, getenv),
+            max_daily_drawdown_pct=_env_float("MERIDIAN_MAX_DAILY_DRAWDOWN_PCT", 0.05, getenv),
+            max_gross_leverage=_env_float("MERIDIAN_MAX_GROSS_LEVERAGE", 2.0, getenv),
+            max_open_positions=_env_int("MERIDIAN_MAX_OPEN_POSITIONS", 12, getenv),
+            max_symbol_exposure_pct=_env_float("MERIDIAN_MAX_SYMBOL_EXPOSURE_PCT", 0.25, getenv),
+            sentiment_veto_threshold=_env_float("MERIDIAN_SENTIMENT_VETO_THRESHOLD", -0.75, getenv),
+            paper_slippage_bps=_env_float("MERIDIAN_PAPER_SLIPPAGE_BPS", 3.0, getenv),
+            paper_commission_bps=_env_float("MERIDIAN_PAPER_COMMISSION_BPS", 2.0, getenv),
+            default_ai_harness=_env_str("MERIDIAN_AI_HARNESS", "openrouter", getenv),
         )

@@ -5,7 +5,7 @@ from __future__ import annotations
 import os
 import uuid
 from datetime import datetime, timezone
-from typing import Any, Optional
+from typing import Any, Callable, Optional
 
 import httpx
 
@@ -29,11 +29,11 @@ class TastyTradeAdapter(BrokerAdapter):
     supported_assets = [AssetClass.EQUITY, AssetClass.OPTIONS, AssetClass.FUTURES]
     capabilities = ["multi_leg_options", "equities", "futures", "sandbox_and_prod"]
 
-    def __init__(self) -> None:
-        self.username = os.getenv("TASTYTRADE_USERNAME", "").strip()
-        self.password = os.getenv("TASTYTRADE_PASSWORD", "").strip()
-        self.account = os.getenv("TASTYTRADE_ACCOUNT", "").strip()
-        self.env = os.getenv("TASTYTRADE_ENV", "sandbox").strip().lower()
+    def __init__(self, getenv: Callable[[str, str], str] = os.getenv) -> None:
+        self.username = (getenv("TASTYTRADE_USERNAME", "") or "").strip()
+        self.password = (getenv("TASTYTRADE_PASSWORD", "") or "").strip()
+        self.account = (getenv("TASTYTRADE_ACCOUNT", "") or "").strip()
+        self.env = (getenv("TASTYTRADE_ENV", "sandbox") or "sandbox").strip().lower()
         self.base_url = (
             "https://api.tastyworks.com" if self.env == "live" else "https://api.cert.tastyworks.com"
         )
