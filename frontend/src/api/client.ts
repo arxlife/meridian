@@ -21,23 +21,31 @@ import type {
 
 async function req<T>(path: string, init?: RequestInit): Promise<T> {
   const res = await fetch(path, {
+    ...init,
     headers: {
       "Content-Type": "application/json",
       ...(init?.headers ?? {}),
     },
-    ...init,
   });
+  const rawText = await res.text();
   if (!res.ok) {
-    let msg = `HTTP ${res.status}`;
-    try {
-      const errBody = await res.json();
-      msg = errBody.detail || JSON.stringify(errBody);
-    } catch {
-      msg = await res.text();
+    let msg = `HTTP ${res.status} (${path})`;
+    if (rawText) {
+      try {
+        const errBody = JSON.parse(rawText);
+        const detail = errBody.detail
+          ? typeof errBody.detail === "string"
+            ? errBody.detail
+            : JSON.stringify(errBody.detail)
+          : rawText;
+        msg = `HTTP ${res.status}: ${detail}`;
+      } catch {
+        msg = `HTTP ${res.status}: ${rawText.slice(0, 300)}`;
+      }
     }
     throw new Error(msg);
   }
-  return (await res.json()) as T;
+  return (rawText ? JSON.parse(rawText) : null) as T;
 }
 
 export const api = {

@@ -49,6 +49,7 @@ ensure_frontend_build() {
 MODE="${1:-default}"
 HOST="${MERIDIAN_HOST:-0.0.0.0}"
 PORT="${MERIDIAN_PORT:-8000}"
+export PYTHONUNBUFFERED=1
 
 case "$MODE" in
   --help|-h)
