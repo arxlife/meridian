@@ -807,6 +807,10 @@ export interface AttributionGroup {
   profit_factor: number;
   avg_r: number;
   expectancy: number;
+  avg_mae_r?: number;
+  avg_mfe_r?: number;
+  capture_efficiency?: number;
+  avg_slippage_bps?: number;
 }
 
 export interface TradeJournalEntry {
@@ -827,6 +831,10 @@ export interface TradeJournalEntry {
   return_pct: number;
   r_multiple: number;
   hold_seconds: number;
+  mae_r?: number;
+  mfe_r?: number;
+  signal_price?: number | null;
+  slippage_bps?: number;
   entry_reason?: string | null;
   exit_reason?: string | null;
   regime?: string | null;
@@ -861,6 +869,17 @@ export interface AutonomyConfig {
   auto_review_on_stop: boolean;
   auto_reverse_on_trend_flip?: boolean;
   trend_reversal_adx?: number;
+  mtf_alignment_enabled?: boolean;
+  mtf_strict_filter?: boolean;
+  correlation_guard_enabled?: boolean;
+  max_pairwise_correlation?: number;
+  pyramiding_enabled?: boolean;
+  max_pyramid_adds?: number;
+  shadow_tracking_enabled?: boolean;
+  cost_vs_edge_guard?: boolean;
+  smart_limit_execution?: boolean;
+  equity_session_guard?: boolean;
+  ai_catalyst_veto_enabled?: boolean;
 }
 
 export interface AutonomyStatusPayload {
@@ -979,7 +998,10 @@ export interface StrategyReviewSnapshot {
   max_drawdown: number;
   rank_score: number;
   delta_pnl: number;
-  recommendation: "promote" | "hold" | "tune" | "pause" | "collect_data" | string;
+  shadow_trades?: number;
+  shadow_pf?: number | null;
+  shadow_avg_r?: number | null;
+  recommendation: "promote" | "hold" | "tune" | "pause" | "re_enable" | "collect_data" | string;
   notes: string;
 }
 
@@ -1003,7 +1025,7 @@ export interface StrategyReviewRunResponse {
   created_at: string;
   window_days: number;
   auto_apply: boolean;
-  applied_actions: Array<{ action: string; strategy_id: string; net_pnl: number }>;
+  applied_actions: Array<{ action: string; strategy_id: string; net_pnl?: number }>;
   leaderboard: StrategyReviewSnapshot[];
 }
 
@@ -1041,4 +1063,88 @@ export interface NotificationLogEntry {
   error?: string | null;
   metadata?: Record<string, unknown>;
   created_at: string;
+}
+
+export interface BlackoutWindow {
+  blackout_id: string;
+  title: string;
+  scope: string;
+  symbol?: string | null;
+  start_at: string;
+  end_at: string;
+  reason: string;
+  created_at: string;
+}
+
+export interface ShadowRecoveryItem {
+  strategy_id: string;
+  trade_count: number;
+  wins: number;
+  losses?: number;
+  win_rate: number;
+  profit_factor: number;
+  avg_r: number;
+  net_r: number;
+  net_pnl_est?: number;
+  open_virtual_count: number;
+  eligible_for_reenable: boolean;
+}
+
+export interface IntelligenceSnapshot {
+  timestamp: string;
+  macro: Record<string, { bias: string; breadth_pct: number; anchor_adx: number; vol_regime: string }>;
+  symbols: Array<{
+    symbol: string;
+    asset_class: string;
+    regime: string;
+    adx: number;
+    htf_timeframe: string;
+    htf_trend: string;
+    htf_adx: number;
+    aligned_long: boolean;
+    aligned_short: boolean;
+    rs_rank: number;
+    ret_20_pct: number;
+    quote_age_ms: number;
+    is_stale: boolean;
+    data_source: string;
+  }>;
+  correlation: {
+    symbols: string[];
+    matrix: number[][];
+    high_pairs: Array<{ sym_a: string; sym_b: string; corr: number }>;
+  };
+  streams: {
+    enabled: boolean;
+    active: boolean;
+    total_messages: number;
+    stale_symbols?: Record<string, number>;
+    streams: Record<
+      string,
+      { connected: boolean; msg_count: number; last_msg_at?: string | null; last_error?: string | null }
+    >;
+  };
+  execution: {
+    smart_limit_execution: boolean;
+    cost_edge_max_pct: number;
+    avg_slippage_bps: number;
+    avg_mae_r: number;
+    avg_mfe_r: number;
+    capture_efficiency: number;
+  };
+  contextual_matrix: Array<{
+    strategy_id: string;
+    asset_class: string;
+    regime: string;
+    eff_trades: number;
+    raw_trades: number;
+    win_rate: number;
+    profit_factor: number;
+    avg_r: number;
+    avg_mae_r: number;
+    avg_mfe_r: number;
+    size_mult: number;
+  }>;
+  shadow_recovery: ShadowRecoveryItem[];
+  active_blackouts: BlackoutWindow[];
 }

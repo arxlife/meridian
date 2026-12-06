@@ -339,15 +339,30 @@ class PaperAdapter(BrokerAdapter):
     def _execute_fill(self, order: Order, raw_price: float) -> None:
         sym = order.symbol.upper()
         is_occ = is_occ_option_symbol(sym)
+        order_dir = 1.0 if order.side == OrderSide.BUY else -1.0
+        order_meta = order.meta or {}
+        signal_price = float(order_meta.get("signal_price") or raw_price)
+
         if order.asset_class == AssetClass.OPTIONS or is_occ:
-            slip = 0.0  # Options fill at negotiated/mid limit or quote price
+            fill_px = raw_price  # Options fill at negotiated/mid limit or quote price
+        elif (
+            order.order_type == OrderType.LIMIT
+            and order_meta.get("smart_limit")
+            and order.limit_price is not None
+        ):
+            min_slip = (self.settings.paper_slippage_bps * 0.35) / 10_000.0
+            if order.side == OrderSide.BUY:
+                fill_px = min(float(order.limit_price), raw_price * (1.0 + min_slip))
+            else:
+                fill_px = max(float(order.limit_price), raw_price * (1.0 - min_slip))
         else:
             slip = self.settings.paper_slippage_bps / 10_000.0
-        fill_px = raw_price * (1.0 + slip) if order.side == OrderSide.BUY else raw_price * (1.0 - slip)
+            fill_px = raw_price * (1.0 + slip) if order.side == OrderSide.BUY else raw_price * (1.0 - slip)
         fill_px = round(max(0.0001, fill_px), 4)
+        slippage_bps = round(((fill_px - signal_price) / max(signal_price, 1e-9)) * 10_000.0 * order_dir, 2)
 
         mult = 100.0 if (order.asset_class == AssetClass.OPTIONS or is_occ) else self.market_data.get_contract_multiplier(order.symbol)
-        is_maker = bool(order.meta.get("post_only"))
+        is_maker = bool(order_meta.get("post_only"))
         commission = estimate_commission(
             sym,
             order.asset_class,
@@ -365,10 +380,8 @@ class PaperAdapter(BrokerAdapter):
         closed_trade_record: Optional[dict[str, Any]] = None
         orig_strategy = existing.strategy_id if existing else order.strategy_id
 
-        order_dir = 1.0 if order.side == OrderSide.BUY else -1.0
-
         if existing is None:
-            trade_id = order.trade_id or (order.meta.get("trade_id") if order.meta else None) or f"tr-{uuid.uuid4().hex[:12]}"
+            trade_id = order.trade_id or order_meta.get("trade_id") or f"tr-{uuid.uuid4().hex[:12]}"
             order.trade_id = trade_id
             init_risk = abs(fill_px - order.stop_loss) if order.stop_loss is not None else None
             tp1 = self._compute_tp1(fill_px, order_dir, init_risk, order.take_profit, order.asset_class)
@@ -378,7 +391,7 @@ class PaperAdapter(BrokerAdapter):
                     uq = self.market_data.get_quote(occ["underlying"])
                     uspec = self.market_data.get_spec(occ["underlying"])
                     a_spot = uq.last if uq else (uspec.base_price if uspec else 100.0)
-                    a_iv = float(order.meta.get("iv") or (uspec.annual_vol if uspec else 0.25))
+                    a_iv = float(order_meta.get("iv") or (uspec.annual_vol if uspec else 0.25))
                     self._occ_anchors[sym] = (a_spot, fill_px, a_iv)
             pos = Position(
                 symbol=sym,
@@ -403,6 +416,8 @@ class PaperAdapter(BrokerAdapter):
                 breakeven_activated=False,
                 strategy_id=order.strategy_id,
                 trade_id=trade_id,
+                pyramid_count=0,
+                signal_price=signal_price,
                 opened_at=now,
                 updated_at=now,
             )
@@ -422,7 +437,23 @@ class PaperAdapter(BrokerAdapter):
                 existing.qty = round(total_qty, 6)
                 existing.avg_entry_price = round(new_avg, 4)
                 existing.market_price = fill_px
-                if order.stop_loss is not None:
+                existing.pyramid_count = int(getattr(existing, "pyramid_count", 0) or 0) + 1
+                if existing.high_water_mark is not None:
+                    existing.high_water_mark = max(existing.high_water_mark, fill_px)
+                if existing.low_water_mark is not None:
+                    existing.low_water_mark = min(existing.low_water_mark, fill_px)
+                if order_meta.get("pyramid_add"):
+                    # Preserve breakeven lock & anchor initial_risk_per_unit safely; update stop_loss monotonically
+                    if (existing.initial_risk_per_unit is None or existing.initial_risk_per_unit <= 0.0) and order.stop_loss is not None:
+                        existing.initial_risk_per_unit = abs(existing.avg_entry_price - order.stop_loss)
+                    if order.stop_loss is not None:
+                        if existing.stop_loss is None:
+                            existing.stop_loss = order.stop_loss
+                        elif existing.side == "long":
+                            existing.stop_loss = max(existing.stop_loss, order.stop_loss)
+                        else:
+                            existing.stop_loss = min(existing.stop_loss, order.stop_loss)
+                elif order.stop_loss is not None:
                     existing.stop_loss = order.stop_loss
                 if order.take_profit is not None:
                     existing.take_profit = order.take_profit
@@ -446,6 +477,19 @@ class PaperAdapter(BrokerAdapter):
                     hold_seconds = 0.0
 
                 unit_risk = float(existing.initial_risk_per_unit or 0.0)
+                if unit_risk > 0.0:
+                    hwm = max(float(existing.high_water_mark), fill_px) if existing.high_water_mark is not None else fill_px
+                    lwm = min(float(existing.low_water_mark), fill_px) if existing.low_water_mark is not None else fill_px
+                    if existing.side == "long":
+                        mfe_r = max(0.0, (hwm - existing.avg_entry_price) / unit_risk)
+                        mae_r = max(0.0, (existing.avg_entry_price - lwm) / unit_risk)
+                    else:
+                        mfe_r = max(0.0, (existing.avg_entry_price - lwm) / unit_risk)
+                        mae_r = max(0.0, (hwm - existing.avg_entry_price) / unit_risk)
+                else:
+                    mfe_r = 0.0
+                    mae_r = 0.0
+
                 risk_dollars = unit_risk * close_qty * mult
                 entry_comm = estimate_commission(
                     sym,
@@ -489,6 +533,10 @@ class PaperAdapter(BrokerAdapter):
                     "net_pnl": round(net_trade_pnl, 2),
                     "return_pct": round(ret_pct, 3),
                     "r_multiple": round(r_mult, 3),
+                    "mae_r": round(mae_r, 3),
+                    "mfe_r": round(mfe_r, 3),
+                    "signal_price": round(signal_price, 4),
+                    "slippage_bps": slippage_bps,
                     "hold_seconds": round(hold_seconds, 2),
                     "entry_reason": existing.strategy_id or "manual",
                     "exit_reason": order.reason or "close",
@@ -532,6 +580,8 @@ class PaperAdapter(BrokerAdapter):
                             breakeven_activated=False,
                             strategy_id=order.strategy_id,
                             trade_id=new_tid,
+                            pyramid_count=0,
+                            signal_price=signal_price,
                             opened_at=now,
                             updated_at=now,
                         )

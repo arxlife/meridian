@@ -111,6 +111,22 @@ class Settings:
     # AI harness defaults
     default_ai_harness: str = "openrouter"
 
+    # Multi-timeframe, correlation, pyramiding, streaming, execution & catalyst guards
+    mtf_alignment_enabled: bool = True
+    mtf_strict_filter: bool = False
+    correlation_guard_enabled: bool = True
+    max_pairwise_correlation: float = 0.80
+    pyramiding_enabled: bool = True
+    max_pyramid_adds: int = 1
+    shadow_tracking_enabled: bool = True
+    ws_streaming_enabled: bool = True
+    max_quote_age_sec: float = 90.0
+    equity_session_guard_enabled: bool = True
+    cost_edge_max_pct: float = 0.22
+    smart_limit_execution: bool = True
+    live_news_enabled: bool = True
+    ai_catalyst_veto_enabled: bool = False
+
     @property
     def resolved_data_dir(self) -> Path:
         path = Path(self.data_dir)
@@ -191,4 +207,18 @@ class Settings:
             options_min_oi=_env_int("MERIDIAN_OPTIONS_MIN_OI", 100, getenv),
             options_prefer_vertical_spreads=_env_bool("MERIDIAN_OPTIONS_VERTICAL_SPREADS", True, getenv),
             default_ai_harness=_env_str("MERIDIAN_AI_HARNESS", "openrouter", getenv),
+            mtf_alignment_enabled=_env_bool("MERIDIAN_MTF_ALIGNMENT", True, getenv),
+            mtf_strict_filter=_env_bool("MERIDIAN_MTF_STRICT", False, getenv),
+            correlation_guard_enabled=_env_bool("MERIDIAN_CORRELATION_GUARD", True, getenv),
+            max_pairwise_correlation=_env_float("MERIDIAN_MAX_PAIRWISE_CORR", 0.80, getenv),
+            pyramiding_enabled=_env_bool("MERIDIAN_PYRAMIDING_ENABLED", True, getenv),
+            max_pyramid_adds=_env_int("MERIDIAN_MAX_PYRAMID_ADDS", 1, getenv),
+            shadow_tracking_enabled=_env_bool("MERIDIAN_SHADOW_TRACKING", True, getenv),
+            ws_streaming_enabled=_env_bool("MERIDIAN_WS_STREAMING", True, getenv),
+            max_quote_age_sec=_env_float("MERIDIAN_MAX_QUOTE_AGE_SEC", 90.0, getenv),
+            equity_session_guard_enabled=_env_bool("MERIDIAN_EQUITY_SESSION_GUARD", True, getenv),
+            cost_edge_max_pct=_env_float("MERIDIAN_COST_EDGE_MAX_PCT", 0.22, getenv),
+            smart_limit_execution=_env_bool("MERIDIAN_SMART_LIMIT_EXEC", True, getenv),
+            live_news_enabled=_env_bool("MERIDIAN_LIVE_NEWS_ENABLED", True, getenv),
+            ai_catalyst_veto_enabled=_env_bool("MERIDIAN_AI_CATALYST_VETO", False, getenv),
         )

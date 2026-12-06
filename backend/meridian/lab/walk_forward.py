@@ -11,14 +11,21 @@ from typing import Any, Optional
 
 import numpy as np
 
+from meridian.config import Settings
 from meridian.db import Database
+from meridian.market_data import infer_asset_class
 from meridian.models import (
+    AssetClass,
     Bar,
+    OrderSide,
+    Position,
     SignalAction,
     WalkForwardFoldResult,
     WalkForwardResult,
 )
 from meridian.quant.indicators import atr
+from meridian.risk.asset_rules import get_futures_spec, round_price_for_asset, round_qty_for_asset
+from meridian.risk.manager import RiskManager
 from meridian.strategies.base import Strategy
 from meridian.strategies.implementations import StrategyRegistry
 
@@ -34,6 +41,8 @@ class BacktestMetrics:
     profit_factor: float
     trade_count: int
     equity_curve: list[float]
+    avg_mae_r: float = 0.0
+    avg_mfe_r: float = 0.0
 
 
 def _expand_param_grid(strategy: Strategy, max_combos: int = 12) -> list[dict[str, Any]]:
@@ -55,6 +64,29 @@ def _expand_param_grid(strategy: Strategy, max_combos: int = 12) -> list[dict[st
     return combos
 
 
+def _aggregate_htf_bars(bars: list[Bar], group_size: int = 4) -> list[Bar]:
+    """Aggregate lower-timeframe bars into strictly causal higher-timeframe bars."""
+    if not bars or group_size <= 1:
+        return list(bars)
+    out: list[Bar] = []
+    for i in range(0, len(bars), group_size):
+        chunk = bars[i : i + group_size]
+        if not chunk:
+            continue
+        out.append(
+            Bar(
+                symbol=chunk[0].symbol,
+                timestamp=chunk[-1].timestamp,
+                open=chunk[0].open,
+                high=max(b.high for b in chunk),
+                low=min(b.low for b in chunk),
+                close=chunk[-1].close,
+                volume=round(sum(b.volume for b in chunk), 2),
+            )
+        )
+    return out
+
+
 def run_backtest(
     strategy: Strategy,
     symbol: str,
@@ -65,25 +97,54 @@ def run_backtest(
     slippage_bps: float = 3.0,
     context: Optional[dict[str, Any]] = None,
     warmup: int = 25,
+    settings: Optional[Settings] = None,
+    use_risk_manager: bool = True,
 ) -> BacktestMetrics:
     """Strictly causal bar-by-bar simulation: signal on bar t fills on bar t+1 open."""
     n = len(bars)
     if n < warmup + 5:
-        return BacktestMetrics(0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0, [initial_capital])
+        return BacktestMetrics(0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0, [initial_capital], 0.0, 0.0)
 
     highs = np.array([b.high for b in bars], dtype=float)
     lows = np.array([b.low for b in bars], dtype=float)
     closes = np.array([b.close for b in bars], dtype=float)
     atr_arr = atr(highs, lows, closes, 14)
 
+    rm_settings = settings or Settings()
+    rm = RiskManager(rm_settings) if use_risk_manager else None
+    asset_class = infer_asset_class(symbol)
+    fspec = get_futures_spec(symbol) if asset_class == AssetClass.FUTURES else None
+    contract_mult = float(
+        (context or {}).get(
+            "contract_multiplier",
+            fspec.contract_multiplier if fspec is not None else 1.0,
+        )
+    )
+    is_fractional = asset_class in {AssetClass.CRYPTO, AssetClass.FOREX} or (
+        asset_class == AssetClass.EQUITY and rm_settings.allow_fractional_equities
+    )
+
     cash = float(initial_capital)
     pos_side: Optional[str] = None
     pos_qty = 0.0
     entry_price = 0.0
+    entry_ts = ""
     stop_loss: Optional[float] = None
     take_profit: Optional[float] = None
+    take_profit_1: Optional[float] = None
+    high_water_mark = 0.0
+    low_water_mark = 0.0
+    breakeven_activated = False
+    partial_tp_taken = False
+    bars_held = 0
+    initial_risk_per_unit = 0.0
+    stop_mode = "initial"
+    pos_realized_pnl = 0.0
+
     equity_curve: list[float] = [initial_capital]
     trade_pnls: list[float] = []
+    trade_maes: list[float] = []
+    trade_mfes: list[float] = []
 
     slip = slippage_bps / 10_000.0
     comm = commission_bps / 10_000.0
@@ -94,25 +155,85 @@ def run_backtest(
 
     bench_all = context.get("benchmark_bars") if context else None
 
-    def _close_pos(exit_px: float) -> None:
-        nonlocal cash, pos_side, pos_qty, entry_price, stop_loss, take_profit
-        if pos_side is None or pos_qty <= 0.0:
-            return
+    def _realize_partial(exit_px: float, qty_close: float) -> float:
+        nonlocal cash, pos_qty, pos_realized_pnl
+        if pos_side is None or qty_close <= 0.0 or pos_qty <= 0.0:
+            return 0.0
+        q_c = min(pos_qty, qty_close)
         if pos_side == "long":
             fill_px = exit_px * (1.0 - slip)
-            gross_pnl = (fill_px - entry_price) * pos_qty
+            gross_pnl = (fill_px - entry_price) * q_c * contract_mult
         else:
             fill_px = exit_px * (1.0 + slip)
-            gross_pnl = (entry_price - fill_px) * pos_qty
-        fee = fill_px * pos_qty * comm
+            gross_pnl = (entry_price - fill_px) * q_c * contract_mult
+        fee = fill_px * q_c * contract_mult * comm
         net_pnl = gross_pnl - fee
         cash += net_pnl
-        trade_pnls.append(net_pnl)
+        pos_realized_pnl += net_pnl
+        pos_qty = max(0.0, pos_qty - q_c)
+        return net_pnl
+
+    def _close_pos(exit_px: float) -> None:
+        nonlocal pos_side, pos_qty, entry_price, entry_ts, stop_loss, take_profit, take_profit_1
+        nonlocal high_water_mark, low_water_mark, breakeven_activated, partial_tp_taken
+        nonlocal bars_held, initial_risk_per_unit, stop_mode, pos_realized_pnl
+        if pos_side is None or pos_qty <= 0.0:
+            return
+        _realize_partial(exit_px, pos_qty)
+        trade_pnls.append(pos_realized_pnl)
+
+        risk_unit = max(initial_risk_per_unit, entry_price * 0.002, 1e-9)
+        if pos_side == "long":
+            mae_r = max(0.0, (entry_price - low_water_mark) / risk_unit)
+            mfe_r = max(0.0, (high_water_mark - entry_price) / risk_unit)
+        else:
+            mae_r = max(0.0, (high_water_mark - entry_price) / risk_unit)
+            mfe_r = max(0.0, (entry_price - low_water_mark) / risk_unit)
+        trade_maes.append(mae_r)
+        trade_mfes.append(mfe_r)
+
         pos_side = None
         pos_qty = 0.0
         entry_price = 0.0
+        entry_ts = ""
         stop_loss = None
         take_profit = None
+        take_profit_1 = None
+        high_water_mark = 0.0
+        low_water_mark = 0.0
+        breakeven_activated = False
+        partial_tp_taken = False
+        bars_held = 0
+        initial_risk_per_unit = 0.0
+        stop_mode = "initial"
+        pos_realized_pnl = 0.0
+
+    def _execute_tp1_scaleout(tp1_px: float) -> None:
+        nonlocal partial_tp_taken, breakeven_activated, stop_loss, stop_mode
+        if pos_side is None or partial_tp_taken:
+            return
+        if rm_settings.partial_tp_fraction > 0.0:
+            if is_fractional:
+                p_qty = round_qty_for_asset(
+                    symbol,
+                    asset_class,
+                    pos_qty * rm_settings.partial_tp_fraction,
+                    rm_settings.allow_fractional_equities,
+                )
+            else:
+                p_qty = float(int(round(pos_qty * rm_settings.partial_tp_fraction))) if pos_qty >= 2.0 else 0.0
+            if 0.0 < p_qty < pos_qty - 1e-8:
+                _realize_partial(tp1_px, p_qty)
+        partial_tp_taken = True
+        breakeven_activated = True
+        lock_mult = 0.22 if rm_settings.dynamic_stops_enabled else 0.15
+        if pos_side == "long":
+            lock_px = round_price_for_asset(symbol, asset_class, entry_price + initial_risk_per_unit * lock_mult)
+            stop_loss = lock_px if stop_loss is None else max(stop_loss, lock_px)
+        else:
+            lock_px = round_price_for_asset(symbol, asset_class, max(0.0001, entry_price - initial_risk_per_unit * lock_mult))
+            stop_loss = lock_px if stop_loss is None else min(stop_loss, lock_px)
+        stop_mode = "tp1_lock"
 
     for t in range(warmup, n):
         bar = bars[t]
@@ -122,60 +243,277 @@ def run_backtest(
             desired_side = "long" if pending_action == SignalAction.BUY else "short"
             if pos_side is not None and pos_side != desired_side:
                 _close_pos(bar.open)
-            if pos_side is None:
+            if pos_side is None and cash > 0.0 and bar.open > 0.0:
                 fill_px = bar.open * (1.0 + slip) if desired_side == "long" else bar.open * (1.0 - slip)
-                notional = cash * 0.20  # Fixed 20% allocation per backtest leg for stability
-                if notional > 0 and fill_px > 0:
-                    qty = notional / fill_px
-                    fee = fill_px * qty * comm
-                    cash -= fee
-                    pos_side = desired_side
-                    pos_qty = qty
-                    entry_price = fill_px
-                    stop_loss = pending_sl
-                    take_profit = pending_tp
+                if fill_px > 0.0:
+                    entry_atr = max(float(atr_arr[t - 1]) if t > 0 else float(atr_arr[t]), fill_px * 0.0025)
+                    if rm is not None:
+                        order_side = OrderSide.BUY if desired_side == "long" else OrderSide.SELL
+                        try:
+                            sizing = rm.size_position(
+                                equity=max(1.0, cash),
+                                entry_price=fill_px,
+                                atr=entry_atr,
+                                side=order_side,
+                                contract_multiplier=contract_mult,
+                                asset_class=asset_class,
+                                symbol=symbol,
+                            )
+                            qty = float(sizing.final_qty)
+                            sl_init = sizing.stop_loss
+                            tp_init = sizing.take_profit
+                            need_fallback = (
+                                qty <= 0.0
+                                or (
+                                    not is_fractional
+                                    and (
+                                        (asset_class != AssetClass.FUTURES and qty * fill_px * contract_mult > cash * max(1.0, rm_settings.max_gross_leverage))
+                                        or (asset_class == AssetClass.FUTURES and ((sizing.margin_cap_qty is not None and sizing.margin_cap_qty < 1.0) or sizing.required_margin > cash))
+                                    )
+                                )
+                            )
+                            if need_fallback:
+                                qty = (cash * 0.20) / max(fill_px * contract_mult, 1e-9)
+                        except ValueError:
+                            qty = (cash * 0.20) / max(fill_px * contract_mult, 1e-9)
+                            sl_init = pending_sl
+                            tp_init = pending_tp
+
+                        if qty > 0.0:
+                            fee = fill_px * qty * contract_mult * comm
+                            cash -= fee
+                            pos_side = desired_side
+                            pos_qty = qty
+                            entry_price = fill_px
+                            entry_ts = bar.timestamp
+                            stop_loss = sl_init
+                            take_profit = tp_init
+                            initial_risk_per_unit = max(
+                                abs(fill_px - stop_loss) if stop_loss is not None else entry_atr * rm_settings.atr_sl_mult,
+                                fill_px * 0.002,
+                            )
+                            take_profit_1 = None
+                            if rm_settings.partial_tp_r > 0.0 and initial_risk_per_unit > 0.0:
+                                cand_tp1 = (
+                                    fill_px + initial_risk_per_unit * rm_settings.partial_tp_r
+                                    if desired_side == "long"
+                                    else max(0.0001, fill_px - initial_risk_per_unit * rm_settings.partial_tp_r)
+                                )
+                                if take_profit is None or (
+                                    (desired_side == "long" and cand_tp1 < take_profit)
+                                    or (desired_side == "short" and cand_tp1 > take_profit)
+                                ):
+                                    take_profit_1 = round_price_for_asset(symbol, asset_class, cand_tp1)
+                            high_water_mark = fill_px
+                            low_water_mark = fill_px
+                            breakeven_activated = False
+                            partial_tp_taken = False
+                            bars_held = 0
+                            stop_mode = "initial"
+                            pos_realized_pnl = -fee
+                    else:
+                        notional = cash * 0.20  # Fixed 20% allocation per backtest leg for stability
+                        if notional > 0:
+                            qty = notional / max(fill_px * contract_mult, 1e-9)
+                            fee = fill_px * qty * contract_mult * comm
+                            cash -= fee
+                            pos_side = desired_side
+                            pos_qty = qty
+                            entry_price = fill_px
+                            entry_ts = bar.timestamp
+                            stop_loss = pending_sl
+                            take_profit = pending_tp
+                            take_profit_1 = None
+                            initial_risk_per_unit = max(
+                                abs(fill_px - stop_loss) if stop_loss is not None else entry_atr * 1.8,
+                                fill_px * 0.002,
+                            )
+                            high_water_mark = fill_px
+                            low_water_mark = fill_px
+                            breakeven_activated = False
+                            partial_tp_taken = False
+                            bars_held = 0
+                            stop_mode = "initial"
+                            pos_realized_pnl = -fee
             pending_action = None
 
-        # 2) Check intrabar SL / TP + update trailing stop at close
+        # 2) Check intrabar SL / TP1 / TP2 + update trailing stop at close
         if pos_side is not None:
-            if pos_side == "long":
-                if stop_loss is not None and bar.low <= stop_loss:
-                    _close_pos(stop_loss)
-                elif take_profit is not None and bar.high >= take_profit:
-                    _close_pos(take_profit)
+            bars_held += 1
+            cur_atr = max(float(atr_arr[t]), bar.close * 0.002)
+            if rm is not None:
+                if pos_side == "long":
+                    if stop_loss is not None and bar.low <= stop_loss:
+                        low_water_mark = min(low_water_mark, stop_loss)
+                        _close_pos(stop_loss)
+                    else:
+                        low_water_mark = min(low_water_mark, bar.low)
+                        if not partial_tp_taken and take_profit_1 is not None and bar.high >= take_profit_1:
+                            high_water_mark = max(high_water_mark, take_profit_1)
+                            _execute_tp1_scaleout(take_profit_1)
+                        if pos_side is not None and take_profit is not None and bar.high >= take_profit:
+                            high_water_mark = max(high_water_mark, take_profit)
+                            _close_pos(take_profit)
+                        elif pos_side is not None:
+                            high_water_mark = max(high_water_mark, bar.high)
+                            pos_obj = Position(
+                                symbol=symbol,
+                                asset_class=asset_class,
+                                qty=pos_qty,
+                                side=pos_side,
+                                avg_entry_price=entry_price,
+                                market_price=bar.close,
+                                contract_multiplier=contract_mult,
+                                stop_loss=stop_loss,
+                                take_profit=take_profit,
+                                take_profit_1=take_profit_1,
+                                partial_tp_taken=partial_tp_taken,
+                                bars_held=bars_held,
+                                initial_risk_per_unit=initial_risk_per_unit,
+                                high_water_mark=high_water_mark,
+                                low_water_mark=low_water_mark,
+                                breakeven_activated=breakeven_activated,
+                                stop_mode=stop_mode,
+                                opened_at=entry_ts or bar.timestamp,
+                                updated_at=bar.timestamp,
+                            )
+                            upd = rm.update_trailing_levels(
+                                pos_obj,
+                                bar.close,
+                                cur_atr,
+                                bars_held=bars_held,
+                                dynamic_stops=rm_settings.dynamic_stops_enabled,
+                            )
+                            if upd.trigger == "stop_loss":
+                                _close_pos(stop_loss if stop_loss is not None else bar.close)
+                            elif upd.trigger == "take_profit":
+                                _close_pos(take_profit if take_profit is not None else bar.close)
+                            elif upd.trigger in {"stale_exit", "expiration_exit"}:
+                                _close_pos(bar.close)
+                            else:
+                                if upd.trigger == "partial_take_profit" and not partial_tp_taken:
+                                    _execute_tp1_scaleout(take_profit_1 if take_profit_1 is not None else bar.close)
+                                stop_loss = upd.stop_loss
+                                take_profit = upd.take_profit
+                                breakeven_activated = upd.breakeven_activated
+                                partial_tp_taken = upd.partial_tp_taken
+                                stop_mode = upd.stop_mode
+                                if upd.high_water_mark is not None:
+                                    high_water_mark = max(high_water_mark, upd.high_water_mark)
+                                if upd.low_water_mark is not None:
+                                    low_water_mark = min(low_water_mark, upd.low_water_mark)
                 else:
-                    # Trail stop upward using ATR
-                    trail = bar.close - float(atr_arr[t]) * 1.8
-                    if stop_loss is None or trail > stop_loss:
-                        stop_loss = trail
+                    if stop_loss is not None and bar.high >= stop_loss:
+                        high_water_mark = max(high_water_mark, stop_loss)
+                        _close_pos(stop_loss)
+                    else:
+                        high_water_mark = max(high_water_mark, bar.high)
+                        if not partial_tp_taken and take_profit_1 is not None and bar.low <= take_profit_1:
+                            low_water_mark = min(low_water_mark, take_profit_1)
+                            _execute_tp1_scaleout(take_profit_1)
+                        if pos_side is not None and take_profit is not None and bar.low <= take_profit:
+                            low_water_mark = min(low_water_mark, take_profit)
+                            _close_pos(take_profit)
+                        elif pos_side is not None:
+                            low_water_mark = min(low_water_mark, bar.low)
+                            pos_obj = Position(
+                                symbol=symbol,
+                                asset_class=asset_class,
+                                qty=pos_qty,
+                                side=pos_side,
+                                avg_entry_price=entry_price,
+                                market_price=bar.close,
+                                contract_multiplier=contract_mult,
+                                stop_loss=stop_loss,
+                                take_profit=take_profit,
+                                take_profit_1=take_profit_1,
+                                partial_tp_taken=partial_tp_taken,
+                                bars_held=bars_held,
+                                initial_risk_per_unit=initial_risk_per_unit,
+                                high_water_mark=high_water_mark,
+                                low_water_mark=low_water_mark,
+                                breakeven_activated=breakeven_activated,
+                                stop_mode=stop_mode,
+                                opened_at=entry_ts or bar.timestamp,
+                                updated_at=bar.timestamp,
+                            )
+                            upd = rm.update_trailing_levels(
+                                pos_obj,
+                                bar.close,
+                                cur_atr,
+                                bars_held=bars_held,
+                                dynamic_stops=rm_settings.dynamic_stops_enabled,
+                            )
+                            if upd.trigger == "stop_loss":
+                                _close_pos(stop_loss if stop_loss is not None else bar.close)
+                            elif upd.trigger == "take_profit":
+                                _close_pos(take_profit if take_profit is not None else bar.close)
+                            elif upd.trigger in {"stale_exit", "expiration_exit"}:
+                                _close_pos(bar.close)
+                            else:
+                                if upd.trigger == "partial_take_profit" and not partial_tp_taken:
+                                    _execute_tp1_scaleout(take_profit_1 if take_profit_1 is not None else bar.close)
+                                stop_loss = upd.stop_loss
+                                take_profit = upd.take_profit
+                                breakeven_activated = upd.breakeven_activated
+                                partial_tp_taken = upd.partial_tp_taken
+                                stop_mode = upd.stop_mode
+                                if upd.high_water_mark is not None:
+                                    high_water_mark = max(high_water_mark, upd.high_water_mark)
+                                if upd.low_water_mark is not None:
+                                    low_water_mark = min(low_water_mark, upd.low_water_mark)
             else:
-                if stop_loss is not None and bar.high >= stop_loss:
-                    _close_pos(stop_loss)
-                elif take_profit is not None and bar.low <= take_profit:
-                    _close_pos(take_profit)
+                if pos_side == "long":
+                    if stop_loss is not None and bar.low <= stop_loss:
+                        low_water_mark = min(low_water_mark, stop_loss)
+                        _close_pos(stop_loss)
+                    elif take_profit is not None and bar.high >= take_profit:
+                        low_water_mark = min(low_water_mark, bar.low)
+                        high_water_mark = max(high_water_mark, take_profit)
+                        _close_pos(take_profit)
+                    else:
+                        low_water_mark = min(low_water_mark, bar.low)
+                        high_water_mark = max(high_water_mark, bar.high)
+                        trail = bar.close - float(atr_arr[t]) * 1.8
+                        if stop_loss is None or trail > stop_loss:
+                            stop_loss = trail
                 else:
-                    trail = bar.close + float(atr_arr[t]) * 1.8
-                    if stop_loss is None or trail < stop_loss:
-                        stop_loss = trail
+                    if stop_loss is not None and bar.high >= stop_loss:
+                        high_water_mark = max(high_water_mark, stop_loss)
+                        _close_pos(stop_loss)
+                    elif take_profit is not None and bar.low <= take_profit:
+                        high_water_mark = max(high_water_mark, bar.high)
+                        low_water_mark = min(low_water_mark, take_profit)
+                        _close_pos(take_profit)
+                    else:
+                        high_water_mark = max(high_water_mark, bar.high)
+                        low_water_mark = min(low_water_mark, bar.low)
+                        trail = bar.close + float(atr_arr[t]) * 1.8
+                        if stop_loss is None or trail < stop_loss:
+                            stop_loss = trail
 
         # 3) Mark-to-market equity
         unrealized = 0.0
         if pos_side == "long":
-            unrealized = (bar.close - entry_price) * pos_qty
+            unrealized = (bar.close - entry_price) * pos_qty * contract_mult
         elif pos_side == "short":
-            unrealized = (entry_price - bar.close) * pos_qty
+            unrealized = (entry_price - bar.close) * pos_qty * contract_mult
         equity_curve.append(max(1.0, cash + unrealized))
 
         # 4) Evaluate strategy strictly on causal slice bars[:t+1]
         if t < n - 1:
             start_idx = max(0, t - 119)
             causal_bars = bars[start_idx : t + 1]
-            causal_ctx = None
+            htf_bars = _aggregate_htf_bars(causal_bars, group_size=4)
+            causal_ctx: dict[str, Any] = {
+                "htf_bars": htf_bars,
+                "htf_timeframe": "4h",
+            }
+            if context and "implied_vol" in context:
+                causal_ctx["implied_vol"] = context["implied_vol"]
             if isinstance(bench_all, list):
-                causal_ctx = {
-                    "benchmark_symbol": context.get("benchmark_symbol", "PAIR"),
-                    "benchmark_bars": bench_all[start_idx : t + 1],
-                }
+                causal_ctx["benchmark_symbol"] = context.get("benchmark_symbol", "PAIR") if context else "PAIR"
+                causal_ctx["benchmark_bars"] = bench_all[start_idx : t + 1]
             sig = strategy.evaluate(symbol, causal_bars, params=params, context=causal_ctx)
             if sig.action != SignalAction.HOLD:
                 pending_action = sig.action
@@ -218,6 +556,9 @@ def run_backtest(
     else:
         profit_factor = 1.0
 
+    avg_mae_r = float(np.mean(trade_maes)) if trade_maes else 0.0
+    avg_mfe_r = float(np.mean(trade_mfes)) if trade_mfes else 0.0
+
     return BacktestMetrics(
         total_return_pct=round(total_ret_pct, 4),
         sharpe=round(sharpe, 4),
@@ -228,15 +569,23 @@ def run_backtest(
         profit_factor=round(profit_factor, 4),
         trade_count=trade_count,
         equity_curve=[round(float(x), 2) for x in eq],
+        avg_mae_r=round(avg_mae_r, 4),
+        avg_mfe_r=round(avg_mfe_r, 4),
     )
 
 
 class WalkForwardLab:
     """Zero-leakage Walk-Forward Out-of-Sample optimization & strategy promotion engine."""
 
-    def __init__(self, registry: StrategyRegistry, db: Optional[Database] = None) -> None:
+    def __init__(
+        self,
+        registry: StrategyRegistry,
+        db: Optional[Database] = None,
+        settings: Optional[Settings] = None,
+    ) -> None:
         self.registry = registry
         self.db = db
+        self.settings = settings
 
     def run_walk_forward(
         self,
@@ -311,6 +660,7 @@ class WalkForwardLab:
                     initial_capital=initial_capital,
                     context=context,
                     warmup=25,
+                    settings=self.settings,
                 )
                 # Score rewards Sharpe + return while penalizing zero-trade solutions
                 trade_bonus = 0.25 if m.trade_count >= 2 else -1.0
@@ -330,6 +680,7 @@ class WalkForwardLab:
                 initial_capital=initial_capital,
                 context=context,
                 warmup=actual_warmup,
+                settings=self.settings,
             )
             base_oos = run_backtest(
                 strategy,
@@ -339,6 +690,7 @@ class WalkForwardLab:
                 initial_capital=initial_capital,
                 context=context,
                 warmup=actual_warmup,
+                settings=self.settings,
             )
 
             folds.append(

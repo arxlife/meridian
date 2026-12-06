@@ -10,6 +10,7 @@ import type {
   BacktestResult,
   BacktestRunSummary,
   Bar,
+  BlackoutWindow,
   BrokerAdapterInfo,
   CustomStrategyRules,
   DatasetInfo,
@@ -17,6 +18,7 @@ import type {
   EngineStatus,
   EngineTimingState,
   InstrumentLookupItem,
+  IntelligenceSnapshot,
   NewsItem,
   NotificationLogEntry,
   NotificationStatus,
@@ -37,6 +39,7 @@ import type {
   SentimentSummary,
   SessionReview,
   SettingsPayload,
+  ShadowRecoveryItem,
   SignalFeedPayload,
   SignalStats,
   SnapshotFrame,
@@ -191,6 +194,8 @@ export const api = {
   getSentiment: () => req<SentimentSummary>("/api/news/sentiment"),
   ingestNews: (payload: { headline: string; body: string; source?: string; symbols?: string[] }) =>
     req<NewsItem>("/api/news/ingest", { method: "POST", body: JSON.stringify(payload) }),
+  syncLiveNews: () =>
+    req<{ ingested: number; sources: string[]; total_items: number }>("/api/news/sync", { method: "POST" }),
 
   getAdapters: () => req<BrokerAdapterInfo[]>("/api/adapters"),
   setActiveAdapter: (adapterId: string) =>
@@ -385,6 +390,19 @@ export const api = {
       `/api/autonomy/reviews/${encodeURIComponent(reviewId)}/apply`,
       { method: "POST" }
     ),
+  getAutonomyIntelligence: () => req<IntelligenceSnapshot>("/api/autonomy/intelligence"),
+  getShadowStatus: () => req<{ summary: ShadowRecoveryItem[]; trades: Record<string, unknown>[] }>("/api/autonomy/shadow"),
+  listBlackouts: () => req<{ windows: BlackoutWindow[] }>("/api/autonomy/blackouts"),
+  createBlackout: (payload: {
+    title: string;
+    scope?: string;
+    symbol?: string | null;
+    start_at: string;
+    end_at: string;
+    reason?: string;
+  }) => req<BlackoutWindow>("/api/autonomy/blackouts", { method: "POST", body: JSON.stringify(payload) }),
+  deleteBlackout: (blackoutId: string) =>
+    req<{ deleted: string }>(`/api/autonomy/blackouts/${encodeURIComponent(blackoutId)}`, { method: "DELETE" }),
   setMarketDataMode: (mode: "live" | "simulated") =>
     req<SnapshotFrame>("/api/market/data-mode", { method: "POST", body: JSON.stringify({ mode }) }),
   syncLiveMarketData: () =>

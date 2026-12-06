@@ -158,6 +158,8 @@ class Position(BaseModel):
     strategy_id: Optional[str] = None
     trade_id: Optional[str] = None
     broker_stop_order_id: Optional[str] = None
+    pyramid_count: int = 0
+    signal_price: Optional[float] = None
     opened_at: str
     updated_at: str
 

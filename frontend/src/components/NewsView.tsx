@@ -12,6 +12,7 @@ export const NewsView: React.FC<NewsViewProps> = ({ onNotify }) => {
   const [headline, setHeadline] = useState("");
   const [body, setBody] = useState("");
   const [symbolsInput, setSymbolsInput] = useState("");
+  const [syncing, setSyncing] = useState(false);
 
   const loadData = async () => {
     try {
@@ -26,6 +27,20 @@ export const NewsView: React.FC<NewsViewProps> = ({ onNotify }) => {
   useEffect(() => {
     void loadData();
   }, []);
+
+  const handleSyncLive = async () => {
+    setSyncing(true);
+    try {
+      const res = await api.syncLiveNews();
+      await loadData();
+      const srcText = res.sources?.length ? ` (${res.sources.join(", ")})` : "";
+      onNotify(`Synced ${res.ingested} live news item${res.ingested === 1 ? "" : "s"}${srcText} · ${res.total_items} indexed`);
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : "Live news sync failed", true);
+    } finally {
+      setSyncing(false);
+    }
+  };
 
   const handleIngest = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -53,6 +68,26 @@ export const NewsView: React.FC<NewsViewProps> = ({ onNotify }) => {
 
   return (
     <div>
+      <section className="panel" style={{ marginBottom: 12 }}>
+        <div className="panel-header">
+          <h2 className="panel-title">Live News &amp; Catalyst Sentiment Wire</h2>
+          <div className="row" style={{ gap: 6, flexWrap: "wrap" }}>
+            <button
+              id="btn-sync-live-news"
+              type="button"
+              className="btn btn-sm btn-primary"
+              onClick={handleSyncLive}
+              disabled={syncing}
+            >
+              {syncing ? "Syncing..." : "Sync Live News"}
+            </button>
+            <button type="button" className="btn btn-sm" onClick={loadData}>
+              Refresh
+            </button>
+          </div>
+        </div>
+      </section>
+
       {summary && (
         <div className="kpi-strip">
           <div className="kpi-box">

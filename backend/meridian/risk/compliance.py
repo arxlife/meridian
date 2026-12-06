@@ -3,13 +3,19 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from datetime import datetime
+from datetime import datetime, timezone
 from typing import Any, Optional
 
 from meridian.config import Settings
 from meridian.db import Database
 from meridian.models import AccountSnapshot, AssetClass, OrderSide, Position
-from meridian.risk.asset_rules import ET_ZONE, cme_session_status, get_futures_spec, resolve_futures_contract
+from meridian.risk.asset_rules import (
+    ET_ZONE,
+    cme_session_status,
+    get_futures_spec,
+    resolve_futures_contract,
+    us_equity_session_status,
+)
 
 
 @dataclass(frozen=True)
@@ -21,17 +27,33 @@ class ComplianceResult:
 
 
 class ComplianceGuard:
-    """Enforces T+1 cash settlement GFV, spot-crypto short, and CME margin rules; all account sizes are eligible for day trades."""
+    """Enforces T+1 cash settlement GFV, spot-crypto short, catalyst blackout, equity session, and CME margin rules; all account sizes are eligible for day trades."""
 
     def __init__(self, settings: Settings, db: Optional[Database] = None) -> None:
         self.settings = settings
         self.db = db
 
+    @staticmethod
+    def _normalize_utc(now_utc: Optional[datetime] = None) -> datetime:
+        if now_utc is None:
+            return datetime.now(timezone.utc)
+        if now_utc.tzinfo is None:
+            return now_utc.replace(tzinfo=timezone.utc)
+        return now_utc.astimezone(timezone.utc)
+
+    def _active_blackout_windows(self, now_dt: datetime) -> list[dict[str, Any]]:
+        if self.db is None or not hasattr(self.db, "list_blackout_windows"):
+            return []
+        try:
+            return list(self.db.list_blackout_windows(active_only=True, now_iso=now_dt.isoformat()))
+        except Exception:
+            return []
+
     def compute_unsettled_cash(self, now_utc: Optional[datetime] = None) -> float:
         """Estimate unsettled equity/option sale proceeds awaiting T+1 settlement."""
         if self.db is None:
             return 0.0
-        now_et = now_utc.astimezone(ET_ZONE) if now_utc else datetime.now(ET_ZONE)
+        now_et = self._normalize_utc(now_utc).astimezone(ET_ZONE)
         today_str = now_et.date().isoformat()
         fills = self.db.list_fills(limit=300)
         unsettled = 0.0
@@ -60,14 +82,40 @@ class ComplianceGuard:
         broker_id: str = "paper",
         now_utc: Optional[datetime] = None,
         enforce_cme_session: Optional[bool] = None,
+        enforce_equity_session: Optional[bool] = None,
     ) -> ComplianceResult:
         order_side = OrderSide(side) if isinstance(side, str) else side
         sym_up = symbol.upper()
+        now_dt = self._normalize_utc(now_utc)
         existing = next((p for p in positions if p.symbol.upper() == sym_up), None)
         is_reducing = existing is not None and (
             (existing.side == "long" and order_side == OrderSide.SELL)
             or (existing.side == "short" and order_side == OrderSide.BUY)
         )
+
+        # 0) Catalyst Blackout Windows (never block closing/reducing orders)
+        if not is_reducing:
+            for win in self._active_blackout_windows(now_dt):
+                scope = str(win.get("scope") or "all").strip().lower()
+                win_sym = str(win.get("symbol") or "").strip().upper()
+                if win_sym and win_sym not in {"ALL", "*"}:
+                    matched = win_sym == sym_up
+                else:
+                    matched = scope in {"all", asset_class.value} or scope.upper() == sym_up
+                if matched:
+                    title = str(win.get("title") or "Catalyst Blackout").strip()
+                    win_reason = str(win.get("reason") or "").strip()
+                    reason_msg = (
+                        f"Catalyst blackout active ({title}): {win_reason}"
+                        if win_reason
+                        else f"Catalyst blackout active: {title}"
+                    )
+                    return ComplianceResult(
+                        allowed=False,
+                        code="catalyst_blackout",
+                        reason=reason_msg,
+                        details=dict(win),
+                    )
 
         # 1) Crypto Spot-Short Protection (unless margin shorting explicitly enabled)
         if asset_class == AssetClass.CRYPTO:
@@ -82,7 +130,7 @@ class ComplianceGuard:
 
         # 2) Futures Session Halt, EOD Intraday Margin Lock & Margin Validation
         if asset_class == AssetClass.FUTURES:
-            session = cme_session_status(now_utc, self.settings.futures_flatten_mins_before_close)
+            session = cme_session_status(now_dt, self.settings.futures_flatten_mins_before_close)
             check_sess = (self.settings.market_data_mode == "live") if enforce_cme_session is None else enforce_cme_session
             spec = get_futures_spec(sym_up)
             if check_sess and not is_reducing and session["is_halted"]:
@@ -116,7 +164,7 @@ class ComplianceGuard:
             if acct_type == "cash":
                 # Cash account: prevent Good Faith Violations by verifying T+1 settled cash for buys
                 if not is_reducing and order_side == OrderSide.BUY and self.settings.gfv_guard_enabled:
-                    unsettled = self.compute_unsettled_cash(now_utc)
+                    unsettled = self.compute_unsettled_cash(now_dt)
                     settled_cash = max(0.0, account.cash - unsettled)
                     if order_notional > settled_cash + 1e-6:
                         return ComplianceResult(
@@ -132,6 +180,23 @@ class ComplianceGuard:
                             },
                         )
 
+            broker_norm = (broker_id or "paper").strip().lower()
+            check_eq_sess = (enforce_equity_session is True) or (
+                enforce_equity_session is None
+                and bool(getattr(self.settings, "equity_session_guard_enabled", True))
+                and self.settings.market_data_mode == "live"
+                and broker_norm != "paper"
+            )
+            if not is_reducing and check_eq_sess:
+                eq_sess = us_equity_session_status(now_dt)
+                if not eq_sess["allow_new_entries"]:
+                    return ComplianceResult(
+                        allowed=False,
+                        code="equity_session_closed",
+                        reason=eq_sess["reason"],
+                        details=eq_sess,
+                    )
+
         return ComplianceResult(allowed=True, code="ok", reason="Compliance checks passed")
 
     def readiness_snapshot(
@@ -142,14 +207,17 @@ class ComplianceGuard:
         market_data_mode: str,
         now_utc: Optional[datetime] = None,
     ) -> dict[str, Any]:
+        now_dt = self._normalize_utc(now_utc)
         acct_type = (self.settings.account_type or "margin").strip().lower()
-        unsettled = self.compute_unsettled_cash(now_utc)
+        unsettled = self.compute_unsettled_cash(now_dt)
         settled_cash = max(0.0, round(account.cash - unsettled, 2))
-        cme_sess = cme_session_status(now_utc, self.settings.futures_flatten_mins_before_close)
+        cme_sess = cme_session_status(now_dt, self.settings.futures_flatten_mins_before_close)
+        eq_sess = us_equity_session_status(now_dt)
+        active_blackouts = self._active_blackout_windows(now_dt)
 
         mes_spec = get_futures_spec("MES")
         es_spec = get_futures_spec("ES")
-        mes_contract = resolve_futures_contract("MES", now_utc)
+        mes_contract = resolve_futures_contract("MES", now_dt)
 
         eq_status = "ready"
         eq_note = (
@@ -180,6 +248,8 @@ class ComplianceGuard:
             "active_broker": active_broker,
             "market_data_mode": market_data_mode,
             "cme_session": cme_sess,
+            "equity_session": eq_sess,
+            "active_blackouts": active_blackouts,
             "assets": {
                 "equity": {
                     "status": eq_status,
@@ -187,6 +257,7 @@ class ComplianceGuard:
                     "live_ready": active_broker in {"alpaca", "ibkr", "tastytrade"} or active_broker == "paper",
                     "summary": eq_note,
                     "issues": [
+                        f"Session: {eq_sess['phase']}",
                         f"Fractional sizing: {'enabled' if self.settings.allow_fractional_equities else 'whole shares only'}",
                         eq_note,
                     ],

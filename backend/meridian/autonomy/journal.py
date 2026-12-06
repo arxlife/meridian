@@ -42,6 +42,17 @@ class AutonomyConfig(BaseModel):
     auto_review_on_stop: bool = True
     auto_reverse_on_trend_flip: bool = True
     trend_reversal_adx: float = Field(default=25.0, ge=15.0, le=50.0)
+    mtf_alignment_enabled: bool = True
+    mtf_strict_filter: bool = False
+    correlation_guard_enabled: bool = True
+    max_pairwise_correlation: float = Field(default=0.80, ge=0.50, le=0.98)
+    pyramiding_enabled: bool = True
+    max_pyramid_adds: int = Field(default=1, ge=0, le=3)
+    shadow_tracking_enabled: bool = True
+    cost_vs_edge_guard: bool = True
+    smart_limit_execution: bool = True
+    equity_session_guard: bool = True
+    ai_catalyst_veto_enabled: bool = False
 
 
 TREND_STRATEGIES = {
@@ -136,6 +147,10 @@ def _aggregate_group(rows: list[dict[str, Any]]) -> dict[str, Any]:
             "profit_factor": 1.0,
             "avg_r": 0.0,
             "expectancy": 0.0,
+            "avg_mae_r": 0.0,
+            "avg_mfe_r": 0.0,
+            "capture_efficiency": 0.0,
+            "avg_slippage_bps": 0.0,
         }
     wins_list = [float(r.get("net_pnl", 0.0)) for r in rows if float(r.get("net_pnl", 0.0)) > 0.0]
     losses_list = [abs(float(r.get("net_pnl", 0.0))) for r in rows if float(r.get("net_pnl", 0.0)) < 0.0]
@@ -146,6 +161,10 @@ def _aggregate_group(rows: list[dict[str, Any]]) -> dict[str, Any]:
     loss_sum = sum(losses_list)
     pf = min(99.0, win_sum / loss_sum) if loss_sum > 1e-9 else (99.0 if wins_list else 1.0)
     avg_r = sum(float(r.get("r_multiple", 0.0)) for r in rows) / n
+    avg_mae_r = sum(float(r.get("mae_r") or 0.0) for r in rows) / n
+    avg_mfe_r = sum(float(r.get("mfe_r") or 0.0) for r in rows) / n
+    capture_efficiency = (avg_r / avg_mfe_r) if avg_mfe_r > 0.05 else 0.0
+    avg_slippage_bps = sum(float(r.get("slippage_bps") or 0.0) for r in rows) / n
     return {
         "trade_count": n,
         "wins": len(wins_list),
@@ -157,6 +176,10 @@ def _aggregate_group(rows: list[dict[str, Any]]) -> dict[str, Any]:
         "profit_factor": round(pf, 3),
         "avg_r": round(avg_r, 3),
         "expectancy": round(net / n, 2),
+        "avg_mae_r": round(avg_mae_r, 3),
+        "avg_mfe_r": round(avg_mfe_r, 3),
+        "capture_efficiency": round(capture_efficiency, 3),
+        "avg_slippage_bps": round(avg_slippage_bps, 2),
     }
 
 
@@ -223,31 +246,175 @@ class AutonomyAdvisor:
             return 0.50
         return 1.0
 
-    def strategy_performance_stats(self, strategy_id: str) -> tuple[float, float, float]:
-        """Return Bayesian-smoothed (win_rate, payoff_ratio, size_multiplier) across all recorded history."""
-        trades = self.db.list_trade_journal(limit=1000, strategy_id=strategy_id)
-        n = len(trades)
-        if n == 0:
-            return (0.55, 1.6, 1.0)
+    @staticmethod
+    def _decay_weight(row: dict[str, Any], now_dt: datetime, half_life_days: float = 14.0) -> float:
+        ts_raw = row.get("closed_at") or row.get("opened_at")
+        if not ts_raw:
+            return 1.0
+        try:
+            dt = datetime.fromisoformat(str(ts_raw).replace("Z", "+00:00"))
+            if dt.tzinfo is None:
+                dt = dt.replace(tzinfo=timezone.utc)
+        except ValueError:
+            return 1.0
+        age_days = max(0.0, (now_dt - dt).total_seconds() / 86400.0)
+        return math.exp(-math.log(2.0) * (age_days / max(half_life_days, 1e-6)))
 
-        wins = [float(t["net_pnl"]) for t in trades if float(t.get("net_pnl", 0.0)) > 0.0]
-        losses = [abs(float(t["net_pnl"])) for t in trades if float(t.get("net_pnl", 0.0)) < 0.0]
+    def _decayed_stats(
+        self,
+        trades: list[dict[str, Any]],
+        now_dt: datetime,
+        min_eff_n_for_mult: float = 5.0,
+    ) -> tuple[float, float, float, float]:
+        if not trades:
+            return (0.55, 1.6, 1.0, 0.0)
+        weights = [self._decay_weight(t, now_dt, 14.0) for t in trades]
+        eff_n = sum(weights)
+        if eff_n <= 1e-9:
+            return (0.55, 1.6, 1.0, 0.0)
+
+        win_w = 0.0
+        loss_w = 0.0
+        win_pnl_w = 0.0
+        loss_pnl_w = 0.0
+        net_pnl_w = 0.0
+        for tr, w in zip(trades, weights):
+            pnl = float(tr.get("net_pnl", 0.0))
+            net_pnl_w += w * pnl
+            if pnl > 0.0:
+                win_w += w
+                win_pnl_w += w * pnl
+            elif pnl < 0.0:
+                loss_w += w
+                loss_pnl_w += w * abs(pnl)
 
         # Bayesian prior: 5.5 wins out of 10 synthetic observations so early trades don't spike Kelly
-        smoothed_wr = (len(wins) + 5.5) / (n + 10.0)
-        avg_w = float(np.mean(wins)) if wins else 1.5
-        avg_l = float(np.mean(losses)) if losses else 1.0
+        smoothed_wr = (win_w + 5.5) / (eff_n + 10.0)
+        avg_w = (win_pnl_w / win_w) if win_w > 1e-9 else 1.5
+        avg_l = (loss_pnl_w / loss_w) if loss_w > 1e-9 else 1.0
         payoff = max(0.75, min(3.2, avg_w / max(avg_l, 1e-6)))
 
-        stats = _aggregate_group(trades)
+        decayed_exp = net_pnl_w / eff_n
+        decayed_pf = min(99.0, win_pnl_w / loss_pnl_w) if loss_pnl_w > 1e-9 else (99.0 if win_w > 1e-9 else 1.0)
         size_mult = 1.0
-        if n >= 5:
-            if stats["expectancy"] < 0.0:
-                size_mult = max(0.45, min(0.95, float(stats["profit_factor"])))
-            elif stats["profit_factor"] >= 1.35:
-                size_mult = min(1.25, 0.90 + float(stats["profit_factor"]) * 0.12)
+        if eff_n >= min_eff_n_for_mult:
+            if decayed_exp < 0.0:
+                size_mult = max(0.45, min(0.95, float(decayed_pf)))
+            elif decayed_pf >= 1.35:
+                size_mult = min(1.25, 0.90 + float(decayed_pf) * 0.12)
 
-        return (round(smoothed_wr, 4), round(payoff, 3), round(size_mult, 3))
+        return (smoothed_wr, payoff, size_mult, eff_n)
+
+    def strategy_performance_stats(
+        self,
+        strategy_id: str,
+        asset_class: Optional[str] = None,
+        regime: Optional[str] = None,
+    ) -> tuple[float, float, float]:
+        """Return exponentially time-decayed & context-shrunk (win_rate, payoff_ratio, size_multiplier)."""
+        all_trades = self.db.list_trade_journal(limit=1000, strategy_id=strategy_id)
+        if not all_trades:
+            return (0.55, 1.6, 1.0)
+
+        now_dt = datetime.now(timezone.utc)
+        g_wr, g_payoff, g_mult, g_eff_n = self._decayed_stats(all_trades, now_dt, min_eff_n_for_mult=5.0)
+
+        if asset_class is None and regime is None:
+            return (round(g_wr, 4), round(g_payoff, 3), round(g_mult, 3))
+
+        ac_norm = str(getattr(asset_class, "value", asset_class)).strip().lower() if asset_class is not None else None
+        reg_norm = str(regime).strip().lower() if regime is not None else None
+        subset = [
+            tr
+            for tr in all_trades
+            if (
+                ac_norm is None
+                or str(getattr(tr.get("asset_class") or "equity", "value", tr.get("asset_class") or "equity"))
+                .strip()
+                .lower()
+                == ac_norm
+            )
+            and (reg_norm is None or str(tr.get("regime") or "").strip().lower() == reg_norm)
+        ]
+        if not subset:
+            return (round(g_wr, 4), round(g_payoff, 3), round(g_mult, 3))
+
+        c_min = 2.0 if g_eff_n >= 5.0 else 5.0
+        c_wr, c_payoff, c_mult, c_eff_n = self._decayed_stats(subset, now_dt, min_eff_n_for_mult=c_min)
+        blend_w = c_eff_n / (c_eff_n + 5.0)
+        wr = blend_w * c_wr + (1.0 - blend_w) * g_wr
+        payoff = blend_w * c_payoff + (1.0 - blend_w) * g_payoff
+        size_mult = blend_w * c_mult + (1.0 - blend_w) * g_mult
+        return (round(wr, 4), round(payoff, 3), round(size_mult, 3))
+
+    def contextual_performance_matrix(self) -> list[dict[str, Any]]:
+        """Group trade_journal rows by (strategy_id, asset_class, regime) with 14-day decayed metrics."""
+        all_trades = self.db.list_trade_journal(limit=5000)
+        if not all_trades:
+            return []
+        now_dt = datetime.now(timezone.utc)
+        groups: dict[tuple[str, str, str], list[dict[str, Any]]] = {}
+        for tr in all_trades:
+            sid = str(tr.get("strategy_id") or "manual")
+            raw_ac = tr.get("asset_class") or "equity"
+            ac = str(getattr(raw_ac, "value", raw_ac)).strip().lower()
+            reg = str(tr.get("regime") or "unknown").strip().lower()
+            groups.setdefault((sid, ac, reg), []).append(tr)
+
+        matrix: list[dict[str, Any]] = []
+        for (sid, ac, reg), rows in groups.items():
+            weights = [self._decay_weight(r, now_dt, 14.0) for r in rows]
+            eff_n = sum(weights)
+            if eff_n <= 1e-9:
+                continue
+            win_w = 0.0
+            win_pnl_w = 0.0
+            loss_pnl_w = 0.0
+            r_w = 0.0
+            mae_w = 0.0
+            mfe_w = 0.0
+            for tr, w in zip(rows, weights):
+                pnl = float(tr.get("net_pnl", 0.0))
+                if pnl > 0.0:
+                    win_w += w
+                    win_pnl_w += w * pnl
+                elif pnl < 0.0:
+                    loss_pnl_w += w * abs(pnl)
+                r_w += w * float(tr.get("r_multiple", 0.0))
+                mae_w += w * float(tr.get("mae_r") or 0.0)
+                mfe_w += w * float(tr.get("mfe_r") or 0.0)
+
+            decayed_wr = win_w / eff_n
+            decayed_avg_r = r_w / eff_n
+            decayed_mae_r = mae_w / eff_n
+            decayed_mfe_r = mfe_w / eff_n
+            decayed_pf = (
+                min(99.0, win_pnl_w / loss_pnl_w)
+                if loss_pnl_w > 1e-9
+                else (99.0 if win_w > 1e-9 else 1.0)
+            )
+            _, _, size_mult = self.strategy_performance_stats(sid, asset_class=ac, regime=reg)
+            matrix.append(
+                {
+                    "strategy_id": sid,
+                    "asset_class": ac,
+                    "regime": reg,
+                    "trade_count": len(rows),
+                    "decayed_trade_count": round(eff_n, 2),
+                    "win_rate": round(decayed_wr, 4),
+                    "avg_r": round(decayed_avg_r, 3),
+                    "profit_factor": round(decayed_pf, 3),
+                    "avg_mae_r": round(decayed_mae_r, 3),
+                    "avg_mfe_r": round(decayed_mfe_r, 3),
+                    "net_pnl": round(sum(float(tr.get("net_pnl", 0.0)) for tr in rows), 2),
+                    "size_mult": round(size_mult, 3),
+                }
+            )
+
+        matrix.sort(
+            key=lambda x: (-x["decayed_trade_count"], -x["avg_r"], x["strategy_id"], x["asset_class"], x["regime"])
+        )
+        return matrix
 
     async def generate_review(
         self,
@@ -368,6 +535,61 @@ class AutonomyAdvisor:
                 f"Commission/fee drag reached ${overall_l['commission']:,.2f} across {overall_l['trade_count']} trades."
             )
             changes_for_next_time.append("Enable consensus voting and raise min_confidence to trade only highest-conviction setups.")
+
+        winning_life = [tr for tr in all_trades if float(tr.get("net_pnl", 0.0)) > 0.0]
+        if winning_life:
+            win_avg_mae_r = sum(float(tr.get("mae_r") or 0.0) for tr in winning_life) / len(winning_life)
+            if win_avg_mae_r > 0.95:
+                what_went_wrong.append(
+                    f"Stop placement inside market noise: winning trades endured {win_avg_mae_r:.2f}R avg MAE before recovering."
+                )
+                changes_for_next_time.append(
+                    "Widen initial ATR stop cushion or tighten entry confirmation so stops sit outside intraday noise."
+                )
+                recommended_actions.append(
+                    {
+                        "action": "widen_atr_stop_buffer",
+                        "target": "autonomy",
+                        "value": round(min(3.0, self.settings.atr_sl_mult + 0.25), 2),
+                        "reason": f"Winning trades averaged {win_avg_mae_r:.2f}R MAE (> 0.95R), indicating stop placement inside noise",
+                    }
+                )
+
+        if overall_l["trade_count"] > 0 and overall_l["avg_mfe_r"] >= 1.5 and overall_l["avg_r"] < 0.45:
+            what_went_wrong.append(
+                f"Profit giveback detected: trades reached +{overall_l['avg_mfe_r']:.2f}R avg MFE "
+                f"but realized only {overall_l['avg_r']:+.2f}R (capture efficiency {overall_l['capture_efficiency']:.0%})."
+            )
+            changes_for_next_time.append(
+                "Tighten trailing stop capture efficiency after +1.5R MFE and scale out partial profits at TP1."
+            )
+            recommended_actions.append(
+                {
+                    "action": "enable_partial_tp_and_tighter_trail",
+                    "target": "autonomy",
+                    "value": True,
+                    "reason": (
+                        f"Profit giveback: avg MFE {overall_l['avg_mfe_r']:.2f}R vs avg realized {overall_l['avg_r']:.2f}R "
+                        f"(capture efficiency {overall_l['capture_efficiency']:.2f})"
+                    ),
+                }
+            )
+
+        if overall_l["trade_count"] > 0 and overall_l["avg_slippage_bps"] >= 8.0:
+            what_went_wrong.append(
+                f"Elevated implementation shortfall: average execution slippage reached {overall_l['avg_slippage_bps']:.1f} bps."
+            )
+            changes_for_next_time.append(
+                "Enable smart limit execution and cost-vs-edge guard to cut market-order slippage and implementation shortfall."
+            )
+            recommended_actions.append(
+                {
+                    "action": "enable_smart_limit_execution",
+                    "target": "autonomy",
+                    "value": True,
+                    "reason": f"Average slippage {overall_l['avg_slippage_bps']:.1f} bps >= 8.0 bps implementation shortfall threshold",
+                }
+            )
 
         if overall_s["trade_count"] == 0 and overall_l["trade_count"] == 0:
             what_went_well.append("Capital preserved intact ($0.00 drawdown) while pre-trade risk guards remain armed.")
@@ -511,6 +733,14 @@ class AutonomyAdvisor:
             elif kind == "increase_cooldown_ticks" and val is not None:
                 autonomy_cfg.cooldown_ticks = max(autonomy_cfg.cooldown_ticks, int(val))
                 applied_notes.append(f"Set cooldown_ticks={autonomy_cfg.cooldown_ticks}")
+            elif kind == "enable_partial_tp_and_tighter_trail" and val is not None:
+                autonomy_cfg.partial_tp_enabled = bool(val)
+                autonomy_cfg.dynamic_stops_enabled = bool(val)
+                applied_notes.append("Enabled partial TP1 and dynamic trailing capture")
+            elif kind == "enable_smart_limit_execution" and val is not None:
+                autonomy_cfg.smart_limit_execution = bool(val)
+                autonomy_cfg.cost_vs_edge_guard = True
+                applied_notes.append(f"Set smart_limit_execution={autonomy_cfg.smart_limit_execution}")
             elif kind == "reduce_risk_per_trade" and val is not None and on_update_risk_pct is not None:
                 res = on_update_risk_pct(float(val))
                 if hasattr(res, "__await__"):
@@ -591,6 +821,36 @@ class AutonomyAdvisor:
             avg_r = float(agg["avg_r"])
             exp = float(agg["expectancy"])
 
+            shadow_rows: list[dict[str, Any]] = []
+            if hasattr(self.db, "list_shadow_trades"):
+                try:
+                    shadow_rows = self.db.list_shadow_trades(strategy_id=sid, limit=100) or []
+                except Exception:
+                    shadow_rows = []
+            shadow_count = len(shadow_rows)
+            if shadow_count > 0:
+                sh_r_vals = [float(r.get("r_multiple", 0.0)) for r in shadow_rows]
+                sh_pnl_vals = [float(r.get("net_pnl_est", 0.0)) for r in shadow_rows]
+                sh_win_r = sum(r for r in sh_r_vals if r > 0.0)
+                sh_loss_r = sum(abs(r) for r in sh_r_vals if r < 0.0)
+                if sh_win_r == 0.0 and sh_loss_r == 0.0 and any(abs(v) > 1e-9 for v in sh_pnl_vals):
+                    sh_win_sum = sum(v for v in sh_pnl_vals if v > 0.0)
+                    sh_loss_sum = sum(abs(v) for v in sh_pnl_vals if v < 0.0)
+                else:
+                    sh_win_sum = sh_win_r
+                    sh_loss_sum = sh_loss_r
+                shadow_pf = (
+                    min(99.0, sh_win_sum / sh_loss_sum)
+                    if sh_loss_sum > 1e-9
+                    else (99.0 if sh_win_sum > 0.0 else 1.0)
+                )
+                shadow_sum_r = sum(sh_r_vals)
+                shadow_avg_r = shadow_sum_r / shadow_count
+            else:
+                shadow_pf = 1.0
+                shadow_sum_r = 0.0
+                shadow_avg_r = 0.0
+
             if tc == 0:
                 rank_score = 0.0
                 recommendation = "collect_data"
@@ -626,7 +886,24 @@ class AutonomyAdvisor:
                     recommendation = "hold"
                     notes = f"Steady expectancy ({net_pnl:+.2f}, WR {wr * 100:.1f}%, PF {pf:.2f})."
 
-            if auto_apply and recommendation == "pause" and st.enabled and enabled_count > 1:
+            if not st.enabled and shadow_count >= 5 and shadow_pf >= 1.30 and shadow_sum_r > 0.0:
+                recommendation = "re_enable"
+                notes = (
+                    f"Shadow recovery confirmed: {shadow_count} virtual trades "
+                    f"(PF {shadow_pf:.2f}, avg {shadow_avg_r:+.2f}R, total {shadow_sum_r:+.2f}R). "
+                    "Recommend re-enabling strategy."
+                )
+
+            if auto_apply and recommendation == "re_enable" and not st.enabled:
+                try:
+                    self.strategies.toggle(sid, enabled=True)
+                    enabled_count += 1
+                    st_enabled = True
+                    applied_actions.append({"action": "re_enable_strategy", "strategy_id": sid})
+                    notes = f"{notes} [Auto-re-enabled from shadow recovery]"
+                except KeyError:
+                    st_enabled = st.enabled
+            elif auto_apply and recommendation == "pause" and st.enabled and enabled_count > 1:
                 try:
                     self.strategies.toggle(sid, enabled=False)
                     enabled_count -= 1
@@ -658,6 +935,9 @@ class AutonomyAdvisor:
                     "max_drawdown": round(max_dd, 2),
                     "rank_score": round(rank_score, 3),
                     "delta_pnl": delta_pnl,
+                    "shadow_trades": shadow_count,
+                    "shadow_pf": round(shadow_pf, 3),
+                    "shadow_avg_r": round(shadow_avg_r, 3),
                     "recommendation": recommendation,
                     "notes": notes,
                 }

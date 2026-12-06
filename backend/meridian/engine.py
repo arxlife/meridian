@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import math
 import os
 import time
 import uuid
@@ -17,16 +18,30 @@ from fastapi import WebSocket
 from meridian.adapters.registry import AdapterRegistry
 from meridian.adapters.tradingview import TradingViewWebhookHandler
 from meridian.ai.router import AIHarnessRouter
+from meridian.autonomy.intelligence import (
+    AICatalystVetoAdvisor,
+    analyze_mtf_context,
+    check_correlation_guard,
+    compute_correlation_matrix,
+    compute_macro_regime,
+    evaluate_mtf_macro_alignment,
+    evaluate_pyramid_opportunity,
+    higher_timeframe_for,
+    rank_relative_strength,
+)
 from meridian.autonomy.journal import (
     AutonomyAdvisor,
     AutonomyConfig,
+    compute_attribution,
     detect_market_regime,
     regime_weight,
 )
+from meridian.autonomy.shadow import ShadowTracker
 from meridian.backtest.engine import BacktestEngine
 from meridian.config import Settings
 from meridian.data_service import fetch_live_quotes_batch, sync_live_universe
 from meridian.db import Database
+from meridian.execution import SmartOrderExecutor, evaluate_cost_vs_edge
 from meridian.lab.walk_forward import WalkForwardLab
 from meridian.market_data import MarketDataHub, SUPPORTED_TIMEFRAMES
 from meridian.models import (
@@ -60,6 +75,7 @@ from meridian.risk.manager import RiskManager
 from meridian.secrets import SettingsVault
 from meridian.sentiment.engine import SentimentEngine
 from meridian.strategies.implementations import StrategyRegistry
+from meridian.streaming import MarketStreamManager
 
 logger = logging.getLogger("meridian.engine")
 
@@ -211,6 +227,20 @@ _VAULT_SETTINGS_MAP: dict[str, tuple[str, Callable[[str], Any]]] = {
     "MERIDIAN_OPTIONS_MIN_OI": ("options_min_oi", lambda v: int(float(v.strip()))),
     "MERIDIAN_OPTIONS_VERTICAL_SPREADS": ("options_prefer_vertical_spreads", lambda v: v.strip().lower() in {"1", "true", "yes", "on"}),
     "MERIDIAN_AI_HARNESS": ("default_ai_harness", lambda v: v.strip().lower()),
+    "MERIDIAN_MTF_ALIGNMENT": ("mtf_alignment_enabled", lambda v: v.strip().lower() in {"1", "true", "yes", "on"}),
+    "MERIDIAN_MTF_STRICT": ("mtf_strict_filter", lambda v: v.strip().lower() in {"1", "true", "yes", "on"}),
+    "MERIDIAN_CORRELATION_GUARD": ("correlation_guard_enabled", lambda v: v.strip().lower() in {"1", "true", "yes", "on"}),
+    "MERIDIAN_MAX_PAIRWISE_CORR": ("max_pairwise_correlation", lambda v: float(v.strip())),
+    "MERIDIAN_PYRAMIDING_ENABLED": ("pyramiding_enabled", lambda v: v.strip().lower() in {"1", "true", "yes", "on"}),
+    "MERIDIAN_MAX_PYRAMID_ADDS": ("max_pyramid_adds", lambda v: int(float(v.strip()))),
+    "MERIDIAN_SHADOW_TRACKING": ("shadow_tracking_enabled", lambda v: v.strip().lower() in {"1", "true", "yes", "on"}),
+    "MERIDIAN_WS_STREAMING": ("ws_streaming_enabled", lambda v: v.strip().lower() in {"1", "true", "yes", "on"}),
+    "MERIDIAN_MAX_QUOTE_AGE_SEC": ("max_quote_age_sec", lambda v: float(v.strip())),
+    "MERIDIAN_EQUITY_SESSION_GUARD": ("equity_session_guard_enabled", lambda v: v.strip().lower() in {"1", "true", "yes", "on"}),
+    "MERIDIAN_COST_EDGE_MAX_PCT": ("cost_edge_max_pct", lambda v: float(v.strip())),
+    "MERIDIAN_SMART_LIMIT_EXEC": ("smart_limit_execution", lambda v: v.strip().lower() in {"1", "true", "yes", "on"}),
+    "MERIDIAN_LIVE_NEWS_ENABLED": ("live_news_enabled", lambda v: v.strip().lower() in {"1", "true", "yes", "on"}),
+    "MERIDIAN_AI_CATALYST_VETO": ("ai_catalyst_veto_enabled", lambda v: v.strip().lower() in {"1", "true", "yes", "on"}),
 }
 
 
@@ -269,8 +299,9 @@ class MeridianEngine:
         self.risk = RiskManager(self.settings)
         self.compliance = ComplianceGuard(self.settings, self.db)
         self.strategies = StrategyRegistry(db=self.db)
-        self.lab = WalkForwardLab(registry=self.strategies, db=self.db)
+        self.lab = WalkForwardLab(self.strategies, db=self.db, settings=self.settings)
         self.sentiment = SentimentEngine(db=self.db)
+        self.sentiment.register_symbols(self.market_data.symbols())
         self.adapters = AdapterRegistry(
             settings=self.settings,
             market_data=self.market_data,
@@ -294,6 +325,10 @@ class MeridianEngine:
         self.ws_hub = WebSocketHub()
         self.backtester = BacktestEngine(self.strategies, self.market_data, self.db, self.ws_hub)
         self.advisor = AutonomyAdvisor(self.db, self.strategies, self.settings, self.ai)
+        self.streams = MarketStreamManager(self.market_data, self.adapters, self.settings)
+        self.shadow = ShadowTracker(self.db, self.risk, self.settings)
+        self.executor = SmartOrderExecutor(self.settings, self.db)
+        self.ai_veto = AICatalystVetoAdvisor(self.ai)
         self.notifications = NotificationManager(self.settings, self.vault, self.db)
         self.reconciler = PositionReconciler(
             adapters=self.adapters,
@@ -327,8 +362,14 @@ class MeridianEngine:
         self._pos_last_bar_ts: dict[str, str] = {}
         self._last_entry_bar_ts: dict[str, str] = {}
         self._last_live_poll_ts: float = 0.0
+        self._last_news_sync_ts: float = 0.0
+        self._last_macro_regime: dict[str, Any] = {}
+        self._last_mtf_map: dict[str, Any] = {}
+        self._last_rs_map: dict[str, Any] = {}
+        self._last_corr_matrix: dict[str, Any] = {}
         self._live_sync_lock = asyncio.Lock()
         self._live_sync_task: Optional[asyncio.Task[Any]] = None
+        self._news_sync_task: Optional[asyncio.Task[Any]] = None
         self._drawdown_warned_session = False
         self._last_strategy_review_at: Optional[str] = self.db.get_state("last_strategy_review_at")
         self.adapters.paper.on_trade_closed = self._on_paper_trade_closed
@@ -440,11 +481,19 @@ class MeridianEngine:
                 self.sync_live_market_data(full_bars=True),
                 name="meridian-live-sync",
             )
+        try:
+            await self.streams.start()
+        except Exception as exc:
+            logger.warning("Market stream startup warning (continuing): %s", exc)
         self._loop_task = asyncio.create_task(self._run_loop(), name="meridian-engine-loop")
 
     async def stop_background(self) -> None:
         self._running = False
-        for t in (self._loop_task, self._live_sync_task):
+        try:
+            await self.streams.stop()
+        except Exception:
+            pass
+        for t in (self._loop_task, self._live_sync_task, self._news_sync_task):
             if t is not None:
                 t.cancel()
                 try:
@@ -453,8 +502,14 @@ class MeridianEngine:
                     pass
         self._loop_task = None
         self._live_sync_task = None
+        self._news_sync_task = None
 
     def close(self) -> None:
+        if self._news_sync_task is not None and not self._news_sync_task.done():
+            try:
+                self._news_sync_task.cancel()
+            except Exception:
+                pass
         self.db.close()
 
     async def _run_loop(self) -> None:
@@ -605,6 +660,58 @@ class MeridianEngine:
     ) -> dict[str, Any]:
         use_auto = self.settings.review_auto_apply if auto_apply is None else bool(auto_apply)
         res = self.advisor.generate_strategy_scorecard_review(window_days=window_days, auto_apply=use_auto)
+        if use_auto:
+            for act in list(res.get("applied_actions", [])):
+                if act.get("action") != "pause_strategy":
+                    continue
+                sid = str(act.get("strategy_id") or "")
+                if not sid:
+                    continue
+                try:
+                    strat = self.strategies.get(sid)
+                except KeyError:
+                    continue
+                candidate_syms: list[str] = []
+                for tr in self.db.list_trade_journal(limit=100, strategy_id=sid):
+                    s_up = str(tr.get("symbol") or "").upper()
+                    if s_up and s_up not in candidate_syms:
+                        candidate_syms.append(s_up)
+                for sym in self.market_data.symbols():
+                    if sym not in candidate_syms:
+                        candidate_syms.append(sym)
+                best_sym: Optional[str] = None
+                best_bars: list[Bar] = []
+                for sym in candidate_syms:
+                    q = self.market_data.get_quote(sym)
+                    if q is None or q.asset_class not in strat.supported_assets:
+                        continue
+                    sym_bars = self.market_data.get_bars(sym, limit=340)
+                    if len(sym_bars) >= 140:
+                        best_sym = sym
+                        best_bars = sym_bars
+                        break
+                if best_sym is not None:
+                    try:
+                        bench = self.market_data.get_pair_benchmark(best_sym)
+                        wf_ctx = (
+                            {"benchmark_symbol": bench, "benchmark_bars": self.market_data.get_bars(bench, limit=340)}
+                            if bench
+                            else None
+                        )
+                        wf_res = self.lab.run_walk_forward(
+                            strategy_id=sid,
+                            symbol=best_sym,
+                            bars=best_bars,
+                            n_folds=3,
+                            auto_promote=True,
+                            initial_capital=max(1000.0, float(self.settings.initial_capital)),
+                            context=wf_ctx,
+                        )
+                        act["walk_forward_run_id"] = wf_res.run_id
+                        act["walk_forward_symbol"] = best_sym
+                        act["walk_forward_promoted"] = bool(wf_res.passes_gate and wf_res.promoted)
+                    except Exception:
+                        pass
         self._last_strategy_review_at = str(res["created_at"])
         self.db.set_state("last_strategy_review_at", self._last_strategy_review_at)
         if notify:
@@ -1147,12 +1254,24 @@ class MeridianEngine:
                 now_mono = time.monotonic()
                 if (now_mono - self._last_live_poll_ts) >= max(2.0, self.settings.live_poll_interval):
                     await self.refresh_live_quotes()
+                if self.settings.live_news_enabled and (now_mono - self._last_news_sync_ts) >= 300.0:
+                    if self._news_sync_task is None or self._news_sync_task.done():
+                        self._last_news_sync_ts = now_mono
+                        self._news_sync_task = asyncio.create_task(
+                            self.sentiment.ingest_live_news(
+                                symbols=self.market_data.symbols(),
+                                adapters=self.adapters,
+                            ),
+                            name="meridian-news-sync",
+                        )
             else:
                 self.market_data.step_all()
 
             # 2) Process pending limit/stop paper orders & dynamic trailing stops across active broker
             self.adapters.paper.process_market_tick()
             risk_exits = await self._manage_open_positions(advance_bar=True)
+            if self.autonomy_cfg.shadow_tracking_enabled and self.settings.shadow_tracking_enabled:
+                self.shadow.on_tick(self.market_data)
 
             adapter = self.adapters.get()
             try:
@@ -1215,27 +1334,56 @@ class MeridianEngine:
                         if sym not in wl_symbols:
                             wl_symbols.append(sym)
                 active_symbols = wl_symbols or ["SPY", "QQQ", "NVDA", "AMD", "IWM", "PLTR", "BTC-USD", "ETH-USD", "SOL-USD"]
+                self.sentiment.register_symbols(active_symbols)
+                bars_by_sym = {s: self.market_data.get_bars(s, limit=120) for s in active_symbols}
+                macro_eq = compute_macro_regime(bars_by_sym, "equity")
+                macro_crypto = compute_macro_regime(bars_by_sym, "crypto")
+                self._last_macro_regime = {"equity": macro_eq, "crypto": macro_crypto}
+                rs_map = rank_relative_strength(bars_by_sym, active_symbols)
+                self._last_rs_map = rs_map
+                self._last_corr_matrix = compute_correlation_matrix(bars_by_sym, active_symbols, window=60)
+
                 pos_map = {p.symbol: p for p in positions}
                 candidates: list[dict[str, Any]] = []
+                shadow_active = bool(self.autonomy_cfg.shadow_tracking_enabled and self.settings.shadow_tracking_enabled)
+                mtf_enabled = bool(self.autonomy_cfg.mtf_alignment_enabled and self.settings.mtf_alignment_enabled)
+                mtf_strict = bool(self.autonomy_cfg.mtf_strict_filter or self.settings.mtf_strict_filter)
+                htf_tf = higher_timeframe_for(self.market_data.bar_timeframe)
 
                 for sym in active_symbols:
-                    bars = self.market_data.get_bars(sym, limit=120)
+                    bars = bars_by_sym.get(sym) or self.market_data.get_bars(sym, limit=120)
                     quote = self.market_data.get_quote(sym)
                     if not bars or not quote:
                         continue
+                    if (
+                        self.settings.market_data_mode == "live"
+                        and quote.is_live
+                        and self.settings.max_quote_age_sec > 0
+                        and self.market_data.quote_age_ms(sym) > self.settings.max_quote_age_sec * 1000.0
+                    ):
+                        continue
+
                     regime_info = detect_market_regime(bars)
                     self._symbol_regimes[sym] = regime_info
                     regime = str(regime_info["regime"])
 
+                    htf_bars = self.market_data.get_bars(sym, limit=80, timeframe=htf_tf)
+                    mtf_info = analyze_mtf_context(sym, bars, htf_bars, htf_tf)
+                    self._last_mtf_map[sym] = mtf_info
+
+                    macro_info = macro_crypto if quote.asset_class == AssetClass.CRYPTO else macro_eq
+                    rs_rank = float(rs_map.get(sym, {}).get("rs_rank", 0.5))
                     bench_sym = self.market_data.get_pair_benchmark(sym)
-                    ctx = (
-                        {
-                            "benchmark_symbol": bench_sym,
-                            "benchmark_bars": self.market_data.get_bars(bench_sym, limit=120),
-                        }
-                        if bench_sym
-                        else None
-                    )
+                    ctx: dict[str, Any] = {
+                        "htf_timeframe": htf_tf,
+                        "htf_bars": htf_bars,
+                        "htf_trend": mtf_info["htf_trend"],
+                        "macro_regime": macro_info,
+                        "rs_rank": rs_rank,
+                    }
+                    if bench_sym:
+                        ctx["benchmark_symbol"] = bench_sym
+                        ctx["benchmark_bars"] = self.market_data.get_bars(bench_sym, limit=120)
                     sent = self.sentiment.get_symbol_sentiment(sym)
 
                     buy_score = 0.0
@@ -1247,19 +1395,38 @@ class MeridianEngine:
                     best_sell = None
                     best_sell_conf = 0.0
 
-                    for sid in self.strategies.enabled_ids():
-                        strat = self.strategies.get(sid)
+                    for sid, strat in list(self.strategies._strategies.items()):
                         if quote.asset_class not in strat.supported_assets:
+                            continue
+                        if not getattr(strat, "enabled", True):
+                            if shadow_active:
+                                sh_sig = strat.evaluate(sym, bars, context=ctx)
+                                if sh_sig.action != SignalAction.HOLD:
+                                    self.shadow.record_signal(sh_sig, quote, regime)
                             continue
                         sig = strat.evaluate(sym, bars, context=ctx)
                         if sig.action != SignalAction.HOLD:
                             w_reg = regime_weight(sid, regime, enabled=self.autonomy_cfg.regime_filter_enabled)
                             _, _, perf_mult = (
-                                self.advisor.strategy_performance_stats(sid)
+                                self.advisor.strategy_performance_stats(
+                                    sid,
+                                    asset_class=quote.asset_class.value,
+                                    regime=regime,
+                                )
                                 if self.autonomy_cfg.adaptive_sizing_enabled
                                 else (0.55, 1.6, 1.0)
                             )
-                            eff_conf = min(0.99, sig.confidence * w_reg * max(0.65, perf_mult))
+                            alignment = evaluate_mtf_macro_alignment(
+                                side=sig.action.value,
+                                mtf_info=mtf_info,
+                                macro_info=macro_info,
+                                enabled=mtf_enabled,
+                                strict=mtf_strict,
+                            )
+                            eff_conf = min(
+                                0.99,
+                                sig.confidence * w_reg * max(0.65, perf_mult) * float(alignment["weight"]),
+                            )
                             sig.asset_class = quote.asset_class.value
                             sig.regime = regime
                             sig.effective_confidence = round(eff_conf, 4)
@@ -1271,9 +1438,17 @@ class MeridianEngine:
                                     "gate": "regime_filter",
                                     "passed": w_reg >= 0.70,
                                     "detail": f"Regime {regime}, weight {w_reg:.2f}",
-                                }
+                                },
+                                {
+                                    "gate": "mtf_macro_alignment",
+                                    "passed": bool(alignment["allowed"]),
+                                    "detail": f"{alignment['detail']} (weight {float(alignment['weight']):.2f})",
+                                },
                             ]
                             emitted_signals.append(sig)
+                            if not alignment["allowed"]:
+                                self._update_signal_audit(sig, gates, "blocked", str(alignment["detail"]))
+                                continue
                             self.db.save_signal(sig)
 
                             if sig.action == SignalAction.BUY:
@@ -1309,14 +1484,12 @@ class MeridianEngine:
                         best_signal = best_buy
                         best_eff_conf = best_buy_conf
                         n_votes = len(buy_sigs)
-                        win_gates = next(g for s, _, g in buy_sigs if s.signal_id == best_signal.signal_id)
                     elif best_sell is not None:
                         win_sigs = sell_sigs
                         lose_sigs = buy_sigs
                         best_signal = best_sell
                         best_eff_conf = best_sell_conf
                         n_votes = len(sell_sigs)
-                        win_gates = next(g for s, _, g in sell_sigs if s.signal_id == best_signal.signal_id)
                     else:
                         continue
 
@@ -1340,81 +1513,108 @@ class MeridianEngine:
 
                     existing = pos_map.get(sym)
                     desired_side = OrderSide.BUY if best_signal.action == SignalAction.BUY else OrderSide.SELL
+                    side_str = "long" if desired_side == OrderSide.BUY else "short"
                     did_flip = False
+                    is_pyramid = False
+                    pyramid_scale = 1.0
+                    pyramid_stop: Optional[float] = None
                     if existing is not None:
                         same_dir = (existing.side == "long" and desired_side == OrderSide.BUY) or (
                             existing.side == "short" and desired_side == OrderSide.SELL
                         )
                         if same_dir:
-                            reason = f"Position already open in {existing.side} direction on {sym}"
-                            for s, _, g in win_sigs:
-                                g.append({"gate": "existing_position", "passed": False, "detail": reason})
-                                self._update_signal_audit(s, g, "skipped", reason, confluence_votes=n_votes)
-                            continue
-                        if sym not in self._position_entry_tick:
-                            self._position_entry_tick[sym] = self.tick_count
-                        ticks_held = self.tick_count - self._position_entry_tick[sym]
-                        opposing_trend, opp_desc = (
-                            self._detect_opposing_trend(bars, existing.side)
-                            if self.autonomy_cfg.auto_reverse_on_trend_flip
-                            else (False, "")
-                        )
-                        if ticks_held < self.autonomy_cfg.min_hold_ticks and not (
-                            opposing_trend and best_eff_conf >= self.autonomy_cfg.flip_confidence
-                        ):
-                            reason = f"Min hold {ticks_held}/{self.autonomy_cfg.min_hold_ticks} ticks before flip"
-                            for s, _, g in win_sigs:
-                                g.append({"gate": "existing_position", "passed": False, "detail": reason})
-                                self._update_signal_audit(s, g, "blocked", reason, confluence_votes=n_votes)
-                            continue
-                        if best_eff_conf < self.autonomy_cfg.flip_confidence:
-                            reason = f"Flip confidence {best_eff_conf:.2f} < {self.autonomy_cfg.flip_confidence:.2f}"
-                            for s, _, g in win_sigs:
-                                g.append({"gate": "existing_position", "passed": False, "detail": reason})
-                                self._update_signal_audit(s, g, "blocked", reason, confluence_votes=n_votes)
-                            continue
+                            pyr_eval: Optional[dict[str, Any]] = None
+                            if self.autonomy_cfg.pyramiding_enabled and self.settings.pyramiding_enabled:
+                                max_adds = min(int(self.autonomy_cfg.max_pyramid_adds), int(self.settings.max_pyramid_adds))
+                                if max_adds > 0:
+                                    pyr_eval = evaluate_pyramid_opportunity(
+                                        existing,
+                                        quote.last,
+                                        quote.atr,
+                                        side_str,
+                                        max_pyramid_adds=max_adds,
+                                    )
+                            if pyr_eval and pyr_eval.get("allowed"):
+                                is_pyramid = True
+                                pyramid_scale = float(pyr_eval.get("scale_factor") or 0.50)
+                                pyramid_stop = pyr_eval.get("new_stop_loss")
+                                for _, _, g in win_sigs:
+                                    g.append({"gate": "pyramid_entry", "passed": True, "detail": str(pyr_eval.get("reason") or "Pyramid approved")})
+                            else:
+                                reason = (
+                                    str(pyr_eval.get("reason"))
+                                    if pyr_eval is not None and pyr_eval.get("reason")
+                                    else f"Position already open in {existing.side} direction on {sym}"
+                                )
+                                for s, _, g in win_sigs:
+                                    g.append({"gate": "existing_position", "passed": False, "detail": reason})
+                                    self._update_signal_audit(s, g, "skipped", reason, confluence_votes=n_votes)
+                                continue
+                        else:
+                            if sym not in self._position_entry_tick:
+                                self._position_entry_tick[sym] = self.tick_count
+                            ticks_held = self.tick_count - self._position_entry_tick[sym]
+                            opposing_trend, opp_desc = (
+                                self._detect_opposing_trend(bars, existing.side)
+                                if self.autonomy_cfg.auto_reverse_on_trend_flip
+                                else (False, "")
+                            )
+                            if ticks_held < self.autonomy_cfg.min_hold_ticks and not (
+                                opposing_trend and best_eff_conf >= self.autonomy_cfg.flip_confidence
+                            ):
+                                reason = f"Min hold {ticks_held}/{self.autonomy_cfg.min_hold_ticks} ticks before flip"
+                                for s, _, g in win_sigs:
+                                    g.append({"gate": "existing_position", "passed": False, "detail": reason})
+                                    self._update_signal_audit(s, g, "blocked", reason, confluence_votes=n_votes)
+                                continue
+                            if best_eff_conf < self.autonomy_cfg.flip_confidence:
+                                reason = f"Flip confidence {best_eff_conf:.2f} < {self.autonomy_cfg.flip_confidence:.2f}"
+                                for s, _, g in win_sigs:
+                                    g.append({"gate": "existing_position", "passed": False, "detail": reason})
+                                    self._update_signal_audit(s, g, "blocked", reason, confluence_votes=n_votes)
+                                continue
 
-                        flip_prefix = "trend_reversal_exit" if opposing_trend else "signal_flip"
-                        close_ord = await adapter.close_position(sym, reason=f"{flip_prefix}:{best_signal.strategy_id}")
-                        if close_ord:
-                            did_flip = True
-                            executed_orders.append(close_ord.model_dump())
-                            positions = await adapter.get_positions()
-                            pos_map = {p.symbol: p for p in positions}
-                            account = self.apply_drawdown_baseline(await adapter.get_account())
-                            self._position_entry_tick.pop(sym, None)
-                            self._symbol_cooldown_until.pop(sym, None)
-                            flip_detail = f"Closed opposing {existing.side} ({opp_desc or 'signal flip'})"
-                            for s, _, g in win_sigs:
-                                g.append({"gate": "existing_position", "passed": True, "detail": flip_detail})
-                                self._update_signal_audit(
-                                    s,
-                                    g,
-                                    "flipped_exit",
-                                    flip_detail,
-                                    executed=True,
-                                    executed_at=now_iso,
-                                    order_id=close_ord.order_id,
-                                    trade_id=existing.trade_id,
-                                    confluence_votes=n_votes,
-                                )
-                            if existing.trade_id:
-                                self._record_trade_event_safe(
-                                    trade_id=existing.trade_id,
-                                    symbol=sym,
-                                    asset_class=quote.asset_class.value,
-                                    broker=adapter.adapter_id,
-                                    strategy_id=best_signal.strategy_id,
-                                    event_type="trend_reversal_exit",
-                                    title="Opposing Trend Flip Exit",
-                                    detail=flip_detail,
-                                    price=quote.last,
-                                    qty=existing.qty,
-                                    order_id=close_ord.order_id,
-                                    signal_id=best_signal.signal_id,
-                                )
-                        if not self.autonomy_cfg.auto_reverse_on_trend_flip:
-                            continue
+                            flip_prefix = "trend_reversal_exit" if opposing_trend else "signal_flip"
+                            close_ord = await adapter.close_position(sym, reason=f"{flip_prefix}:{best_signal.strategy_id}")
+                            if close_ord:
+                                did_flip = True
+                                executed_orders.append(close_ord.model_dump())
+                                positions = await adapter.get_positions()
+                                pos_map = {p.symbol: p for p in positions}
+                                account = self.apply_drawdown_baseline(await adapter.get_account())
+                                self._position_entry_tick.pop(sym, None)
+                                self._symbol_cooldown_until.pop(sym, None)
+                                flip_detail = f"Closed opposing {existing.side} ({opp_desc or 'signal flip'})"
+                                for s, _, g in win_sigs:
+                                    g.append({"gate": "existing_position", "passed": True, "detail": flip_detail})
+                                    self._update_signal_audit(
+                                        s,
+                                        g,
+                                        "flipped_exit",
+                                        flip_detail,
+                                        executed=True,
+                                        executed_at=now_iso,
+                                        order_id=close_ord.order_id,
+                                        trade_id=existing.trade_id,
+                                        confluence_votes=n_votes,
+                                    )
+                                if existing.trade_id:
+                                    self._record_trade_event_safe(
+                                        trade_id=existing.trade_id,
+                                        symbol=sym,
+                                        asset_class=quote.asset_class.value,
+                                        broker=adapter.adapter_id,
+                                        strategy_id=best_signal.strategy_id,
+                                        event_type="trend_reversal_exit",
+                                        title="Opposing Trend Flip Exit",
+                                        detail=flip_detail,
+                                        price=quote.last,
+                                        qty=existing.qty,
+                                        order_id=close_ord.order_id,
+                                        signal_id=best_signal.signal_id,
+                                    )
+                            if not self.autonomy_cfg.auto_reverse_on_trend_flip:
+                                continue
 
                     if not did_flip and self.tick_count < self._symbol_cooldown_until.get(sym, 0):
                         rem = self._symbol_cooldown_until[sym] - self.tick_count
@@ -1431,7 +1631,7 @@ class MeridianEngine:
                             self._update_signal_audit(s, g, "skipped", reason, confluence_votes=n_votes)
                         continue
 
-                    priority = best_eff_conf + 0.08 * max(0, n_votes - 1)
+                    priority = best_eff_conf + 0.08 * max(0, n_votes - 1) + rs_rank * 0.05
                     candidates.append(
                         {
                             "priority": priority,
@@ -1445,6 +1645,10 @@ class MeridianEngine:
                             "win_sigs": win_sigs,
                             "eff_conf": best_eff_conf,
                             "side": desired_side,
+                            "is_pyramid": is_pyramid,
+                            "pyramid_scale": pyramid_scale,
+                            "pyramid_stop": pyramid_stop,
+                            "existing_position": existing if is_pyramid else None,
                         }
                     )
 
@@ -1460,8 +1664,12 @@ class MeridianEngine:
                     desired_side = cand["side"]
                     n_votes = cand["n_votes"]
                     bars = cand["bars"]
+                    is_pyramid = bool(cand.get("is_pyramid", False))
+                    pyramid_scale = float(cand.get("pyramid_scale", 1.0))
+                    pyramid_stop = cand.get("pyramid_stop")
+                    existing_pos: Optional[Position] = cand.get("existing_position")
 
-                    if len(positions) >= self.settings.max_open_positions:
+                    if not is_pyramid and len(positions) >= self.settings.max_open_positions:
                         reason = f"Max open positions ({self.settings.max_open_positions}) reached"
                         for s, _, g in win_sigs:
                             g.append({"gate": "max_positions", "passed": False, "detail": reason})
@@ -1469,19 +1677,24 @@ class MeridianEngine:
                         continue
 
                     side_str = "long" if desired_side == OrderSide.BUY else "short"
-                    same_cluster = sum(
-                        1 for p in positions if p.asset_class == quote.asset_class and p.side == side_str
-                    )
-                    if same_cluster >= self.settings.max_correlated_positions:
-                        reason = f"Correlated cluster limit ({self.settings.max_correlated_positions} {quote.asset_class.value} {side_str})"
-                        for s, _, g in win_sigs:
-                            g.append({"gate": "correlated_cluster", "passed": False, "detail": reason})
-                            self._update_signal_audit(s, g, "blocked", reason, confluence_votes=n_votes)
-                        continue
+                    if not is_pyramid:
+                        same_cluster = sum(
+                            1 for p in positions if p.asset_class == quote.asset_class and p.side == side_str
+                        )
+                        if same_cluster >= self.settings.max_correlated_positions:
+                            reason = f"Correlated cluster limit ({self.settings.max_correlated_positions} {quote.asset_class.value} {side_str})"
+                            for s, _, g in win_sigs:
+                                g.append({"gate": "correlated_cluster", "passed": False, "detail": reason})
+                                self._update_signal_audit(s, g, "blocked", reason, confluence_votes=n_votes)
+                            continue
 
                     mult = self.market_data.get_contract_multiplier(sym)
                     win_rate, payoff_ratio, perf_mult = (
-                        self.advisor.strategy_performance_stats(best_signal.strategy_id)
+                        self.advisor.strategy_performance_stats(
+                            best_signal.strategy_id,
+                            asset_class=quote.asset_class.value,
+                            regime=regime,
+                        )
                         if self.autonomy_cfg.adaptive_sizing_enabled
                         else (0.55, 1.6, 1.0)
                     )
@@ -1532,10 +1745,17 @@ class MeridianEngine:
                     conf_boost = 1.15 if n_votes >= 2 else 1.0
 
                     adj_qty = sizing.final_qty * vol_mult * min(1.2, perf_mult) * cb_mult * dd_mult * conf_boost
+                    if is_pyramid:
+                        adj_qty *= pyramid_scale
                     if is_fractional:
                         qty = round_qty_for_asset(sym, quote.asset_class, adj_qty, self.settings.allow_fractional_equities)
                         if qty <= 0.0:
-                            qty = sizing.final_qty
+                            qty = round_qty_for_asset(
+                                sym,
+                                quote.asset_class,
+                                sizing.final_qty * (pyramid_scale if is_pyramid else 1.0),
+                                self.settings.allow_fractional_equities,
+                            ) or sizing.final_qty
                     else:
                         qty_int = int(round(adj_qty))
                         if qty_int < 1:
@@ -1562,6 +1782,59 @@ class MeridianEngine:
                             self._update_signal_audit(s, g, "blocked", reason, confluence_votes=n_votes)
                         continue
 
+                    raw_sl = sizing.stop_loss
+                    if best_signal.stop_loss is not None:
+                        raw_sl = (
+                            min(float(best_signal.stop_loss), float(sizing.stop_loss))
+                            if desired_side == OrderSide.BUY
+                            else max(float(best_signal.stop_loss), float(sizing.stop_loss))
+                        ) if self.settings.dynamic_stops_enabled else float(best_signal.stop_loss)
+                    if is_pyramid and pyramid_stop is not None:
+                        if desired_side == OrderSide.BUY:
+                            raw_sl = max(float(raw_sl), float(pyramid_stop))
+                        else:
+                            raw_sl = min(float(raw_sl), float(pyramid_stop))
+                    raw_tp = best_signal.take_profit or sizing.take_profit
+                    stop_px = round_price_for_asset(sym, quote.asset_class, raw_sl)
+                    tp_px = round_price_for_asset(sym, quote.asset_class, raw_tp)
+                    unit_risk = abs(quote.last - stop_px)
+                    trade_heat = unit_risk * qty * mult
+
+                    if not is_pyramid and self.autonomy_cfg.correlation_guard_enabled and self.settings.correlation_guard_enabled:
+                        corr_bars = dict(bars_by_sym)
+                        for p in positions:
+                            if p.symbol not in corr_bars:
+                                corr_bars[p.symbol] = self.market_data.get_bars(p.symbol, limit=120)
+                        max_corr_thr = (
+                            self.settings.max_pairwise_correlation
+                            if abs(self.autonomy_cfg.max_pairwise_correlation - 0.80) < 1e-6
+                            else self.autonomy_cfg.max_pairwise_correlation
+                        )
+                        corr_res = check_correlation_guard(
+                            candidate_symbol=sym,
+                            candidate_side=side_str,
+                            candidate_risk_usd=trade_heat,
+                            open_positions=positions,
+                            bars_by_symbol=corr_bars,
+                            equity=account.equity,
+                            max_pairwise_corr=float(max_corr_thr),
+                            max_correlated_positions=self.settings.max_correlated_positions,
+                            max_portfolio_heat_pct=self.settings.max_portfolio_heat_pct,
+                        )
+                        if not corr_res["allowed"]:
+                            for s, _, g in win_sigs:
+                                g.append({"gate": "correlation_risk", "passed": False, "detail": corr_res["reason"]})
+                                self._update_signal_audit(s, g, "blocked", corr_res["reason"], confluence_votes=n_votes)
+                            continue
+                        for _, _, g in win_sigs:
+                            g.append(
+                                {
+                                    "gate": "correlation_risk",
+                                    "passed": True,
+                                    "detail": f"Max signed corr {corr_res['max_corr']:.2f}, corr-adj heat ${corr_res['corr_adjusted_heat_usd']:.2f}",
+                                }
+                            )
+
                     comp = self.compliance.check_order_compliance(
                         symbol=sym,
                         asset_class=quote.asset_class,
@@ -1570,6 +1843,7 @@ class MeridianEngine:
                         account=account,
                         positions=positions,
                         broker_id=adapter.adapter_id,
+                        enforce_equity_session=(False if not self.autonomy_cfg.equity_session_guard else None),
                     )
                     if not comp.allowed:
                         for s, _, g in win_sigs:
@@ -1579,18 +1853,6 @@ class MeridianEngine:
                     for _, _, g in win_sigs:
                         g.append({"gate": "compliance_check", "passed": True, "detail": comp.reason})
 
-                    raw_sl = sizing.stop_loss
-                    if best_signal.stop_loss is not None:
-                        raw_sl = (
-                            min(float(best_signal.stop_loss), float(sizing.stop_loss))
-                            if desired_side == OrderSide.BUY
-                            else max(float(best_signal.stop_loss), float(sizing.stop_loss))
-                        ) if self.settings.dynamic_stops_enabled else float(best_signal.stop_loss)
-                    raw_tp = best_signal.take_profit or sizing.take_profit
-                    stop_px = round_price_for_asset(sym, quote.asset_class, raw_sl)
-                    tp_px = round_price_for_asset(sym, quote.asset_class, raw_tp)
-                    unit_risk = abs(quote.last - stop_px)
-                    trade_heat = unit_risk * qty * mult
                     if self.autonomy_cfg.portfolio_heat_guard and account.equity > 0:
                         open_heat = self.risk.compute_portfolio_heat(positions)
                         if (open_heat + trade_heat) > account.equity * self.settings.max_portfolio_heat_pct * 1.05:
@@ -1630,11 +1892,98 @@ class MeridianEngine:
                     for _, _, g in win_sigs:
                         g.append({"gate": "pre_trade_risk", "passed": True, "detail": "Pre-trade risk & heat approved"})
 
-                    trade_id = f"tr-{uuid.uuid4().hex[:12]}"
+                    is_options_route = (
+                        (
+                            not is_pyramid
+                            and best_signal.strategy_id == "options_vol_surface"
+                            and self.settings.options_auto_trade_contracts
+                            and quote.asset_class == AssetClass.EQUITY
+                        )
+                        or quote.asset_class == AssetClass.OPTIONS
+                    )
+                    is_maker = bool(quote.asset_class == AssetClass.CRYPTO and self.settings.crypto_prefer_maker_limit)
+
+                    if self.autonomy_cfg.cost_vs_edge_guard and not is_options_route:
+                        tp1_px = tp_px
+                        if self.settings.partial_tp_r > 0.0 and unit_risk > 0.0:
+                            cand_tp1 = (
+                                quote.last + unit_risk * self.settings.partial_tp_r
+                                if desired_side == OrderSide.BUY
+                                else max(0.0001, quote.last - unit_risk * self.settings.partial_tp_r)
+                            )
+                            if (desired_side == OrderSide.BUY and cand_tp1 < tp_px) or (
+                                desired_side == OrderSide.SELL and cand_tp1 > tp_px
+                            ):
+                                tp1_px = round_price_for_asset(sym, quote.asset_class, cand_tp1)
+                        hist_slip = self.executor.historical_slippage_bps(sym, adapter.adapter_id)
+                        cost_res = evaluate_cost_vs_edge(
+                            symbol=sym,
+                            asset_class=quote.asset_class,
+                            side=desired_side,
+                            quote=quote,
+                            stop_px=stop_px,
+                            tp1_px=tp1_px,
+                            qty=qty,
+                            contract_multiplier=mult,
+                            settings=self.settings,
+                            historical_slippage_bps=hist_slip,
+                            is_maker=is_maker,
+                        )
+                        if not cost_res["allowed"]:
+                            for s, _, g in win_sigs:
+                                g.append({"gate": "cost_vs_edge", "passed": False, "detail": cost_res["reason"]})
+                                self._update_signal_audit(s, g, "blocked", cost_res["reason"], confluence_votes=n_votes)
+                            continue
+                        for _, _, g in win_sigs:
+                            g.append({"gate": "cost_vs_edge", "passed": True, "detail": cost_res["reason"]})
+
+                    if self.autonomy_cfg.ai_catalyst_veto_enabled or self.settings.ai_catalyst_veto_enabled:
+                        news_items = self.sentiment.list_items(symbol=sym, limit=6)
+                        headlines = [it.headline for it in news_items if getattr(it, "headline", None)]
+                        veto_res = await self.ai_veto.evaluate(
+                            symbol=sym,
+                            side=desired_side.value,
+                            headlines=headlines,
+                            enabled=True,
+                        )
+                        if veto_res.get("veto"):
+                            reason = f"AI catalyst veto: {veto_res.get('reason') or 'adverse catalyst risk'}"
+                            for s, _, g in win_sigs:
+                                g.append({"gate": "ai_catalyst_veto", "passed": False, "detail": reason})
+                                self._update_signal_audit(s, g, "blocked", reason, confluence_votes=n_votes)
+                            continue
+                        ai_scale = float(veto_res.get("size_scale", 1.0) or 1.0)
+                        if abs(ai_scale - 1.0) > 1e-4:
+                            scaled_raw = qty * ai_scale
+                            if is_fractional:
+                                scaled_qty = round_qty_for_asset(sym, quote.asset_class, scaled_raw, self.settings.allow_fractional_equities)
+                                if scaled_qty > 0.0:
+                                    qty = scaled_qty
+                            else:
+                                scaled_int = int(round(scaled_raw))
+                                if scaled_int >= 1:
+                                    qty = float(scaled_int)
+                            notional = qty * quote.last * mult
+                            trade_heat = unit_risk * qty * mult
+                        for _, _, g in win_sigs:
+                            g.append(
+                                {
+                                    "gate": "ai_catalyst_veto",
+                                    "passed": True,
+                                    "detail": f"{veto_res.get('reason', 'approved')} (scale {ai_scale:.2f}x)",
+                                }
+                            )
+
+                    trade_id = (
+                        existing_pos.trade_id
+                        if (is_pyramid and existing_pos is not None and existing_pos.trade_id)
+                        else f"tr-{uuid.uuid4().hex[:12]}"
+                    )
 
                     # Options real contract / vertical spread auto-routing when enabled
                     if (
-                        best_signal.strategy_id == "options_vol_surface"
+                        not is_pyramid
+                        and best_signal.strategy_id == "options_vol_surface"
                         and self.settings.options_auto_trade_contracts
                         and quote.asset_class == AssetClass.EQUITY
                     ):
@@ -1758,6 +2107,8 @@ class MeridianEngine:
                         "confidence": round(best_eff_conf, 3),
                         "trade_id": trade_id,
                     }
+                    if is_pyramid:
+                        order_meta["pyramid_add"] = True
                     if quote.asset_class == AssetClass.CRYPTO and self.settings.crypto_prefer_maker_limit:
                         order_meta["post_only"] = True
                         if adapter.adapter_id != "paper":
@@ -1779,49 +2130,102 @@ class MeridianEngine:
                         take_profit=tp_px,
                         meta=order_meta,
                     )
-                    order = await adapter.place_order(req)
-                    if adapter.adapter_id != "paper" and stop_px is not None:
-                        try:
-                            stop_oid = await adapter.sync_stop_order(
-                                sym,
-                                side_str,
-                                qty,
-                                stop_px,
-                                asset_class=quote.asset_class,
+                    use_smart_exec = bool(self.autonomy_cfg.smart_limit_execution and self.settings.smart_limit_execution)
+                    order = await self.executor.execute_entry(
+                        adapter,
+                        req,
+                        quote,
+                        smart_limit=use_smart_exec,
+                    )
+                    if adapter.adapter_id != "paper":
+                        if is_pyramid and existing_pos is not None:
+                            new_total_qty = round(existing_pos.qty + qty, 6)
+                            fill_p = order.avg_fill_price or quote.last
+                            new_avg_px = round(
+                                (existing_pos.avg_entry_price * existing_pos.qty + fill_p * qty) / max(new_total_qty, 1e-9),
+                                4,
                             )
-                        except Exception:
-                            stop_oid = None
-                        self.db.save_position(
-                            Position(
-                                symbol=sym,
-                                asset_class=quote.asset_class,
-                                broker=adapter.adapter_id,
-                                qty=qty,
-                                side=side_str,
-                                avg_entry_price=order.avg_fill_price or quote.last,
-                                market_price=quote.last,
-                                contract_multiplier=mult,
-                                stop_loss=stop_px,
-                                take_profit=tp_px,
-                                initial_risk_per_unit=unit_risk,
-                                high_water_mark=quote.last,
-                                low_water_mark=quote.last,
-                                stop_mode="initial",
-                                strategy_id=best_signal.strategy_id,
-                                trade_id=trade_id,
-                                broker_stop_order_id=stop_oid,
-                                opened_at=now_iso,
-                                updated_at=now_iso,
+                            mono_sl = existing_pos.stop_loss
+                            if stop_px is not None:
+                                if mono_sl is None:
+                                    mono_sl = stop_px
+                                elif side_str == "long":
+                                    mono_sl = max(mono_sl, stop_px)
+                                else:
+                                    mono_sl = min(mono_sl, stop_px)
+                            stop_oid = existing_pos.broker_stop_order_id
+                            if mono_sl is not None:
+                                try:
+                                    stop_oid = await adapter.sync_stop_order(
+                                        sym,
+                                        side_str,
+                                        new_total_qty,
+                                        mono_sl,
+                                        existing_order_id=existing_pos.broker_stop_order_id,
+                                        asset_class=quote.asset_class,
+                                    )
+                                except Exception:
+                                    pass
+                            self.db.save_position(
+                                existing_pos.model_copy(
+                                    update={
+                                        "qty": new_total_qty,
+                                        "avg_entry_price": new_avg_px,
+                                        "market_price": quote.last,
+                                        "stop_loss": mono_sl,
+                                        "take_profit": tp_px or existing_pos.take_profit,
+                                        "pyramid_count": int(getattr(existing_pos, "pyramid_count", 0) or 0) + 1,
+                                        "broker_stop_order_id": stop_oid,
+                                        "updated_at": now_iso,
+                                    }
+                                )
                             )
-                        )
+                        elif stop_px is not None:
+                            try:
+                                stop_oid = await adapter.sync_stop_order(
+                                    sym,
+                                    side_str,
+                                    qty,
+                                    stop_px,
+                                    asset_class=quote.asset_class,
+                                )
+                            except Exception:
+                                stop_oid = None
+                            self.db.save_position(
+                                Position(
+                                    symbol=sym,
+                                    asset_class=quote.asset_class,
+                                    broker=adapter.adapter_id,
+                                    qty=qty,
+                                    side=side_str,
+                                    avg_entry_price=order.avg_fill_price or quote.last,
+                                    market_price=quote.last,
+                                    contract_multiplier=mult,
+                                    stop_loss=stop_px,
+                                    take_profit=tp_px,
+                                    initial_risk_per_unit=unit_risk,
+                                    high_water_mark=quote.last,
+                                    low_water_mark=quote.last,
+                                    stop_mode="initial",
+                                    strategy_id=best_signal.strategy_id,
+                                    trade_id=trade_id,
+                                    broker_stop_order_id=stop_oid,
+                                    pyramid_count=0,
+                                    signal_price=float(quote.last),
+                                    opened_at=now_iso,
+                                    updated_at=now_iso,
+                                )
+                            )
 
                     executed_orders.append(order.model_dump())
-                    self._position_entry_tick[sym] = self.tick_count
+                    if not is_pyramid:
+                        self._position_entry_tick[sym] = self.tick_count
                     self._last_entry_bar_ts[sym] = bars[-1].timestamp
                     positions = await adapter.get_positions()
                     pos_map = {p.symbol: p for p in positions}
                     account = self.apply_drawdown_baseline(await adapter.get_account())
 
+                    actual_trade_id = order.trade_id or trade_id
                     fill_px = order.avg_fill_price or quote.last
                     exec_reason = f"Executed {desired_side.value.upper()} {qty} @ {fill_px:.4f} (SL {stop_px}, TP {tp_px})"
                     for s, _, g in win_sigs:
@@ -1834,12 +2238,12 @@ class MeridianEngine:
                             executed=True,
                             executed_at=now_iso,
                             order_id=order.order_id,
-                            trade_id=trade_id,
+                            trade_id=actual_trade_id,
                             confluence_votes=n_votes,
                         )
 
                     self._record_trade_event_safe(
-                        trade_id=trade_id,
+                        trade_id=actual_trade_id,
                         symbol=sym,
                         asset_class=quote.asset_class.value,
                         broker=adapter.adapter_id,
@@ -1854,7 +2258,7 @@ class MeridianEngine:
                         timestamp=best_signal.timestamp,
                     )
                     self._record_trade_event_safe(
-                        trade_id=trade_id,
+                        trade_id=actual_trade_id,
                         symbol=sym,
                         asset_class=quote.asset_class.value,
                         broker=adapter.adapter_id,
@@ -1870,7 +2274,7 @@ class MeridianEngine:
                         signal_id=best_signal.signal_id,
                     )
                     self._record_trade_event_safe(
-                        trade_id=trade_id,
+                        trade_id=actual_trade_id,
                         symbol=sym,
                         asset_class=quote.asset_class.value,
                         broker=adapter.adapter_id,
@@ -1887,6 +2291,24 @@ class MeridianEngine:
                         order_id=order.order_id,
                         signal_id=best_signal.signal_id,
                     )
+                    if is_pyramid and existing_pos is not None and order.trade_id == existing_pos.trade_id:
+                        self._record_trade_event_safe(
+                            trade_id=existing_pos.trade_id,
+                            symbol=sym,
+                            asset_class=quote.asset_class.value,
+                            broker=adapter.adapter_id,
+                            strategy_id=best_signal.strategy_id,
+                            event_type="pyramid_added",
+                            title=f"Pyramid Scale-In ({desired_side.value.upper()} +{qty} {sym})",
+                            detail=f"Added {qty} @ {fill_px:.4f} | Stop {stop_px}",
+                            price=fill_px,
+                            qty=qty,
+                            stop_loss=stop_px,
+                            take_profit=tp_px,
+                            stop_mode="pyramid_trail",
+                            order_id=order.order_id,
+                            signal_id=best_signal.signal_id,
+                        )
 
             # 5) Persist equity point & check scheduled strategy review
             account = self.apply_drawdown_baseline(await adapter.get_account())
@@ -1946,54 +2368,150 @@ class MeridianEngine:
                 if sym not in wl_symbols:
                     wl_symbols.append(sym)
         active_symbols = wl_symbols or ["SPY", "QQQ", "NVDA", "AMD", "BTC-USD", "ETH-USD", "MES"]
+        self.sentiment.register_symbols(active_symbols)
+        bars_by_sym = {s: self.market_data.get_bars(s, limit=120) for s in active_symbols}
+        macro_eq = compute_macro_regime(bars_by_sym, "equity")
+        macro_crypto = compute_macro_regime(bars_by_sym, "crypto")
+        rs_map = rank_relative_strength(bars_by_sym, active_symbols)
+        htf_tf = higher_timeframe_for(self.market_data.bar_timeframe)
+        mtf_enabled = bool(self.autonomy_cfg.mtf_alignment_enabled and self.settings.mtf_alignment_enabled)
+        mtf_strict = bool(self.autonomy_cfg.mtf_strict_filter or self.settings.mtf_strict_filter)
+
         scanned: list[dict[str, Any]] = []
         pos_map = {p.symbol: p for p in positions}
 
         for sym in active_symbols:
-            bars = self.market_data.get_bars(sym, limit=120)
+            bars = bars_by_sym.get(sym) or self.market_data.get_bars(sym, limit=120)
             quote = self.market_data.get_quote(sym)
             if not bars or not quote:
                 continue
             regime = str(detect_market_regime(bars)["regime"])
+            htf_bars = self.market_data.get_bars(sym, limit=80, timeframe=htf_tf)
+            mtf_info = analyze_mtf_context(sym, bars, htf_bars, htf_tf)
+            macro_info = macro_crypto if quote.asset_class == AssetClass.CRYPTO else macro_eq
+            rs_rank = float(rs_map.get(sym, {}).get("rs_rank", 0.5))
+
             bench_sym = self.market_data.get_pair_benchmark(sym)
-            ctx = (
-                {"benchmark_symbol": bench_sym, "benchmark_bars": self.market_data.get_bars(bench_sym, limit=120)}
-                if bench_sym
-                else None
-            )
+            ctx: dict[str, Any] = {
+                "htf_timeframe": htf_tf,
+                "htf_bars": htf_bars,
+                "htf_trend": mtf_info["htf_trend"],
+                "macro_regime": macro_info,
+                "rs_rank": rs_rank,
+            }
+            if bench_sym:
+                ctx["benchmark_symbol"] = bench_sym
+                ctx["benchmark_bars"] = self.market_data.get_bars(bench_sym, limit=120)
             sent = self.sentiment.get_symbol_sentiment(sym)
-            for sid in self.strategies.enabled_ids():
-                strat = self.strategies.get(sid)
+
+            for sid, strat in list(self.strategies._strategies.items()):
+                if not getattr(strat, "enabled", True):
+                    continue
                 if quote.asset_class not in strat.supported_assets:
                     continue
                 sig = strat.evaluate(sym, bars, context=ctx)
                 if sig.action == SignalAction.HOLD:
                     continue
                 w_reg = regime_weight(sid, regime, enabled=self.autonomy_cfg.regime_filter_enabled)
-                _, _, perf_mult = self.advisor.strategy_performance_stats(sid)
-                eff_conf = min(0.99, sig.confidence * w_reg * max(0.65, perf_mult))
+                _, _, perf_mult = self.advisor.strategy_performance_stats(
+                    sid,
+                    asset_class=quote.asset_class.value,
+                    regime=regime,
+                )
+                alignment = evaluate_mtf_macro_alignment(
+                    side=sig.action.value,
+                    mtf_info=mtf_info,
+                    macro_info=macro_info,
+                    enabled=mtf_enabled,
+                    strict=mtf_strict,
+                )
+                eff_conf = min(0.99, sig.confidence * w_reg * max(0.65, perf_mult) * float(alignment["weight"]))
                 sig.asset_class = quote.asset_class.value
                 sig.regime = regime
                 sig.effective_confidence = round(eff_conf, 4)
                 sig.broker = adapter.adapter_id
                 sig.mode = self.trading_mode
+                sig.metadata = {
+                    **(sig.metadata or {}),
+                    "htf_timeframe": mtf_info["htf_timeframe"],
+                    "htf_trend": mtf_info["htf_trend"],
+                    "htf_adx": mtf_info["htf_adx"],
+                    "aligned_long": mtf_info["aligned_long"],
+                    "aligned_short": mtf_info["aligned_short"],
+                    "macro_bias": macro_info.get("bias", "neutral"),
+                    "rs_rank": rs_rank,
+                }
 
                 req_conf = self.autonomy_cfg.min_confidence + (0.06 if regime == "high_vol" else 0.0)
                 desired_side = OrderSide.BUY if sig.action == SignalAction.BUY else OrderSide.SELL
                 gates: list[dict[str, Any]] = [
                     {"gate": "regime_filter", "passed": w_reg >= 0.70, "detail": f"Regime {regime}, weight {w_reg:.2f}"},
+                    {
+                        "gate": "mtf_macro_alignment",
+                        "passed": bool(alignment["allowed"]),
+                        "detail": f"{alignment['detail']} (weight {float(alignment['weight']):.2f})",
+                    },
                     {"gate": "min_confidence", "passed": eff_conf >= req_conf, "detail": f"{eff_conf:.2f} vs {req_conf:.2f}"},
                 ]
                 status = "simulated_ready"
                 reason = "Ready for execution when autonomous loop ticks"
 
-                if eff_conf < req_conf:
+                if not alignment["allowed"]:
+                    status = "blocked"
+                    reason = str(alignment["detail"])
+                elif eff_conf < req_conf:
                     status = "blocked"
                     reason = f"Confidence {eff_conf:.2f} < min_confidence {req_conf:.2f}"
                 elif sym in pos_map:
-                    status = "skipped"
-                    reason = f"Position already open on {sym}"
-                    gates.append({"gate": "existing_position", "passed": False, "detail": reason})
+                    existing = pos_map[sym]
+                    side_str = "long" if desired_side == OrderSide.BUY else "short"
+                    same_dir = (existing.side == "long" and desired_side == OrderSide.BUY) or (
+                        existing.side == "short" and desired_side == OrderSide.SELL
+                    )
+                    pyr_ok = False
+                    if same_dir and self.autonomy_cfg.pyramiding_enabled and self.settings.pyramiding_enabled:
+                        max_adds = min(int(self.autonomy_cfg.max_pyramid_adds), int(self.settings.max_pyramid_adds))
+                        if max_adds > 0:
+                            pyr = evaluate_pyramid_opportunity(
+                                existing,
+                                quote.last,
+                                quote.atr,
+                                side_str,
+                                max_pyramid_adds=max_adds,
+                            )
+                            if pyr.get("allowed"):
+                                pyr_ok = True
+                                gates.append({"gate": "pyramid_entry", "passed": True, "detail": str(pyr.get("reason") or "Pyramid approved")})
+                    if not pyr_ok:
+                        status = "skipped"
+                        reason = f"Position already open on {sym}"
+                        gates.append({"gate": "existing_position", "passed": False, "detail": reason})
+                    else:
+                        mult = self.market_data.get_contract_multiplier(sym)
+                        sz = self.risk.size_position(
+                            equity=account.equity,
+                            entry_price=quote.last,
+                            atr=quote.atr,
+                            side=desired_side,
+                            contract_multiplier=mult,
+                            asset_class=quote.asset_class,
+                            sentiment_score=sent,
+                            symbol=sym,
+                        )
+                        comp = self.compliance.check_order_compliance(
+                            symbol=sym,
+                            asset_class=quote.asset_class,
+                            side=desired_side,
+                            order_notional=sz.final_qty * quote.last * mult,
+                            account=account,
+                            positions=positions,
+                            broker_id=adapter.adapter_id,
+                            enforce_equity_session=(False if not self.autonomy_cfg.equity_session_guard else None),
+                        )
+                        gates.append({"gate": "compliance_check", "passed": comp.allowed, "detail": comp.reason})
+                        if not comp.allowed:
+                            status = "blocked"
+                            reason = comp.reason
                 else:
                     mult = self.market_data.get_contract_multiplier(sym)
                     sz = self.risk.size_position(
@@ -2014,6 +2532,7 @@ class MeridianEngine:
                         account=account,
                         positions=positions,
                         broker_id=adapter.adapter_id,
+                        enforce_equity_session=(False if not self.autonomy_cfg.equity_session_guard else None),
                     )
                     gates.append({"gate": "compliance_check", "passed": comp.allowed, "detail": comp.reason})
                     if not comp.allowed:
@@ -2027,6 +2546,87 @@ class MeridianEngine:
                 scanned.append(sig.model_dump())
 
         return {"signals": scanned, "stats": self.db.signal_stats()}
+
+    async def intelligence_snapshot(self) -> dict[str, Any]:
+        """Return unified MTF, macro regime, RS, correlation, streaming, execution, and shadow recovery telemetry."""
+        syms = self.market_data.symbols()
+        bars_by_sym = {s: self.market_data.get_bars(s, limit=120) for s in syms}
+        macro_eq = compute_macro_regime(bars_by_sym, "equity")
+        macro_crypto = compute_macro_regime(bars_by_sym, "crypto")
+        self._last_macro_regime = {"equity": macro_eq, "crypto": macro_crypto}
+
+        rs_map = rank_relative_strength(bars_by_sym, syms)
+        self._last_rs_map = rs_map
+
+        htf_tf = higher_timeframe_for(self.market_data.bar_timeframe)
+        max_age_ms = float(self.settings.max_quote_age_sec) * 1000.0
+        symbols_out: list[dict[str, Any]] = []
+        for sym in syms:
+            bars = bars_by_sym.get(sym, [])
+            quote = self.market_data.get_quote(sym)
+            reg_info = detect_market_regime(bars)
+            self._symbol_regimes[sym] = reg_info
+            htf_bars = self.market_data.get_bars(sym, limit=80, timeframe=htf_tf)
+            mtf_info = analyze_mtf_context(sym, bars, htf_bars, htf_tf)
+            self._last_mtf_map[sym] = mtf_info
+            rs_info = rs_map.get(sym, {})
+            raw_age_ms = self.market_data.quote_age_ms(sym)
+            age_ms = round(raw_age_ms, 2) if math.isfinite(raw_age_ms) else 999_999.0
+            is_stale = bool(
+                quote is not None
+                and quote.is_live
+                and self.settings.max_quote_age_sec > 0
+                and raw_age_ms > max_age_ms
+            )
+            symbols_out.append(
+                {
+                    "symbol": sym,
+                    "asset_class": (
+                        quote.asset_class.value
+                        if quote is not None
+                        else self.market_data.get_asset_class(sym).value
+                    ),
+                    "regime": str(reg_info.get("regime", "unknown")),
+                    "adx": float(reg_info.get("adx", 0.0)),
+                    "htf_timeframe": str(mtf_info.get("htf_timeframe", htf_tf)),
+                    "htf_trend": str(mtf_info.get("htf_trend", "neutral")),
+                    "htf_adx": float(mtf_info.get("htf_adx", 0.0)),
+                    "aligned_long": bool(mtf_info.get("aligned_long", False)),
+                    "aligned_short": bool(mtf_info.get("aligned_short", False)),
+                    "rs_rank": float(rs_info.get("rs_rank", 0.5)),
+                    "ret_20_pct": float(rs_info.get("ret_20_pct", 0.0)),
+                    "quote_age_ms": age_ms,
+                    "is_stale": is_stale,
+                    "data_source": quote.data_source if quote is not None else "unknown",
+                }
+            )
+
+        corr_matrix = compute_correlation_matrix(bars_by_sym, syms, window=60)
+        self._last_corr_matrix = corr_matrix
+
+        all_trades = self.db.list_trade_journal(limit=1000)
+        overall_attr = compute_attribution(all_trades)["overall"]
+
+        return {
+            "timestamp": datetime.now(timezone.utc).isoformat(),
+            "macro": {"equity": macro_eq, "crypto": macro_crypto},
+            "symbols": symbols_out,
+            "correlation": corr_matrix,
+            "streams": self.streams.status(),
+            "execution": {
+                "smart_limit_execution": bool(
+                    self.autonomy_cfg.smart_limit_execution and self.settings.smart_limit_execution
+                ),
+                "cost_edge_max_pct": float(self.settings.cost_edge_max_pct),
+                "avg_slippage_bps": overall_attr["avg_slippage_bps"],
+                "avg_mae_r": overall_attr["avg_mae_r"],
+                "avg_mfe_r": overall_attr["avg_mfe_r"],
+                "capture_efficiency": overall_attr["capture_efficiency"],
+            },
+            "contextual_matrix": self.advisor.contextual_performance_matrix(),
+            "shadow_recovery": self.shadow.recovery_summary(),
+            "active_blackouts": self.db.list_blackout_windows(active_only=True),
+        }
 
     async def get_trade_timeline(self, trade_id: str) -> Optional[dict[str, Any]]:
         """Assemble chronological events, linked signals, and price bars for a given trade_id."""
@@ -2118,6 +2718,8 @@ class MeridianEngine:
         self.settings = merged
 
     async def reload_from_vault(self, changed_keys: Optional[set[str]] = None) -> None:
+        prev_ws_enabled = bool(getattr(self.settings, "ws_streaming_enabled", True))
+        prev_md_mode = self.settings.market_data_mode
         self._apply_vault_to_settings()
         self.market_data.mode = self.settings.market_data_mode
         if (
@@ -2134,6 +2736,10 @@ class MeridianEngine:
         self.risk.settings = self.settings
         self.compliance.settings = self.settings
         self.webhooks.settings = self.settings
+        self.lab.settings = self.settings
+        self.streams.settings = self.settings
+        self.shadow.settings = self.settings
+        self.executor.settings = self.settings
         self.notifications.settings = self.settings
         self.notifications.reload_from_vault()
         self.adapters.reload(self.settings, getenv=self.vault.get_str)
@@ -2145,6 +2751,17 @@ class MeridianEngine:
             getenv=self.vault.get_str,
             env_provider=self.vault.resolved_env_map,
         )
+        ws_toggled = (
+            bool(getattr(self.settings, "ws_streaming_enabled", True)) != prev_ws_enabled
+            or self.settings.market_data_mode != prev_md_mode
+        )
+        if self._running and ws_toggled:
+            try:
+                await self.streams.stop()
+                if self.settings.ws_streaming_enabled and self.settings.market_data_mode == "live":
+                    await self.streams.start()
+            except Exception as exc:
+                logger.warning("Market stream reload warning: %s", exc)
         notifiable_keys = {
             "MERIDIAN_BAR_TIMEFRAME",
             "MERIDIAN_TICK_INTERVAL",

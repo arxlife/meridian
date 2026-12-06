@@ -252,6 +252,87 @@ def cme_session_status(now_utc: Optional[datetime] = None, flatten_mins_before_c
     }
 
 
+def us_equity_session_status(
+    now_utc: Optional[datetime] = None,
+    avoid_open_mins: int = 5,
+    avoid_close_mins: int = 5,
+    allow_extended_hours: bool = False,
+) -> dict[str, Any]:
+    """Classify US equity market session in US/Eastern (pre-market, RTH, open/close auction buffers, after-hours, closed)."""
+    if now_utc is None:
+        now = datetime.now(ET_ZONE)
+    elif now_utc.tzinfo is None:
+        now = now_utc.replace(tzinfo=timezone.utc).astimezone(ET_ZONE)
+    else:
+        now = now_utc.astimezone(ET_ZONE)
+
+    wd = now.weekday()  # 0=Mon .. 4=Fri, 5=Sat, 6=Sun
+    t = now.time()
+
+    if wd >= 5:
+        return {
+            "et_now": now.isoformat(),
+            "phase": "weekend_closed",
+            "is_rth": False,
+            "allow_new_entries": False,
+            "reason": "US equity market closed for weekend",
+        }
+
+    open_mins = max(0, min(int(avoid_open_mins), 120))
+    close_mins = max(0, min(int(avoid_close_mins), 120))
+    rth_open = time(9, 30)
+    rth_close = time(16, 0)
+    open_whipsaw_end = (datetime.combine(now.date(), rth_open) + timedelta(minutes=open_mins)).time()
+    close_auction_start = (datetime.combine(now.date(), rth_close) - timedelta(minutes=close_mins)).time()
+
+    if t < time(4, 0) or t >= time(20, 0):
+        phase = "overnight_closed"
+        is_rth = False
+        allow_new_entries = False
+        reason = "US equity market closed overnight (20:00-04:00 ET)"
+    elif t < rth_open:
+        phase = "pre_market"
+        is_rth = False
+        allow_new_entries = bool(allow_extended_hours)
+        reason = (
+            "US equity pre-market extended hours active"
+            if allow_extended_hours
+            else "US equity market in pre-market (outside regular hours 09:30-16:00 ET)"
+        )
+    elif open_mins > 0 and t < open_whipsaw_end:
+        phase = "open_whipsaw"
+        is_rth = True
+        allow_new_entries = False
+        reason = f"US equity opening whipsaw window (09:30-{open_whipsaw_end.strftime('%H:%M')} ET)"
+    elif t < close_auction_start:
+        phase = "regular_hours"
+        is_rth = True
+        allow_new_entries = True
+        reason = "US equity regular trading hours open"
+    elif t < rth_close:
+        phase = "close_auction"
+        is_rth = True
+        allow_new_entries = False
+        reason = f"US equity closing auction buffer ({close_auction_start.strftime('%H:%M')}-16:00 ET)"
+    else:
+        phase = "after_hours"
+        is_rth = False
+        allow_new_entries = bool(allow_extended_hours)
+        reason = (
+            "US equity after-hours extended hours active"
+            if allow_extended_hours
+            else "US equity market in after-hours (outside regular hours 09:30-16:00 ET)"
+        )
+
+    return {
+        "et_now": now.isoformat(),
+        "phase": phase,
+        "is_rth": is_rth,
+        "allow_new_entries": allow_new_entries,
+        "reason": reason,
+    }
+
+
 def estimate_commission(
     symbol: str,
     asset_class: AssetClass,

@@ -3,7 +3,9 @@ import { api } from "../api/client";
 import type {
   AutonomyConfig,
   AutonomyStatusPayload,
+  BlackoutWindow,
   ComplianceReadiness,
+  IntelligenceSnapshot,
   ReconciliationStatus,
   ReviewScheduleState,
   SessionReview,
@@ -15,6 +17,28 @@ interface AutonomyViewProps {
   onRefresh: () => Promise<void>;
   onNotify: (msg: string, isError?: boolean) => void;
   onOpenTradeTimeline?: (tradeId: string) => void;
+}
+
+function defaultBlackoutTimes(): { start: string; end: string } {
+  const now = Date.now();
+  return {
+    start: new Date(now).toISOString().slice(0, 19) + "Z",
+    end: new Date(now + 2 * 3600_000).toISOString().slice(0, 19) + "Z",
+  };
+}
+
+function formatQuoteAge(ageMs: number): string {
+  if (!Number.isFinite(ageMs) || ageMs < 0) return "—";
+  if (ageMs < 1000) return `${Math.round(ageMs)}ms`;
+  if (ageMs < 60_000) return `${(ageMs / 1000).toFixed(1)}s`;
+  return `${(ageMs / 60_000).toFixed(1)}m`;
+}
+
+function biasTone(bias?: string): string {
+  const norm = (bias || "neutral").toLowerCase();
+  if (norm === "bullish") return "pos";
+  if (norm === "bearish") return "neg";
+  return "warn";
 }
 
 export const AutonomyView: React.FC<AutonomyViewProps> = ({ onRefresh, onNotify, onOpenTradeTimeline }) => {
@@ -36,6 +60,17 @@ export const AutonomyView: React.FC<AutonomyViewProps> = ({ onRefresh, onNotify,
     auto_review_on_stop: true,
     auto_reverse_on_trend_flip: true,
     trend_reversal_adx: 25.0,
+    mtf_alignment_enabled: true,
+    mtf_strict_filter: false,
+    correlation_guard_enabled: true,
+    max_pairwise_correlation: 0.80,
+    pyramiding_enabled: true,
+    max_pyramid_adds: 1,
+    shadow_tracking_enabled: true,
+    cost_vs_edge_guard: true,
+    smart_limit_execution: true,
+    equity_session_guard: true,
+    ai_catalyst_veto_enabled: false,
   });
   const [reviews, setReviews] = useState<SessionReview[]>([]);
   const [activeReview, setActiveReview] = useState<SessionReview | null>(null);
@@ -50,35 +85,83 @@ export const AutonomyView: React.FC<AutonomyViewProps> = ({ onRefresh, onNotify,
     auto_apply: false,
   });
   const [reviewWindowDays, setReviewWindowDays] = useState(30);
+  const [intel, setIntel] = useState<IntelligenceSnapshot | null>(null);
+  const [blackouts, setBlackouts] = useState<BlackoutWindow[]>([]);
+  const initialBo = defaultBlackoutTimes();
+  const [boTitle, setBoTitle] = useState("");
+  const [boScope, setBoScope] = useState("all");
+  const [boSymbol, setBoSymbol] = useState("");
+  const [boStartAt, setBoStartAt] = useState(initialBo.start);
+  const [boEndAt, setBoEndAt] = useState(initialBo.end);
   const [busy, setBusy] = useState(false);
 
   const loadAll = async (ac = assetFilter) => {
-    try {
-      const [st, revList, jrnl, comp, recon, srev] = await Promise.all([
-        api.getAutonomyConfig(),
-        api.getSessionReviews(50),
-        api.getTradeJournal({ asset_class: ac, limit: 250 }),
-        api.getComplianceReadiness(),
-        api.getReconciliationStatus(),
-        api.getStrategyReviews({ limit: 80 }),
-      ]);
+    const [stRes, revRes, jrnlRes, compRes, reconRes, srevRes, intelRes, boRes] = await Promise.allSettled([
+      api.getAutonomyConfig(),
+      api.getSessionReviews(50),
+      api.getTradeJournal({ asset_class: ac, limit: 250 }),
+      api.getComplianceReadiness(),
+      api.getReconciliationStatus(),
+      api.getStrategyReviews({ limit: 80 }),
+      api.getAutonomyIntelligence(),
+      api.listBlackouts(),
+    ]);
+
+    if (stRes.status === "fulfilled") {
+      const st = stRes.value;
       setStatus(st);
       setCfg({
         ...st.config,
         auto_reverse_on_trend_flip: st.config.auto_reverse_on_trend_flip ?? true,
         trend_reversal_adx: st.config.trend_reversal_adx ?? 25.0,
+        mtf_alignment_enabled: st.config.mtf_alignment_enabled ?? true,
+        mtf_strict_filter: st.config.mtf_strict_filter ?? false,
+        correlation_guard_enabled: st.config.correlation_guard_enabled ?? true,
+        max_pairwise_correlation: st.config.max_pairwise_correlation ?? 0.80,
+        pyramiding_enabled: st.config.pyramiding_enabled ?? true,
+        max_pyramid_adds: st.config.max_pyramid_adds ?? 1,
+        shadow_tracking_enabled: st.config.shadow_tracking_enabled ?? true,
+        cost_vs_edge_guard: st.config.cost_vs_edge_guard ?? true,
+        smart_limit_execution: st.config.smart_limit_execution ?? true,
+        equity_session_guard: st.config.equity_session_guard ?? true,
+        ai_catalyst_veto_enabled: st.config.ai_catalyst_veto_enabled ?? false,
       });
+    }
+    if (revRes.status === "fulfilled") {
+      const revList = revRes.value;
       setReviews(revList);
-      setJournal(jrnl.trades);
-      setReadiness(comp);
-      setReconStatus(recon);
-      setStrategyLeaderboard(srev.leaderboard ?? []);
-      if (srev.schedule) setReviewSchedule(srev.schedule);
       if (revList.length > 0 && (!activeReview || !revList.some((r) => r.review_id === activeReview.review_id))) {
         setActiveReview(revList[0]);
       }
-    } catch (err) {
-      onNotify(err instanceof Error ? err.message : "Failed to load autonomy journal", true);
+    }
+    if (jrnlRes.status === "fulfilled") {
+      setJournal(jrnlRes.value.trades);
+    }
+    if (compRes.status === "fulfilled") {
+      setReadiness(compRes.value);
+    }
+    if (reconRes.status === "fulfilled") {
+      setReconStatus(reconRes.value);
+    }
+    if (srevRes.status === "fulfilled") {
+      setStrategyLeaderboard(srevRes.value.leaderboard ?? []);
+      if (srevRes.value.schedule) setReviewSchedule(srevRes.value.schedule);
+    }
+    if (intelRes.status === "fulfilled") {
+      setIntel(intelRes.value);
+    }
+    if (boRes.status === "fulfilled") {
+      setBlackouts(boRes.value.windows);
+    } else if (intelRes.status === "fulfilled" && intelRes.value.active_blackouts) {
+      setBlackouts(intelRes.value.active_blackouts);
+    }
+
+    const firstRejected = [stRes, revRes, jrnlRes, compRes, reconRes, srevRes, intelRes, boRes].find(
+      (r): r is PromiseRejectedResult => r.status === "rejected"
+    );
+    if (firstRejected) {
+      const err = firstRejected.reason;
+      onNotify(err instanceof Error ? err.message : "Partial failure loading autonomy telemetry", true);
     }
   };
 
@@ -128,6 +211,46 @@ export const AutonomyView: React.FC<AutonomyViewProps> = ({ onRefresh, onNotify,
       await Promise.all([loadAll(), onRefresh()]);
     } catch (err) {
       onNotify(err instanceof Error ? err.message : "Failed to apply review", true);
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleCreateBlackout = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!boTitle.trim() || !boStartAt.trim() || !boEndAt.trim()) return;
+    setBusy(true);
+    try {
+      const created = await api.createBlackout({
+        title: boTitle.trim(),
+        scope: boScope,
+        symbol: boSymbol.trim() ? boSymbol.trim().toUpperCase() : null,
+        start_at: boStartAt.trim(),
+        end_at: boEndAt.trim(),
+        reason: boTitle.trim(),
+      });
+      setBoTitle("");
+      setBoSymbol("");
+      const nextWin = defaultBlackoutTimes();
+      setBoStartAt(nextWin.start);
+      setBoEndAt(nextWin.end);
+      onNotify(`Scheduled catalyst blackout "${created.title}"`);
+      await loadAll();
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : "Failed to create blackout window", true);
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleDeleteBlackout = async (blackoutId: string) => {
+    setBusy(true);
+    try {
+      await api.deleteBlackout(blackoutId);
+      onNotify("Removed catalyst blackout window");
+      await loadAll();
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : "Failed to delete blackout window", true);
     } finally {
       setBusy(false);
     }
@@ -281,6 +404,106 @@ export const AutonomyView: React.FC<AutonomyViewProps> = ({ onRefresh, onNotify,
                   onChange={(e) => setCfg({ ...cfg, trend_reversal_adx: Number(e.target.value) })}
                 />
               </div>
+              <label className="row" style={{ gap: 5, textTransform: "none" }}>
+                <input
+                  type="checkbox"
+                  checked={cfg.mtf_alignment_enabled ?? true}
+                  onChange={(e) => setCfg({ ...cfg, mtf_alignment_enabled: e.target.checked })}
+                />
+                MTF Trend Alignment
+              </label>
+              <label className="row" style={{ gap: 5, textTransform: "none" }}>
+                <input
+                  type="checkbox"
+                  checked={cfg.mtf_strict_filter ?? false}
+                  onChange={(e) => setCfg({ ...cfg, mtf_strict_filter: e.target.checked })}
+                />
+                Strict MTF Filter
+              </label>
+              <div className="row" style={{ gap: 8, flexWrap: "wrap" }}>
+                <label className="row" style={{ gap: 5, textTransform: "none" }}>
+                  <input
+                    type="checkbox"
+                    checked={cfg.correlation_guard_enabled ?? true}
+                    onChange={(e) => setCfg({ ...cfg, correlation_guard_enabled: e.target.checked })}
+                  />
+                  Correlation Guard
+                </label>
+                <div className="row" style={{ gap: 5 }}>
+                  <label style={{ margin: 0 }}>Max Corr</label>
+                  <input
+                    type="number"
+                    step={0.01}
+                    min={0.5}
+                    max={0.98}
+                    style={{ width: 62 }}
+                    value={cfg.max_pairwise_correlation ?? 0.8}
+                    onChange={(e) => setCfg({ ...cfg, max_pairwise_correlation: Number(e.target.value) })}
+                  />
+                </div>
+              </div>
+              <div className="row" style={{ gap: 8, flexWrap: "wrap" }}>
+                <label className="row" style={{ gap: 5, textTransform: "none" }}>
+                  <input
+                    type="checkbox"
+                    checked={cfg.pyramiding_enabled ?? true}
+                    onChange={(e) => setCfg({ ...cfg, pyramiding_enabled: e.target.checked })}
+                  />
+                  Winner Pyramiding
+                </label>
+                <div className="row" style={{ gap: 5 }}>
+                  <label style={{ margin: 0 }}>Adds</label>
+                  <input
+                    type="number"
+                    step={1}
+                    min={0}
+                    max={3}
+                    style={{ width: 52 }}
+                    value={cfg.max_pyramid_adds ?? 1}
+                    onChange={(e) => setCfg({ ...cfg, max_pyramid_adds: Number(e.target.value) })}
+                  />
+                </div>
+              </div>
+              <label className="row" style={{ gap: 5, textTransform: "none" }}>
+                <input
+                  type="checkbox"
+                  checked={cfg.shadow_tracking_enabled ?? true}
+                  onChange={(e) => setCfg({ ...cfg, shadow_tracking_enabled: e.target.checked })}
+                />
+                Shadow Trade Tracking
+              </label>
+              <label className="row" style={{ gap: 5, textTransform: "none" }}>
+                <input
+                  type="checkbox"
+                  checked={cfg.cost_vs_edge_guard ?? true}
+                  onChange={(e) => setCfg({ ...cfg, cost_vs_edge_guard: e.target.checked })}
+                />
+                Cost-vs-Edge Gate
+              </label>
+              <label className="row" style={{ gap: 5, textTransform: "none" }}>
+                <input
+                  type="checkbox"
+                  checked={cfg.smart_limit_execution ?? true}
+                  onChange={(e) => setCfg({ ...cfg, smart_limit_execution: e.target.checked })}
+                />
+                Smart Limit Execution
+              </label>
+              <label className="row" style={{ gap: 5, textTransform: "none" }}>
+                <input
+                  type="checkbox"
+                  checked={cfg.equity_session_guard ?? true}
+                  onChange={(e) => setCfg({ ...cfg, equity_session_guard: e.target.checked })}
+                />
+                Equity Session Timing Guard
+              </label>
+              <label className="row" style={{ gap: 5, textTransform: "none" }}>
+                <input
+                  type="checkbox"
+                  checked={cfg.ai_catalyst_veto_enabled ?? false}
+                  onChange={(e) => setCfg({ ...cfg, ai_catalyst_veto_enabled: e.target.checked })}
+                />
+                AI Catalyst Entry Veto
+              </label>
             </div>
 
             <div className="field-row" style={{ marginBottom: 0 }}>
@@ -360,11 +583,356 @@ export const AutonomyView: React.FC<AutonomyViewProps> = ({ onRefresh, onNotify,
         </section>
       </div>
 
+      {/* Quant Intelligence, Streaming & Execution Telemetry */}
+      <section className="panel" style={{ marginBottom: 12 }}>
+        <div className="panel-header">
+          <h2 className="panel-title">Quant Intelligence, Streaming &amp; Execution Telemetry</h2>
+          <div className="row" style={{ gap: 8, flexWrap: "wrap" }}>
+            {intel?.timestamp && (
+              <span className="tag mono">
+                Updated: {intel.timestamp.slice(11, 19)} UTC
+              </span>
+            )}
+            <button type="button" className="btn btn-sm" onClick={() => void loadAll()}>
+              Refresh
+            </button>
+          </div>
+        </div>
+        <div className="panel-body">
+          {(() => {
+            const eqMacro = intel?.macro?.equity;
+            const crMacro = intel?.macro?.crypto;
+            const streams = intel?.streams;
+            const streamEntries = Object.entries(streams?.streams ?? {});
+            const connectedNames = streamEntries.filter(([, s]) => s.connected).map(([k]) => k.toUpperCase());
+            const staleCount = Object.keys(streams?.stale_symbols ?? {}).length;
+            const exec = intel?.execution;
+            const highPairs = intel?.correlation?.high_pairs ?? [];
+            const shadowRec = intel?.shadow_recovery ?? [];
+            const nowMs = Date.now();
+
+            return (
+              <>
+                {/* Top Summary Badges */}
+                <div className="intel-summary-row">
+                  <div className="intel-summary-card">
+                    <div className="label">Macro Bias (Equity / Crypto)</div>
+                    <div className="val">
+                      <span className={biasTone(eqMacro?.bias)}>
+                        EQ {(eqMacro?.bias ?? "neutral").toUpperCase()}
+                      </span>
+                      {" · "}
+                      <span className={biasTone(crMacro?.bias)}>
+                        CR {(crMacro?.bias ?? "neutral").toUpperCase()}
+                      </span>
+                    </div>
+                    <div className="sub">
+                      Breadth EQ {(eqMacro?.breadth_pct ?? 0).toFixed(0)}% · CR {(crMacro?.breadth_pct ?? 0).toFixed(0)}%
+                    </div>
+                  </div>
+
+                  <div className="intel-summary-card">
+                    <div className="label">WebSocket Streams</div>
+                    <div className={`val ${streams?.active ? "pos" : streams?.enabled ? "sky" : "muted"}`}>
+                      {streams?.active ? "ACTIVE" : streams?.enabled ? "STANDBY" : "DISABLED"}{" "}
+                      <span className="muted">· {(streams?.total_messages ?? 0).toLocaleString()} msgs</span>
+                    </div>
+                    <div className="sub">
+                      {connectedNames.length > 0 ? `Live: ${connectedNames.join(", ")}` : "Polling / Idle"}
+                      {staleCount > 0 ? ` · ${staleCount} stale` : ""}
+                    </div>
+                  </div>
+
+                  <div className="intel-summary-card">
+                    <div className="label">Avg Execution Slippage</div>
+                    <div className={`val ${(exec?.avg_slippage_bps ?? 0) >= 8 ? "warn" : "pos"}`}>
+                      {(exec?.avg_slippage_bps ?? 0).toFixed(2)} bps
+                    </div>
+                    <div className="sub">
+                      Smart Limit {exec?.smart_limit_execution ? "ON" : "OFF"} · Edge Cap{" "}
+                      {((exec?.cost_edge_max_pct ?? 0.22) * 100).toFixed(0)}%
+                    </div>
+                  </div>
+
+                  <div className="intel-summary-card">
+                    <div className="label">MAE / MFE &amp; Capture Efficiency</div>
+                    <div className="val">
+                      {(exec?.avg_mae_r ?? 0).toFixed(2)}R / {(exec?.avg_mfe_r ?? 0).toFixed(2)}R
+                    </div>
+                    <div className="sub">
+                      Capture Eff:{" "}
+                      <span className={(exec?.capture_efficiency ?? 0) >= 0.35 ? "pos" : "sky"}>
+                        {((exec?.capture_efficiency ?? 0) * 100).toFixed(1)}%
+                      </span>
+                    </div>
+                  </div>
+                </div>
+
+                {/* MTF & RS Table + Correlations & Shadow Recovery */}
+                <div className="intel-grid">
+                  <div className="intel-card">
+                    <div className="intel-card-head">
+                      <span className="intel-card-title">Multi-Timeframe &amp; Relative Strength</span>
+                      <span className="tag mono">{intel?.symbols?.length ?? 0} symbols</span>
+                    </div>
+                    <div className="table-wrap scroll-list" style={{ maxHeight: 300 }}>
+                      <table>
+                        <thead>
+                          <tr>
+                            <th>Symbol</th>
+                            <th>HTF Trend + ADX</th>
+                            <th>RS Rank %</th>
+                            <th>20-bar Return %</th>
+                            <th>Feed Source &amp; Age</th>
+                          </tr>
+                        </thead>
+                        <tbody>
+                          {intel && intel.symbols.length > 0 ? (
+                            intel.symbols.map((symRow) => (
+                              <tr key={symRow.symbol}>
+                                <td className="mono">
+                                  <strong>{symRow.symbol}</strong>
+                                </td>
+                                <td className="mono">
+                                  <span className={biasTone(symRow.htf_trend)}>
+                                    {symRow.htf_timeframe} {symRow.htf_trend.toUpperCase()}
+                                  </span>{" "}
+                                  <span className="muted">({symRow.htf_adx.toFixed(1)})</span>
+                                </td>
+                                <td className="mono">{(symRow.rs_rank * 100).toFixed(0)}%</td>
+                                <td className={`mono ${symRow.ret_20_pct >= 0 ? "pos" : "neg"}`}>
+                                  {symRow.ret_20_pct >= 0 ? "+" : ""}
+                                  {symRow.ret_20_pct.toFixed(2)}%
+                                </td>
+                                <td className="mono">
+                                  <span className={symRow.is_stale ? "neg" : "muted"}>
+                                    {symRow.data_source} · {formatQuoteAge(symRow.quote_age_ms)}
+                                  </span>
+                                  {symRow.is_stale && (
+                                    <span className="tag tag-crimson" style={{ marginLeft: 5, fontSize: 9.5 }}>
+                                      STALE
+                                    </span>
+                                  )}
+                                </td>
+                              </tr>
+                            ))
+                          ) : (
+                            <tr>
+                              <td colSpan={5} className="muted" style={{ textAlign: "center" }}>
+                                Intelligence snapshot loading or no active symbols yet.
+                              </td>
+                            </tr>
+                          )}
+                        </tbody>
+                      </table>
+                    </div>
+                  </div>
+
+                  <div style={{ display: "flex", flexDirection: "column", gap: 12, minWidth: 0 }}>
+                    <div className="intel-card">
+                      <div className="intel-card-head">
+                        <span className="intel-card-title">High Cross-Asset Correlations</span>
+                        <span className="tag mono">{highPairs.length} pairs</span>
+                      </div>
+                      <div className="corr-chip-list">
+                        {highPairs.length > 0 ? (
+                          highPairs.map((pair) => {
+                            const absC = Math.abs(pair.corr);
+                            const threshold = cfg.max_pairwise_correlation ?? 0.8;
+                            return (
+                              <span
+                                key={`${pair.sym_a}-${pair.sym_b}`}
+                                className={`corr-chip ${absC >= threshold ? "high" : pair.corr < 0 ? "neg" : ""}`}
+                              >
+                                <strong>{pair.sym_a}</strong>
+                                <span className="muted">↔</span>
+                                <strong>{pair.sym_b}</strong>
+                                <span className={pair.corr >= 0 ? "warn" : "sky"}>
+                                  {pair.corr >= 0 ? "+" : ""}
+                                  {pair.corr.toFixed(2)}
+                                </span>
+                              </span>
+                            );
+                          })
+                        ) : (
+                          <span className="muted" style={{ fontSize: 11.5 }}>
+                            No high pairwise correlations (≥ 0.70) across active symbols.
+                          </span>
+                        )}
+                      </div>
+                    </div>
+
+                    <div className="intel-card">
+                      <div className="intel-card-head">
+                        <span className="intel-card-title">Shadow Recovery Ledger</span>
+                        <span className="tag mono">{shadowRec.length} tracked</span>
+                      </div>
+                      <div className="table-wrap scroll-list" style={{ maxHeight: 200 }}>
+                        <table>
+                          <thead>
+                            <tr>
+                              <th>Strategy</th>
+                              <th>Shadow Trades</th>
+                              <th>PF</th>
+                              <th>Avg R</th>
+                              <th>Eligible</th>
+                            </tr>
+                          </thead>
+                          <tbody>
+                            {shadowRec.length > 0 ? (
+                              shadowRec.map((sh) => (
+                                <tr key={sh.strategy_id}>
+                                  <td className="mono">
+                                    <strong>{sh.strategy_id}</strong>
+                                  </td>
+                                  <td className="mono">
+                                    {sh.trade_count}
+                                    {sh.open_virtual_count > 0 && (
+                                      <span className="muted"> ({sh.open_virtual_count} open)</span>
+                                    )}
+                                  </td>
+                                  <td className="mono">{sh.profit_factor.toFixed(2)}</td>
+                                  <td className={`mono ${sh.avg_r >= 0 ? "pos" : "neg"}`}>
+                                    {sh.avg_r >= 0 ? "+" : ""}
+                                    {sh.avg_r.toFixed(2)}R
+                                  </td>
+                                  <td>
+                                    <span className={`shadow-pill ${sh.eligible_for_reenable ? "eligible" : "muted"}`}>
+                                      {sh.eligible_for_reenable ? "ELIGIBLE" : "TRACKING"}
+                                    </span>
+                                  </td>
+                                </tr>
+                              ))
+                            ) : (
+                              <tr>
+                                <td colSpan={5} className="muted" style={{ textAlign: "center" }}>
+                                  No shadow recovery trades closed yet.
+                                </td>
+                              </tr>
+                            )}
+                          </tbody>
+                        </table>
+                      </div>
+                    </div>
+                  </div>
+                </div>
+
+                {/* Catalyst Blackout Calendar */}
+                <div className="intel-card">
+                  <div className="intel-card-head">
+                    <span className="intel-card-title">Catalyst Blackout Calendar</span>
+                    <span className="tag mono">{blackouts.length} windows</span>
+                  </div>
+                  <form className="blackout-form" onSubmit={handleCreateBlackout}>
+                    <div className="field-group">
+                      <label htmlFor="blackout-title-input">Title</label>
+                      <input
+                        id="blackout-title-input"
+                        type="text"
+                        placeholder="e.g. FOMC Rate Decision"
+                        value={boTitle}
+                        onChange={(e) => setBoTitle(e.target.value)}
+                        required
+                      />
+                    </div>
+                    <div className="field-group">
+                      <label htmlFor="blackout-scope-select">Scope</label>
+                      <select
+                        id="blackout-scope-select"
+                        value={boScope}
+                        onChange={(e) => setBoScope(e.target.value)}
+                      >
+                        <option value="all">ALL</option>
+                        <option value="equity">EQUITY</option>
+                        <option value="options">OPTIONS</option>
+                        <option value="futures">FUTURES</option>
+                        <option value="crypto">CRYPTO</option>
+                        <option value="forex">FOREX</option>
+                      </select>
+                    </div>
+                    <div className="field-group">
+                      <label htmlFor="blackout-symbol-input">Symbol (Opt)</label>
+                      <input
+                        id="blackout-symbol-input"
+                        type="text"
+                        placeholder="NVDA"
+                        value={boSymbol}
+                        onChange={(e) => setBoSymbol(e.target.value)}
+                      />
+                    </div>
+                    <div className="field-group">
+                      <label htmlFor="blackout-start-input">Start (ISO UTC)</label>
+                      <input
+                        id="blackout-start-input"
+                        type="text"
+                        value={boStartAt}
+                        onChange={(e) => setBoStartAt(e.target.value)}
+                        required
+                      />
+                    </div>
+                    <div className="field-group">
+                      <label htmlFor="blackout-end-input">End (ISO UTC)</label>
+                      <input
+                        id="blackout-end-input"
+                        type="text"
+                        value={boEndAt}
+                        onChange={(e) => setBoEndAt(e.target.value)}
+                        required
+                      />
+                    </div>
+                    <button id="btn-add-blackout" type="submit" className="btn btn-primary" disabled={busy}>
+                      Add Blackout
+                    </button>
+                  </form>
+
+                  <div className="blackout-list">
+                    {blackouts.length > 0 ? (
+                      blackouts.map((win) => {
+                        const sMs = Date.parse(win.start_at);
+                        const eMs = Date.parse(win.end_at);
+                        const isLive = Number.isFinite(sMs) && Number.isFinite(eMs) && nowMs >= sMs && nowMs <= eMs;
+                        return (
+                          <div key={win.blackout_id} className="blackout-row">
+                            <div className="blackout-meta">
+                              <div className="row" style={{ gap: 6, flexWrap: "wrap" }}>
+                                <strong>{win.title}</strong>
+                                <span className="tag">{win.scope.toUpperCase()}</span>
+                                {win.symbol && <span className="tag tag-sky">{win.symbol}</span>}
+                                {isLive && <span className="tag tag-crimson">ACTIVE</span>}
+                              </div>
+                              <div className="mono muted" style={{ fontSize: 11 }}>
+                                {win.start_at} → {win.end_at}
+                              </div>
+                            </div>
+                            <button
+                              type="button"
+                              className="btn btn-sm btn-crimson"
+                              disabled={busy}
+                              onClick={() => void handleDeleteBlackout(win.blackout_id)}
+                            >
+                              Delete
+                            </button>
+                          </div>
+                        );
+                      })
+                    ) : (
+                      <div className="muted" style={{ fontSize: 11.5 }}>
+                        No catalyst blackout windows scheduled. New entries are never blocked during wind-down/closing orders.
+                      </div>
+                    )}
+                  </div>
+                </div>
+              </>
+            );
+          })()}
+        </div>
+      </section>
+
       {/* Crash Recovery & Orphan Position Reconciliation */}
       <section className="panel" style={{ marginBottom: 12 }}>
         <div className="panel-header">
           <h2 className="panel-title">Crash Recovery &amp; Orphan Position Reconciliation</h2>
-          <div className="row" style={{ gap: 8 }}>
+          <div className="row" style={{ gap: 8, flexWrap: "wrap" }}>
             <span className="tag mono">
               Last Check: {reconStatus?.last_reconciled_at ? new Date(reconStatus.last_reconciled_at).toLocaleString() : "Startup Pending"}
             </span>
@@ -560,44 +1128,62 @@ export const AutonomyView: React.FC<AutonomyViewProps> = ({ onRefresh, onNotify,
               </tr>
             </thead>
             <tbody>
-              {strategyLeaderboard.map((row) => (
-                <tr key={row.snapshot_id}>
-                  <td className="mono"><strong>{row.strategy_id}</strong></td>
-                  <td>
-                    <span className={`tag ${row.enabled ? "tag-emerald" : "tag-muted"}`}>
-                      {row.enabled ? "ACTIVE" : "PAUSED"}
-                    </span>
-                  </td>
-                  <td className="mono">{row.trade_count}</td>
-                  <td className="mono">{(row.win_rate * 100).toFixed(1)}%</td>
-                  <td className={`mono ${row.net_pnl >= 0 ? "pos" : "neg"}`}>
-                    {row.net_pnl >= 0 ? "+" : ""}${row.net_pnl.toFixed(2)}
-                  </td>
-                  <td className={`mono ${row.delta_pnl >= 0 ? "pos" : "neg"}`}>
-                    {row.delta_pnl >= 0 ? "+" : ""}${row.delta_pnl.toFixed(2)}
-                  </td>
-                  <td className="mono">{row.profit_factor.toFixed(2)}</td>
-                  <td className="mono">{row.avg_r.toFixed(2)}R</td>
-                  <td className="mono muted">${row.max_drawdown.toFixed(2)}</td>
-                  <td className="mono">{row.rank_score.toFixed(1)}</td>
-                  <td>
-                    <span
-                      className={`tag ${
-                        row.recommendation === "promote"
-                          ? "tag-emerald"
-                          : row.recommendation === "pause"
-                          ? "tag-crimson"
-                          : row.recommendation === "tune"
-                          ? "tag-amber"
-                          : "tag-sky"
-                      }`}
-                      title={row.notes}
-                    >
-                      {row.recommendation.toUpperCase()}
-                    </span>
-                  </td>
-                </tr>
-              ))}
+              {strategyLeaderboard.map((row) => {
+                const showShadow = (row.shadow_trades ?? 0) > 0 || row.recommendation === "re_enable";
+                return (
+                  <tr key={row.snapshot_id}>
+                    <td className="mono">
+                      <strong>{row.strategy_id}</strong>
+                      {showShadow && (
+                        <span
+                          className={`shadow-pill ${row.recommendation === "re_enable" ? "eligible" : ""}`}
+                          style={{ marginLeft: 6 }}
+                          title={
+                            row.shadow_pf != null
+                              ? `Shadow PF ${row.shadow_pf.toFixed(2)}, Avg ${(row.shadow_avg_r ?? 0).toFixed(2)}R`
+                              : "Shadow recovery tracking"
+                          }
+                        >
+                          SHADOW {row.shadow_trades ?? 0}
+                        </span>
+                      )}
+                    </td>
+                    <td>
+                      <span className={`tag ${row.enabled ? "tag-emerald" : "tag-muted"}`}>
+                        {row.enabled ? "ACTIVE" : "PAUSED"}
+                      </span>
+                    </td>
+                    <td className="mono">{row.trade_count}</td>
+                    <td className="mono">{(row.win_rate * 100).toFixed(1)}%</td>
+                    <td className={`mono ${row.net_pnl >= 0 ? "pos" : "neg"}`}>
+                      {row.net_pnl >= 0 ? "+" : ""}${row.net_pnl.toFixed(2)}
+                    </td>
+                    <td className={`mono ${row.delta_pnl >= 0 ? "pos" : "neg"}`}>
+                      {row.delta_pnl >= 0 ? "+" : ""}${row.delta_pnl.toFixed(2)}
+                    </td>
+                    <td className="mono">{row.profit_factor.toFixed(2)}</td>
+                    <td className="mono">{row.avg_r.toFixed(2)}R</td>
+                    <td className="mono muted">${row.max_drawdown.toFixed(2)}</td>
+                    <td className="mono">{row.rank_score.toFixed(1)}</td>
+                    <td>
+                      <span
+                        className={`tag ${
+                          row.recommendation === "promote" || row.recommendation === "re_enable"
+                            ? "tag-emerald"
+                            : row.recommendation === "pause"
+                            ? "tag-crimson"
+                            : row.recommendation === "tune"
+                            ? "tag-amber"
+                            : "tag-sky"
+                        }`}
+                        title={row.notes}
+                      >
+                        {row.recommendation.toUpperCase()}
+                      </span>
+                    </td>
+                  </tr>
+                );
+              })}
             </tbody>
           </table>
         </div>
@@ -607,7 +1193,7 @@ export const AutonomyView: React.FC<AutonomyViewProps> = ({ onRefresh, onNotify,
       <section className="panel" style={{ marginBottom: 12 }}>
         <div className="panel-header">
           <h2 className="panel-title">Self-Reflection & All-Time Session Review</h2>
-          <div className="row" style={{ gap: 8 }}>
+          <div className="row" style={{ gap: 8, flexWrap: "wrap" }}>
             <label className="row" style={{ gap: 4, margin: 0, textTransform: "none", fontSize: 11.5 }}>
               <input type="checkbox" checked={useAiReview} onChange={(e) => setUseAiReview(e.target.checked)} />
               Enrich with AI Harness
@@ -713,7 +1299,7 @@ export const AutonomyView: React.FC<AutonomyViewProps> = ({ onRefresh, onNotify,
         <section className="panel" style={{ marginBottom: 12 }}>
           <div className="panel-header">
             <h2 className="panel-title">Multi-Asset Readiness &amp; Compliance Guardrails</h2>
-            <div className="row" style={{ gap: 8, fontSize: 11 }}>
+            <div className="row" style={{ gap: 8, fontSize: 11, flexWrap: "wrap" }}>
               <span className="tag tag-sky mono">ACCT: {readiness.account_type.toUpperCase()}</span>
               <span className="tag tag-emerald mono">DAY TRADES: ALL SIZES</span>
               {readiness.account_type === "cash" && (
@@ -783,6 +1369,8 @@ export const AutonomyView: React.FC<AutonomyViewProps> = ({ onRefresh, onNotify,
                 <th>Side</th>
                 <th>Net PnL</th>
                 <th>R-Mult</th>
+                <th>MAE / MFE</th>
+                <th>Slip</th>
                 <th>Regime</th>
                 <th>Exit Reason</th>
                 <th>Timeline</th>
@@ -791,13 +1379,15 @@ export const AutonomyView: React.FC<AutonomyViewProps> = ({ onRefresh, onNotify,
             <tbody>
               {journal.length === 0 ? (
                 <tr>
-                  <td colSpan={10} className="muted" style={{ textAlign: "center" }}>
+                  <td colSpan={12} className="muted" style={{ textAlign: "center" }}>
                     No closed trades recorded in persistent journal yet (preserved even across paper resets).
                   </td>
                 </tr>
               ) : (
                 journal.map((tr) => {
                   const canonicalId = tr.trade_id.replace(/-tp1$/, "");
+                  const hasMaeMfe = tr.mae_r != null || tr.mfe_r != null;
+                  const slip = tr.slippage_bps;
                   return (
                     <tr key={tr.trade_id}>
                       <td className="mono muted">{tr.closed_at.slice(5, 16).replace("T", " ")}</td>
@@ -815,6 +1405,12 @@ export const AutonomyView: React.FC<AutonomyViewProps> = ({ onRefresh, onNotify,
                       <td className={`mono ${tr.r_multiple >= 0 ? "pos" : "neg"}`}>
                         {tr.r_multiple >= 0 ? "+" : ""}
                         {tr.r_multiple.toFixed(2)}R
+                      </td>
+                      <td className="mono muted">
+                        {hasMaeMfe ? `${(tr.mae_r ?? 0).toFixed(2)}R / ${(tr.mfe_r ?? 0).toFixed(2)}R` : "—"}
+                      </td>
+                      <td className={`mono ${slip != null && slip >= 8 ? "warn" : "muted"}`}>
+                        {slip != null ? `${slip >= 0 ? "+" : ""}${slip.toFixed(1)}bps` : "—"}
                       </td>
                       <td className="mono muted">{tr.regime || "—"}</td>
                       <td className="mono muted">{tr.exit_reason || "close"}</td>

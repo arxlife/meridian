@@ -113,6 +113,7 @@ class MarketDataHub:
         self._live_asks: dict[str, float] = {}
         self._prev_rets: dict[str, float] = {}
         self._rngs: dict[str, np.random.Generator] = {}
+        self._quote_received_mono: dict[str, float] = {}
         self._tick_counter = 0
         self.last_live_sync_at: Optional[str] = None
         now_utc = datetime.now(timezone.utc)
@@ -243,6 +244,7 @@ class MarketDataHub:
                     self._rngs[spec.symbol] = np.random.default_rng(self._seed + spec.seed_offset)
                     self._bars[spec.symbol] = stored
                     self._quotes[spec.symbol] = self._build_quote(spec, stored)
+                    self._quote_received_mono[spec.symbol] = time.monotonic()
                     if self._quotes[spec.symbol].is_live:
                         self.last_live_sync_at = stored[-1].timestamp
                     continue
@@ -251,6 +253,7 @@ class MarketDataHub:
             self._sources[spec.symbol] = "simulated"
             self._bars[spec.symbol] = bars
             self._quotes[spec.symbol] = self._build_quote(spec, bars)
+            self._quote_received_mono[spec.symbol] = time.monotonic()
             if self.db is not None:
                 self.db.upsert_market_bars(spec.symbol, "1h", bars, source="recorded")
 
@@ -281,6 +284,7 @@ class MarketDataHub:
             self._bars[sym] = bars
             quote = self._build_quote(normalized, bars)
             self._quotes[sym] = quote
+            self._quote_received_mono[sym] = time.monotonic()
             if persist and self.db is not None:
                 self.db.upsert_instrument(
                     symbol=sym,
@@ -309,6 +313,7 @@ class MarketDataHub:
             self._live_bids.pop(sym, None)
             self._live_asks.pop(sym, None)
             self._rngs.pop(sym, None)
+            self._quote_received_mono.pop(sym, None)
             if self.db is not None:
                 self.db.delete_instrument(sym)
             return existed
@@ -355,6 +360,31 @@ class MarketDataHub:
     def live_quotes_count(self) -> int:
         with self._lock:
             return sum(1 for q in self._quotes.values() if q.is_live)
+
+    def quote_age_ms(self, symbol: str) -> float:
+        with self._lock:
+            sym = symbol.upper()
+            mono = self._quote_received_mono.get(sym)
+            if mono is None or sym not in self._quotes:
+                return float("inf")
+            return round(max(0.0, (time.monotonic() - mono) * 1000.0), 3)
+
+    def stale_symbols(self, max_age_sec: float = 90.0) -> dict[str, float]:
+        with self._lock:
+            now = time.monotonic()
+            threshold = max(0.0, float(max_age_sec))
+            stale: dict[str, float] = {}
+            for sym, quote in self._quotes.items():
+                if not quote.is_live:
+                    continue
+                mono = self._quote_received_mono.get(sym)
+                if mono is None:
+                    stale[sym] = float("inf")
+                    continue
+                age_sec = max(0.0, now - mono)
+                if age_sec > threshold:
+                    stale[sym] = round(age_sec, 4)
+            return stale
 
     def symbols(self) -> list[str]:
         with self._lock:
@@ -633,6 +663,7 @@ class MarketDataHub:
 
                 quote = self._build_quote(spec, bars)
                 self._quotes[symbol] = quote
+                self._quote_received_mono[symbol] = time.monotonic()
                 updated[symbol] = quote
 
             return updated
@@ -688,6 +719,7 @@ class MarketDataHub:
 
             quote = self._build_quote(spec, self._bars[sym])
             self._quotes[sym] = quote
+            self._quote_received_mono[sym] = time.monotonic()
             self.last_live_sync_at = datetime.now(timezone.utc).isoformat()
             return quote
 
@@ -770,6 +802,7 @@ class MarketDataHub:
 
             quote = self._build_quote(spec, bars)
             self._quotes[sym] = quote
+            self._quote_received_mono[sym] = time.monotonic()
             self.last_live_sync_at = ts_str
             return quote
 
@@ -797,4 +830,5 @@ class MarketDataHub:
                 self.db.upsert_market_bars(up, "1h", [bar], source="recorded")
             quote = self._build_quote(spec, bars)
             self._quotes[up] = quote
+            self._quote_received_mono[up] = time.monotonic()
             return quote

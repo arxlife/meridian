@@ -30,6 +30,23 @@ def utc_now_iso() -> str:
     return datetime.now(timezone.utc).isoformat()
 
 
+def _parse_iso_utc(raw: Any) -> Optional[datetime]:
+    if raw is None:
+        return None
+    s = str(raw).strip()
+    if not s:
+        return None
+    if s.endswith("Z") or s.endswith("z"):
+        s = s[:-1] + "+00:00"
+    try:
+        dt = datetime.fromisoformat(s)
+    except ValueError:
+        return None
+    if dt.tzinfo is None:
+        return dt.replace(tzinfo=timezone.utc)
+    return dt.astimezone(timezone.utc)
+
+
 class Database:
     """Thread-safe SQLite store with WAL mode."""
 
@@ -413,6 +430,37 @@ class Database:
                 created_at TEXT NOT NULL
             );
             CREATE INDEX IF NOT EXISTS idx_notif_log_ts ON notifications_log(created_at DESC);
+
+            CREATE TABLE IF NOT EXISTS shadow_trades (
+                shadow_id TEXT PRIMARY KEY,
+                strategy_id TEXT NOT NULL,
+                symbol TEXT NOT NULL,
+                asset_class TEXT NOT NULL,
+                side TEXT NOT NULL,
+                entry_price REAL NOT NULL,
+                exit_price REAL NOT NULL,
+                r_multiple REAL NOT NULL,
+                mae_r REAL NOT NULL DEFAULT 0.0,
+                mfe_r REAL NOT NULL DEFAULT 0.0,
+                net_pnl_est REAL NOT NULL,
+                regime TEXT,
+                exit_reason TEXT,
+                opened_at TEXT NOT NULL,
+                closed_at TEXT NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_shadow_strat ON shadow_trades(strategy_id, closed_at DESC);
+
+            CREATE TABLE IF NOT EXISTS blackout_windows (
+                blackout_id TEXT PRIMARY KEY,
+                title TEXT NOT NULL,
+                scope TEXT NOT NULL DEFAULT 'all',
+                symbol TEXT,
+                start_at TEXT NOT NULL,
+                end_at TEXT NOT NULL,
+                reason TEXT NOT NULL DEFAULT '',
+                created_at TEXT NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_blackout_window ON blackout_windows(start_at, end_at);
             """
         )
         for stmt in (
@@ -425,6 +473,8 @@ class Database:
             "ALTER TABLE positions ADD COLUMN stop_mode TEXT NOT NULL DEFAULT 'initial'",
             "ALTER TABLE positions ADD COLUMN trade_id TEXT",
             "ALTER TABLE positions ADD COLUMN broker_stop_order_id TEXT",
+            "ALTER TABLE positions ADD COLUMN pyramid_count INTEGER NOT NULL DEFAULT 0",
+            "ALTER TABLE positions ADD COLUMN signal_price REAL",
             "ALTER TABLE orders ADD COLUMN trade_id TEXT",
             "ALTER TABLE orders ADD COLUMN signal_id TEXT",
             "ALTER TABLE signals ADD COLUMN asset_class TEXT NOT NULL DEFAULT 'equity'",
@@ -442,6 +492,10 @@ class Database:
             "ALTER TABLE signals ADD COLUMN mode TEXT",
             "ALTER TABLE trade_journal ADD COLUMN parent_trade_id TEXT",
             "ALTER TABLE trade_journal ADD COLUMN signal_id TEXT",
+            "ALTER TABLE trade_journal ADD COLUMN mae_r REAL NOT NULL DEFAULT 0.0",
+            "ALTER TABLE trade_journal ADD COLUMN mfe_r REAL NOT NULL DEFAULT 0.0",
+            "ALTER TABLE trade_journal ADD COLUMN signal_price REAL",
+            "ALTER TABLE trade_journal ADD COLUMN slippage_bps REAL NOT NULL DEFAULT 0.0",
             "CREATE INDEX IF NOT EXISTS idx_signals_trade ON signals(trade_id)",
         ):
             try:
@@ -659,8 +713,8 @@ class Database:
                     stop_loss, take_profit, take_profit_1, partial_tp_taken, bars_held,
                     initial_risk_per_unit, trailing_atr, high_water_mark, low_water_mark,
                     breakeven_activated, stop_mode, strategy_id, trade_id, broker_stop_order_id,
-                    opened_at, updated_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    pyramid_count, signal_price, opened_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(symbol, broker) DO UPDATE SET
                     qty = excluded.qty,
                     side = excluded.side,
@@ -683,6 +737,8 @@ class Database:
                     strategy_id = excluded.strategy_id,
                     trade_id = COALESCE(excluded.trade_id, positions.trade_id),
                     broker_stop_order_id = excluded.broker_stop_order_id,
+                    pyramid_count = excluded.pyramid_count,
+                    signal_price = COALESCE(excluded.signal_price, positions.signal_price),
                     updated_at = excluded.updated_at
                 """,
                 (
@@ -710,6 +766,8 @@ class Database:
                     pos.strategy_id,
                     pos.trade_id,
                     pos.broker_stop_order_id,
+                    int(pos.pyramid_count or 0),
+                    float(pos.signal_price) if pos.signal_price is not None else None,
                     pos.opened_at,
                     pos.updated_at,
                 ),
@@ -764,6 +822,8 @@ class Database:
                         strategy_id=r["strategy_id"],
                         trade_id=r["trade_id"] if "trade_id" in keys else None,
                         broker_stop_order_id=r["broker_stop_order_id"] if "broker_stop_order_id" in keys else None,
+                        pyramid_count=int(r["pyramid_count"] or 0) if "pyramid_count" in keys else 0,
+                        signal_price=float(r["signal_price"]) if ("signal_price" in keys and r["signal_price"] is not None) else None,
                         opened_at=r["opened_at"],
                         updated_at=r["updated_at"],
                     )
@@ -2027,8 +2087,9 @@ class Database:
                     trade_id, session_id, broker, mode, symbol, asset_class, strategy_id,
                     side, qty, entry_price, exit_price, gross_pnl, commission, net_pnl,
                     return_pct, r_multiple, hold_seconds, entry_reason, exit_reason,
-                    regime, opened_at, closed_at, parent_trade_id, signal_id
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    regime, opened_at, closed_at, parent_trade_id, signal_id,
+                    mae_r, mfe_r, signal_price, slippage_bps
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     entry["trade_id"],
@@ -2055,6 +2116,10 @@ class Database:
                     entry["closed_at"],
                     entry.get("parent_trade_id") or str(entry["trade_id"]).removesuffix("-tp1"),
                     entry.get("signal_id"),
+                    float(entry.get("mae_r") if entry.get("mae_r") is not None else 0.0),
+                    float(entry.get("mfe_r") if entry.get("mfe_r") is not None else 0.0),
+                    float(entry["signal_price"]) if entry.get("signal_price") is not None else None,
+                    float(entry.get("slippage_bps") if entry.get("slippage_bps") is not None else 0.0),
                 ),
             )
             self._conn.commit()
@@ -2468,3 +2533,140 @@ class Database:
                     }
                 )
             return out
+
+    # --- Shadow Trades & Blackout Windows ---
+
+    def save_shadow_trade(self, entry: dict[str, Any]) -> None:
+        shadow_id = str(entry.get("shadow_id") or f"shd-{uuid.uuid4().hex[:12]}")
+        asset_class_raw = entry.get("asset_class", "equity")
+        asset_class = str(getattr(asset_class_raw, "value", asset_class_raw)).lower()
+        side_raw = entry.get("side", "long")
+        side = str(getattr(side_raw, "value", side_raw)).lower()
+        with self._lock:
+            self._conn.execute(
+                """
+                INSERT OR REPLACE INTO shadow_trades (
+                    shadow_id, strategy_id, symbol, asset_class, side,
+                    entry_price, exit_price, r_multiple, mae_r, mfe_r,
+                    net_pnl_est, regime, exit_reason, opened_at, closed_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    shadow_id,
+                    str(entry.get("strategy_id") or "manual"),
+                    str(entry["symbol"]).upper(),
+                    asset_class,
+                    side,
+                    float(entry["entry_price"]),
+                    float(entry["exit_price"]),
+                    float(entry.get("r_multiple") if entry.get("r_multiple") is not None else 0.0),
+                    float(entry.get("mae_r") if entry.get("mae_r") is not None else 0.0),
+                    float(entry.get("mfe_r") if entry.get("mfe_r") is not None else 0.0),
+                    float(entry.get("net_pnl_est") if entry.get("net_pnl_est") is not None else 0.0),
+                    entry.get("regime"),
+                    entry.get("exit_reason"),
+                    str(entry.get("opened_at") or utc_now_iso()),
+                    str(entry.get("closed_at") or utc_now_iso()),
+                ),
+            )
+            self._conn.commit()
+
+    def list_shadow_trades(
+        self,
+        strategy_id: Optional[str] = None,
+        limit: int = 300,
+    ) -> list[dict[str, Any]]:
+        with self._lock:
+            if strategy_id:
+                rows = self._conn.execute(
+                    """
+                    SELECT * FROM shadow_trades
+                    WHERE strategy_id = ?
+                    ORDER BY closed_at DESC, rowid DESC
+                    LIMIT ?
+                    """,
+                    (strategy_id, int(limit)),
+                ).fetchall()
+            else:
+                rows = self._conn.execute(
+                    """
+                    SELECT * FROM shadow_trades
+                    ORDER BY closed_at DESC, rowid DESC
+                    LIMIT ?
+                    """,
+                    (int(limit),),
+                ).fetchall()
+            return [dict(r) for r in rows]
+
+    def save_blackout_window(self, win: dict[str, Any]) -> dict[str, Any]:
+        blackout_id = str(win.get("blackout_id") or f"blk-{uuid.uuid4().hex[:12]}")
+        title = str(win.get("title") or "")
+        scope = str(win.get("scope") or "all").strip().lower()
+        sym_raw = win.get("symbol")
+        symbol = str(sym_raw).strip().upper() if (sym_raw is not None and str(sym_raw).strip() != "") else None
+        start_at = str(win["start_at"])
+        end_at = str(win["end_at"])
+        reason = str(win.get("reason") or "")
+        created_at = str(win.get("created_at") or utc_now_iso())
+        with self._lock:
+            self._conn.execute(
+                """
+                INSERT INTO blackout_windows (
+                    blackout_id, title, scope, symbol, start_at, end_at, reason, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(blackout_id) DO UPDATE SET
+                    title = excluded.title,
+                    scope = excluded.scope,
+                    symbol = excluded.symbol,
+                    start_at = excluded.start_at,
+                    end_at = excluded.end_at,
+                    reason = excluded.reason
+                """,
+                (blackout_id, title, scope, symbol, start_at, end_at, reason, created_at),
+            )
+            self._conn.commit()
+            row = self._conn.execute(
+                "SELECT * FROM blackout_windows WHERE blackout_id = ?",
+                (blackout_id,),
+            ).fetchone()
+            return dict(row) if row else {
+                "blackout_id": blackout_id,
+                "title": title,
+                "scope": scope,
+                "symbol": symbol,
+                "start_at": start_at,
+                "end_at": end_at,
+                "reason": reason,
+                "created_at": created_at,
+            }
+
+    def list_blackout_windows(
+        self,
+        active_only: bool = False,
+        now_iso: Optional[str] = None,
+    ) -> list[dict[str, Any]]:
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT * FROM blackout_windows ORDER BY start_at ASC, created_at ASC"
+            ).fetchall()
+            items = [dict(r) for r in rows]
+        if not active_only:
+            return items
+        now_dt = (_parse_iso_utc(now_iso) if now_iso else None) or datetime.now(timezone.utc)
+        active: list[dict[str, Any]] = []
+        for item in items:
+            start_dt = _parse_iso_utc(item.get("start_at"))
+            end_dt = _parse_iso_utc(item.get("end_at"))
+            if start_dt is not None and end_dt is not None and start_dt <= now_dt <= end_dt:
+                active.append(item)
+        return active
+
+    def delete_blackout_window(self, blackout_id: str) -> bool:
+        with self._lock:
+            cur = self._conn.execute(
+                "DELETE FROM blackout_windows WHERE blackout_id = ?",
+                (blackout_id,),
+            )
+            self._conn.commit()
+            return cur.rowcount > 0
+

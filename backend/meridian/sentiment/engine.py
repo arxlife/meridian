@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 
+import html
 import math
 import re
 import uuid
 import xml.etree.ElementTree as ET
 from datetime import datetime, timedelta, timezone
-from typing import Optional
+from email.utils import parsedate_to_datetime
+from typing import Any, Optional
 
 import httpx
 
@@ -117,6 +119,53 @@ CATEGORY_KEYWORDS: dict[str, tuple[str, ...]] = {
     "commodities": ("oil", "crude", "wti", "opec", "gold", "bullion", "inventory", "barrel"),
 }
 
+_KNOWN_CRYPTO_BASES: set[str] = {"BTC", "ETH", "SOL", "AVAX", "DOGE", "XRP", "LINK", "ADA"}
+
+
+def normalize_headline(headline: str) -> str:
+    """Normalize headline text for robust deduplication across feeds."""
+    collapsed = re.sub(r"\s+", " ", (headline or "").strip().lower())
+    stripped = re.sub(r"[^\w\s]", "", collapsed).strip()
+    return stripped or collapsed
+
+
+def _clean_feed_text(raw: str) -> str:
+    txt = html.unescape(raw or "")
+    txt = re.sub(r"<[^>]+>", " ", txt)
+    txt = re.sub(r"\s+", " ", txt)
+    return txt.strip()
+
+
+def _parse_feed_timestamp(raw: Optional[str]) -> Optional[str]:
+    val = (raw or "").strip()
+    if not val:
+        return None
+    try:
+        dt = datetime.fromisoformat(val.replace("Z", "+00:00"))
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        return dt.astimezone(timezone.utc).isoformat()
+    except Exception:
+        pass
+    try:
+        dt = parsedate_to_datetime(val)
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        return dt.astimezone(timezone.utc).isoformat()
+    except Exception:
+        return None
+
+
+def _normalize_feed_symbol(raw: str) -> str:
+    up = str(raw or "").strip().upper().replace("/", "-")
+    if not up:
+        return ""
+    if "-" not in up and up.endswith("USD") and len(up) >= 6:
+        base = up[:-3]
+        if base in _KNOWN_CRYPTO_BASES:
+            return f"{base}-USD"
+    return up
+
 
 def _classify_category(text_lower: str) -> str:
     for cat, kws in CATEGORY_KEYWORDS.items():
@@ -125,10 +174,22 @@ def _classify_category(text_lower: str) -> str:
     return "market"
 
 
-def extract_symbols(text: str) -> list[str]:
+def extract_symbols(text: str, extra_symbols: Optional[dict[str, list[str]]] = None) -> list[str]:
     up = text.upper()
+    combined: dict[str, list[str]] = {sym: list(aliases) for sym, aliases in SYMBOL_ALIASES.items()}
+    if extra_symbols:
+        for sym, aliases in extra_symbols.items():
+            key = str(sym or "").strip().upper()
+            if not key:
+                continue
+            merged = combined.setdefault(key, [])
+            for alias in aliases:
+                alias_up = str(alias or "").strip().upper()
+                if alias_up and alias_up not in merged:
+                    merged.append(alias_up)
+
     found: list[str] = []
-    for sym, aliases in SYMBOL_ALIASES.items():
+    for sym, aliases in combined.items():
         for alias in aliases:
             pattern = rf"(?<![A-Z0-9\-]){re.escape(alias)}(?![A-Z0-9\-])"
             if re.search(pattern, up):
@@ -189,7 +250,44 @@ class SentimentEngine:
         self.db = db
         self.half_life_hours = half_life_hours
         self._memory_items: list[NewsItem] = []
+        self._extra_symbols: dict[str, list[str]] = {}
         self._seed_initial_feed()
+
+    def register_symbols(self, symbols: list[str]) -> None:
+        """Register dynamic ticker symbols and aliases for headline symbol extraction."""
+        for raw in symbols:
+            sym = str(raw or "").strip().upper()
+            if not sym:
+                continue
+            aliases: list[str] = list(self._extra_symbols.get(sym, []))
+            if sym not in aliases:
+                aliases.append(sym)
+            if sym.endswith("-USD"):
+                base = sym[:-4].strip()
+                if base and base != "USD" and len(base) >= 2 and base not in aliases:
+                    aliases.append(base)
+            elif "/" in sym:
+                dash = sym.replace("/", "-")
+                base = sym.split("/", 1)[0].strip()
+                for cand in (dash, base):
+                    if cand and cand != "USD" and len(cand) >= 2 and cand not in aliases:
+                        aliases.append(cand)
+            self._extra_symbols[sym] = aliases
+
+    def _find_duplicate(
+        self,
+        headline: str,
+        news_id: Optional[str] = None,
+        limit: int = 150,
+    ) -> Optional[NewsItem]:
+        norm = normalize_headline(headline)
+        recent = self.list_items(limit=limit)
+        for existing in recent:
+            if news_id and existing.news_id == news_id:
+                return existing
+            if norm and normalize_headline(existing.headline) == norm:
+                return existing
+        return None
 
     def _seed_initial_feed(self) -> None:
         existing = self.db.list_news_items(limit=5) if self.db else self._memory_items
@@ -249,14 +347,25 @@ class SentimentEngine:
         source: str = "meridian-feed",
         symbols: Optional[list[str]] = None,
         published_at: Optional[str] = None,
+        news_id: Optional[str] = None,
+        dedupe: bool = False,
     ) -> NewsItem:
+        if dedupe:
+            existing = self._find_duplicate(headline=headline, news_id=news_id, limit=150)
+            if existing is not None:
+                return existing
+
         full_text = f"{headline}. {body}".strip()
         score, label, conf = score_text(full_text)
-        extracted = [s.upper() for s in symbols] if symbols else extract_symbols(full_text)
+        extracted = (
+            [s.upper() for s in symbols]
+            if symbols
+            else extract_symbols(full_text, extra_symbols=self._extra_symbols)
+        )
         cat = _classify_category(full_text.lower())
         pub_ts = published_at or datetime.now(timezone.utc).isoformat()
         item = NewsItem(
-            news_id=f"news-{uuid.uuid4().hex[:12]}",
+            news_id=news_id or f"news-{uuid.uuid4().hex[:12]}",
             headline=headline.strip(),
             body=body.strip(),
             source=source.strip(),
@@ -332,21 +441,217 @@ class SentimentEngine:
             updated_at=now.isoformat(),
         )
 
+    @staticmethod
+    def _parse_xml_feed(xml_text: str) -> list[tuple[str, str, Optional[str]]]:
+        root = ET.fromstring(xml_text)
+        out: list[tuple[str, str, Optional[str]]] = []
+
+        # Standard RSS 2.0 <item>
+        items = root.findall(".//item")
+        if items:
+            for elem in items:
+                title = _clean_feed_text(elem.findtext("title") or "")
+                desc = _clean_feed_text(elem.findtext("description") or "")
+                pub_at = _parse_feed_timestamp(elem.findtext("pubDate"))
+                if title:
+                    out.append((title, desc, pub_at))
+            return out
+
+        # Atom <entry> (with or without namespace)
+        for elem in root.iter():
+            tag = elem.tag.split("}", 1)[-1].lower()
+            if tag != "entry":
+                continue
+            title = ""
+            desc = ""
+            pub_raw: Optional[str] = None
+            for child in elem:
+                ctag = child.tag.split("}", 1)[-1].lower()
+                text = child.text or ""
+                if ctag == "title" and not title:
+                    title = _clean_feed_text(text)
+                elif ctag in {"summary", "content"} and not desc:
+                    desc = _clean_feed_text(text)
+                elif ctag in {"published", "updated"} and not pub_raw:
+                    pub_raw = text
+            if title:
+                out.append((title, desc, _parse_feed_timestamp(pub_raw)))
+        return out
+
     async def fetch_rss_feeds(self, feed_urls: list[str], timeout: float = 4.0) -> list[NewsItem]:
         """Optional best-effort async RSS/Atom news fetcher (never fails offline)."""
         ingested: list[NewsItem] = []
-        async with httpx.AsyncClient(timeout=timeout) as client:
+        async with httpx.AsyncClient(
+            timeout=timeout,
+            follow_redirects=True,
+            headers={"User-Agent": "MeridianTrading/1.0"},
+        ) as client:
             for url in feed_urls:
                 try:
                     resp = await client.get(url)
                     if resp.status_code != 200:
                         continue
-                    root = ET.fromstring(resp.text)
-                    for elem in root.findall(".//item")[:5]:
-                        title = (elem.findtext("title") or "").strip()
-                        desc = (elem.findtext("description") or "").strip()
-                        if title:
-                            ingested.append(self.ingest_item(title, desc, source=url))
+                    for title, desc, pub_at in self._parse_xml_feed(resp.text)[:5]:
+                        ingested.append(self.ingest_item(title, desc, source=url, published_at=pub_at, dedupe=True))
                 except Exception:
                     continue
         return ingested
+
+    async def ingest_live_news(
+        self,
+        symbols: Optional[list[str]] = None,
+        adapters: Optional[Any] = None,
+        timeout: float = 5.0,
+    ) -> dict[str, Any]:
+        """Best-effort live news ingestion from Alpaca News API, Yahoo Finance RSS, and CoinDesk RSS."""
+        if symbols:
+            self.register_symbols(symbols)
+
+        req_syms = [
+            str(s).strip().upper()
+            for s in (symbols or list(SYMBOL_ALIASES.keys()))
+            if str(s).strip()
+        ]
+        known_ids: set[str] = {it.news_id for it in self.list_items(limit=200)}
+        ingested_count = 0
+        sources_used: list[str] = []
+
+        def _record(
+            headline: str,
+            body: str = "",
+            source: str = "live-news",
+            syms: Optional[list[str]] = None,
+            pub_at: Optional[str] = None,
+            nid: Optional[str] = None,
+        ) -> None:
+            nonlocal ingested_count
+            clean_h = _clean_feed_text(headline)
+            if not clean_h:
+                return
+            clean_b = _clean_feed_text(body)
+            item = self.ingest_item(
+                headline=clean_h,
+                body=clean_b,
+                source=source,
+                symbols=syms,
+                published_at=pub_at,
+                news_id=nid,
+                dedupe=True,
+            )
+            if item.news_id not in known_ids:
+                known_ids.add(item.news_id)
+                ingested_count += 1
+
+        async with httpx.AsyncClient(
+            timeout=timeout,
+            follow_redirects=True,
+            headers={"User-Agent": "MeridianTrading/1.0"},
+        ) as client:
+            # 1) Alpaca News API (if configured)
+            alpaca = None
+            if adapters is not None:
+                try:
+                    alpaca = adapters.get("alpaca")
+                except Exception:
+                    alpaca = None
+            if alpaca is not None and hasattr(alpaca, "is_configured") and alpaca.is_configured():
+                try:
+                    headers = (
+                        dict(alpaca._headers())
+                        if hasattr(alpaca, "_headers")
+                        else {
+                            "APCA-API-KEY-ID": getattr(alpaca, "api_key", ""),
+                            "APCA-API-SECRET-KEY": getattr(alpaca, "api_secret", ""),
+                        }
+                    )
+                    apca_syms = [
+                        s.replace("-USD", "USD")
+                        for s in req_syms
+                        if len(s) <= 10 and s not in {"ES", "NQ", "GC", "CL", "MES", "MNQ", "EUR-USD"}
+                    ][:10]
+                    params: dict[str, Any] = {"limit": 25, "sort": "desc"}
+                    if apca_syms:
+                        params["symbols"] = ",".join(apca_syms)
+                    resp = await client.get(
+                        "https://data.alpaca.markets/v1beta1/news",
+                        headers=headers,
+                        params=params,
+                    )
+                    if resp.status_code == 200:
+                        payload = resp.json()
+                        articles = payload.get("news", []) if isinstance(payload, dict) else []
+                        for art in articles:
+                            if not isinstance(art, dict):
+                                continue
+                            hl = str(art.get("headline") or "").strip()
+                            if not hl:
+                                continue
+                            body_txt = str(art.get("summary") or art.get("content") or "")
+                            art_src = str(art.get("source") or "alpaca").strip()
+                            raw_syms = art.get("symbols") or []
+                            norm_syms = [
+                                _normalize_feed_symbol(s)
+                                for s in raw_syms
+                                if _normalize_feed_symbol(s)
+                            ] or None
+                            art_id = art.get("id")
+                            nid = f"alpaca-{art_id}" if art_id is not None else None
+                            pub_at = _parse_feed_timestamp(art.get("created_at") or art.get("updated_at"))
+                            _record(
+                                headline=hl,
+                                body=body_txt,
+                                source=f"alpaca:{art_src}" if art_src != "alpaca" else "alpaca",
+                                syms=norm_syms,
+                                pub_at=pub_at,
+                                nid=nid,
+                            )
+                        sources_used.append("alpaca")
+                except Exception:
+                    pass
+
+            # 2) Yahoo Finance ticker RSS (top equity / crypto symbols)
+            yahoo_syms = [
+                s
+                for s in req_syms
+                if len(s) <= 10 and s not in {"ES", "NQ", "GC", "CL", "MES", "MNQ", "RTY", "YM", "EUR-USD"}
+            ][:8]
+            if not yahoo_syms:
+                yahoo_syms = ["SPY", "QQQ", "NVDA", "AAPL", "MSFT", "BTC-USD"]
+            yahoo_url = f"https://feeds.finance.yahoo.com/rss/2.0/headline?s={','.join(yahoo_syms)}&region=US&lang=en-US"
+            try:
+                resp = await client.get(yahoo_url)
+                if resp.status_code == 200 and resp.text:
+                    for title, desc, pub_at in self._parse_xml_feed(resp.text)[:20]:
+                        _record(
+                            headline=title,
+                            body=desc,
+                            source="yahoo-finance-rss",
+                            syms=None,
+                            pub_at=pub_at,
+                        )
+                    sources_used.append("yahoo_rss")
+            except Exception:
+                pass
+
+            # 3) CoinDesk RSS
+            coindesk_url = "https://www.coindesk.com/arc/outboundfeeds/rss/"
+            try:
+                resp = await client.get(coindesk_url)
+                if resp.status_code == 200 and resp.text:
+                    for title, desc, pub_at in self._parse_xml_feed(resp.text)[:15]:
+                        _record(
+                            headline=title,
+                            body=desc,
+                            source="coindesk-rss",
+                            syms=None,
+                            pub_at=pub_at,
+                        )
+                    sources_used.append("coindesk_rss")
+            except Exception:
+                pass
+
+        return {
+            "ingested": ingested_count,
+            "sources": sources_used,
+            "total_items": len(self.list_items(limit=200)),
+        }

@@ -180,6 +180,34 @@ export const SETTING_UI_MAP: Record<string, SettingUiMeta> = {
       { label: "Hermes CLI", value: "hermes" },
     ],
   },
+  MERIDIAN_WS_STREAMING: {
+    label: "WebSocket Real-Time Streaming",
+    workspace: "environment",
+    group: "engine",
+    control: "toggle",
+  },
+  MERIDIAN_MAX_QUOTE_AGE_SEC: {
+    label: "Max Quote Staleness",
+    workspace: "environment",
+    group: "engine",
+    control: "slider",
+    min: 10,
+    max: 600,
+    step: 5,
+    unit: "s",
+  },
+  MERIDIAN_SMART_LIMIT_EXEC: {
+    label: "Smart Limit Execution",
+    workspace: "environment",
+    group: "engine",
+    control: "toggle",
+  },
+  MERIDIAN_LIVE_NEWS_ENABLED: {
+    label: "Live News Feed Ingestion",
+    workspace: "environment",
+    group: "engine",
+    control: "toggle",
+  },
 
   // --- Autonomy & Reviews ---
   MERIDIAN_AUTONOMOUS: {
@@ -214,6 +242,18 @@ export const SETTING_UI_MAP: Record<string, SettingUiMeta> = {
   },
   MERIDIAN_REVIEW_AUTO_APPLY: {
     label: "Auto-Pause Weak Strategies",
+    workspace: "environment",
+    group: "autonomy",
+    control: "toggle",
+  },
+  MERIDIAN_SHADOW_TRACKING: {
+    label: "Shadow Trade Tracking",
+    workspace: "environment",
+    group: "autonomy",
+    control: "toggle",
+  },
+  MERIDIAN_AI_CATALYST_VETO: {
+    label: "AI Catalyst Entry Veto",
     workspace: "environment",
     group: "autonomy",
     control: "toggle",
@@ -347,6 +387,22 @@ export const SETTING_UI_MAP: Record<string, SettingUiMeta> = {
     unit: "$",
     unitPrefix: true,
   },
+  MERIDIAN_PYRAMIDING_ENABLED: {
+    label: "Winner Pyramiding Enabled",
+    workspace: "environment",
+    group: "stops",
+    control: "toggle",
+  },
+  MERIDIAN_MAX_PYRAMID_ADDS: {
+    label: "Max Pyramid Adds Per Position",
+    workspace: "environment",
+    group: "stops",
+    control: "slider",
+    min: 0,
+    max: 3,
+    step: 1,
+    unit: "adds",
+  },
 
   // --- Risk Guardrails & Compliance ---
   MERIDIAN_MAX_DAILY_DRAWDOWN_PCT: {
@@ -390,6 +446,52 @@ export const SETTING_UI_MAP: Record<string, SettingUiMeta> = {
     max: 8,
     step: 1,
     unit: "pos",
+  },
+  MERIDIAN_CORRELATION_GUARD: {
+    label: "Correlation Concentration Guard",
+    workspace: "environment",
+    group: "guardrails",
+    control: "toggle",
+  },
+  MERIDIAN_MAX_PAIRWISE_CORR: {
+    label: "Max Pairwise Return Correlation",
+    workspace: "environment",
+    group: "guardrails",
+    control: "slider",
+    min: 50,
+    max: 98,
+    step: 1,
+    displayScale: 100,
+    unit: "%",
+  },
+  MERIDIAN_MTF_ALIGNMENT: {
+    label: "Multi-Timeframe Alignment",
+    workspace: "environment",
+    group: "guardrails",
+    control: "toggle",
+  },
+  MERIDIAN_MTF_STRICT: {
+    label: "Strict MTF Trend Filter",
+    workspace: "environment",
+    group: "guardrails",
+    control: "toggle",
+  },
+  MERIDIAN_EQUITY_SESSION_GUARD: {
+    label: "Equity Session Timing Guard",
+    workspace: "environment",
+    group: "guardrails",
+    control: "toggle",
+  },
+  MERIDIAN_COST_EDGE_MAX_PCT: {
+    label: "Max Cost-to-Edge Ratio",
+    workspace: "environment",
+    group: "guardrails",
+    control: "slider",
+    min: 5,
+    max: 60,
+    step: 1,
+    displayScale: 100,
+    unit: "%",
   },
   MERIDIAN_MAX_SYMBOL_EXPOSURE_PCT: {
     label: "Max Single-Asset Size",

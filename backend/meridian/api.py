@@ -265,6 +265,15 @@ class NotificationRulePayload(BaseModel):
     cooldown_sec: Optional[float] = Field(default=None, ge=0.0, le=3600.0)
 
 
+class BlackoutWindowPayload(BaseModel):
+    title: str = Field(min_length=1, max_length=160)
+    scope: str = Field(default="all")  # all | equity | options | futures | crypto | forex
+    symbol: Optional[str] = None
+    start_at: str
+    end_at: str
+    reason: str = ""
+
+
 
 def _resolve_frontend_dist() -> Optional[Path]:
     candidates = [
@@ -1495,6 +1504,10 @@ def create_app(
         )
         return item.model_dump()
 
+    @app.post("/api/news/sync")
+    async def sync_live_news() -> dict[str, Any]:
+        return await engine.sentiment.ingest_live_news(engine.market_data.symbols(), adapters=engine.adapters)
+
     # --- Broker Adapters & TradingView Webhooks ---
 
     @app.get("/api/adapters")
@@ -1732,6 +1745,73 @@ def create_app(
             )
         except KeyError as exc:
             raise HTTPException(status_code=404, detail=str(exc))
+
+    @app.get("/api/autonomy/intelligence")
+    async def get_autonomy_intelligence() -> dict[str, Any]:
+        return await engine.intelligence_snapshot()
+
+    @app.get("/api/autonomy/shadow")
+    async def get_autonomy_shadow(
+        strategy_id: Optional[str] = Query(default=None),
+        limit: int = Query(default=120, ge=1, le=500),
+    ) -> dict[str, Any]:
+        sid = strategy_id.strip() if strategy_id and strategy_id.strip().lower() != "all" else None
+        summary = (
+            engine.shadow.recovery_summary(strategy_id=sid)
+            if sid is not None
+            else engine.shadow.recovery_summary()
+        )
+        trades = (
+            engine.db.list_shadow_trades(strategy_id=sid, limit=limit)
+            if sid is not None
+            else engine.db.list_shadow_trades(limit=limit)
+        )
+        return {"summary": summary, "trades": trades}
+
+    @app.get("/api/autonomy/blackouts")
+    async def list_autonomy_blackouts(
+        active_only: bool = Query(default=False),
+    ) -> dict[str, Any]:
+        windows = (
+            engine.db.list_blackout_windows(active_only=True)
+            if active_only
+            else engine.db.list_blackout_windows()
+        )
+        return {"windows": windows}
+
+    @app.post("/api/autonomy/blackouts")
+    async def create_autonomy_blackout(payload: BlackoutWindowPayload) -> dict[str, Any]:
+        title = payload.title.strip()
+        if not title:
+            raise HTTPException(status_code=400, detail="title cannot be empty")
+        scope = (payload.scope or "all").strip().lower()
+        if scope not in {"all", "equity", "options", "futures", "crypto", "forex"}:
+            raise HTTPException(
+                status_code=400,
+                detail=f"Invalid scope '{payload.scope}'. Must be one of: all, equity, options, futures, crypto, forex",
+            )
+        sym = payload.symbol.strip().upper() if payload.symbol and payload.symbol.strip() else None
+        start_at = payload.start_at.strip()
+        end_at = payload.end_at.strip()
+        if not start_at or not end_at:
+            raise HTTPException(status_code=400, detail="start_at and end_at must be non-empty")
+        return engine.db.save_blackout_window(
+            {
+                "title": title,
+                "scope": scope,
+                "symbol": sym,
+                "start_at": start_at,
+                "end_at": end_at,
+                "reason": payload.reason.strip(),
+            }
+        )
+
+    @app.delete("/api/autonomy/blackouts/{blackout_id}")
+    async def delete_autonomy_blackout(blackout_id: str) -> dict[str, Any]:
+        deleted = engine.db.delete_blackout_window(blackout_id)
+        if not deleted:
+            raise HTTPException(status_code=404, detail=f"Blackout window '{blackout_id}' not found")
+        return {"deleted": blackout_id}
 
     # --- Crash Recovery & Orphan Position Reconciliation ---
 
