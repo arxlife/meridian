@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from contextlib import asynccontextmanager
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Optional
 import uuid
@@ -33,13 +34,24 @@ from meridian.models import (
     OptionType,
     OrderRequest,
     OrderSide,
+    OrderStatus,
+    OrderType,
+    Position,
     WalkForwardRequest,
 )
+from meridian.options_service import fetch_live_option_chain, select_option_trade
 from meridian.quant.black_scholes import (
     aggregate_portfolio_greeks,
     generate_option_chain,
     implied_volatility,
     price_and_greeks,
+)
+from meridian.risk.asset_rules import (
+    get_futures_spec,
+    is_occ_option_symbol,
+    parse_occ_symbol,
+    round_price_for_asset,
+    validate_min_order_qty,
 )
 from meridian.strategies.builder import assist_strategy_design
 
@@ -199,6 +211,25 @@ class AccountProfilePayload(BaseModel):
     profile: str = "small_1k"
     reset_balance: bool = True
     clear_history: bool = True
+
+
+class OptionSelectPayload(BaseModel):
+    symbol: str = "SPY"
+    side: str = "buy"
+    dte_days: float = Field(default=30.0, gt=0.0, le=365.0)
+    expiry: Optional[str] = None
+
+
+class OptionOrderPayload(BaseModel):
+    symbol: str
+    side: str = "buy"
+    dte_days: float = Field(default=30.0, gt=0.0, le=365.0)
+    expiry: Optional[str] = None
+    structure: Optional[str] = None  # "single_leg" | "vertical_debit_spread"
+    occ_symbol: Optional[str] = None
+    short_occ_symbol: Optional[str] = None
+    qty: int = Field(default=1, ge=1)
+    limit_price: Optional[float] = None
 
 
 
@@ -605,6 +636,7 @@ def create_app(
             contract_multiplier=quote.contract_multiplier,
             asset_class=quote.asset_class,
             sentiment_score=sent,
+            symbol=sym,
         )
         return {
             "symbol": sym,
@@ -613,6 +645,9 @@ def create_app(
             "atr_qty": sizing.atr_qty,
             "kelly_qty": sizing.kelly_qty,
             "notional_cap_qty": sizing.notional_cap_qty,
+            "margin_cap_qty": sizing.margin_cap_qty,
+            "required_margin": sizing.required_margin,
+            "tick_size": sizing.tick_size,
             "final_qty": sizing.final_qty,
             "stop_loss": sizing.stop_loss,
             "take_profit": sizing.take_profit,
@@ -629,10 +664,11 @@ def create_app(
         account = engine.apply_drawdown_baseline(await adapter.get_account())
         positions = await adapter.get_positions()
         quote = engine.market_data.get_quote(sym)
-        ref_px = quote.last if quote else 100.0
+        is_occ = is_occ_option_symbol(sym)
+        asset_class = req.asset_class or (AssetClass.OPTIONS if is_occ else engine.market_data.get_asset_class(sym))
+        mult = 100.0 if (asset_class == AssetClass.OPTIONS or is_occ) else engine.market_data.get_contract_multiplier(sym)
+        ref_px = quote.last if quote else (float(req.limit_price) if req.limit_price else (engine.adapters.paper._mark_price(sym) if is_occ else 100.0))
         cur_atr = quote.atr if quote else ref_px * 0.015
-        asset_class = req.asset_class or engine.market_data.get_asset_class(sym)
-        mult = engine.market_data.get_contract_multiplier(sym)
         sent = engine.sentiment.get_symbol_sentiment(sym)
 
         if req.auto_size or req.qty is None or req.qty <= 0:
@@ -644,6 +680,7 @@ def create_app(
                 contract_multiplier=mult,
                 asset_class=asset_class,
                 sentiment_score=sent,
+                symbol=sym,
             )
             req.qty = sizing.final_qty
             if req.stop_loss is None:
@@ -651,7 +688,42 @@ def create_app(
             if req.take_profit is None:
                 req.take_profit = sizing.take_profit
 
+        qty_ok, qty_msg = validate_min_order_qty(sym, asset_class, float(req.qty))
+        if not qty_ok:
+            raise HTTPException(status_code=400, detail=qty_msg)
+
+        if req.limit_price is not None:
+            req.limit_price = round_price_for_asset(sym, asset_class, req.limit_price)
+        if req.stop_price is not None:
+            req.stop_price = round_price_for_asset(sym, asset_class, req.stop_price)
+        if req.stop_loss is not None:
+            req.stop_loss = round_price_for_asset(sym, asset_class, req.stop_loss)
+        if req.take_profit is not None:
+            req.take_profit = round_price_for_asset(sym, asset_class, req.take_profit)
+
         notional = float(req.qty) * ref_px * mult
+        comp = engine.compliance.check_order_compliance(
+            symbol=sym,
+            asset_class=asset_class,
+            side=req.side,
+            order_notional=notional,
+            account=account,
+            positions=positions,
+            broker_id=adapter.adapter_id,
+        )
+        if not comp.allowed:
+            raise HTTPException(status_code=400, detail=comp.reason)
+
+        req_margin = None
+        if asset_class == AssetClass.FUTURES:
+            fspec = get_futures_spec(sym)
+            per_ct = (
+                (fspec.intraday_margin if engine.settings.futures_intraday_only_under_overnight else fspec.overnight_margin)
+                if fspec
+                else 250.0
+            )
+            req_margin = float(req.qty) * per_ct
+
         check = engine.risk.check_pre_trade_risk(
             account=account,
             positions=positions,
@@ -660,11 +732,81 @@ def create_app(
             symbol=sym,
             kill_switch_active=engine.kill_switch_active,
             sentiment_score=sent,
+            asset_class=asset_class,
+            required_margin=req_margin,
         )
         if not check.allowed:
             raise HTTPException(status_code=400, detail=check.reason)
 
+        existing = next((p for p in positions if p.symbol.upper() == sym), None)
+        is_opening_or_same = existing is None or (
+            (existing.side == "long" and req.side == OrderSide.BUY)
+            or (existing.side == "short" and req.side == OrderSide.SELL)
+        )
+        trade_id = req.trade_id or (existing.trade_id if existing else None) or f"tr-{uuid.uuid4().hex[:12]}"
+        req.trade_id = trade_id
+        req.asset_class = asset_class
+
         order = await adapter.place_order(req)
+        if adapter.adapter_id != "paper" and is_opening_or_same and existing is None:
+            stop_oid = None
+            if req.stop_loss is not None:
+                try:
+                    stop_oid = await adapter.sync_stop_order(
+                        sym,
+                        "long" if req.side == OrderSide.BUY else "short",
+                        float(req.qty),
+                        req.stop_loss,
+                        asset_class=asset_class,
+                    )
+                except Exception:
+                    stop_oid = None
+            now_iso = datetime.now(timezone.utc).isoformat()
+            engine.db.save_position(
+                Position(
+                    symbol=sym,
+                    asset_class=asset_class,
+                    broker=adapter.adapter_id,
+                    qty=float(req.qty),
+                    side="long" if req.side == OrderSide.BUY else "short",
+                    avg_entry_price=order.avg_fill_price or ref_px,
+                    market_price=ref_px,
+                    contract_multiplier=mult,
+                    stop_loss=req.stop_loss,
+                    take_profit=req.take_profit,
+                    initial_risk_per_unit=abs(ref_px - req.stop_loss) if req.stop_loss else None,
+                    high_water_mark=ref_px,
+                    low_water_mark=ref_px,
+                    stop_mode="initial",
+                    strategy_id=req.strategy_id or "manual",
+                    trade_id=trade_id,
+                    broker_stop_order_id=stop_oid,
+                    opened_at=now_iso,
+                    updated_at=now_iso,
+                )
+            )
+
+        if is_opening_or_same:
+            fill_px = order.avg_fill_price or ref_px
+            engine._record_trade_event_safe(
+                trade_id=trade_id,
+                symbol=sym,
+                asset_class=asset_class.value,
+                broker=adapter.adapter_id,
+                strategy_id=req.strategy_id or "manual",
+                event_type="order_filled" if order.status == OrderStatus.FILLED else "order_submitted",
+                title=f"Manual {req.side.value.upper()} {req.qty} {sym} ({order.status.value})",
+                detail=f"{req.order_type.value.upper()} order @ {fill_px:.4f} (SL {req.stop_loss}, TP {req.take_profit})",
+                price=fill_px,
+                qty=float(req.qty),
+                stop_loss=req.stop_loss,
+                take_profit=req.take_profit,
+                stop_mode="initial" if req.stop_loss else None,
+                r_multiple=0.0,
+                order_id=order.order_id,
+                signal_id=req.signal_id,
+            )
+
         return order.model_dump()
 
     @app.delete("/api/orders/{order_id}")
@@ -678,10 +820,29 @@ def create_app(
 
     @app.post("/api/positions/{symbol}/close")
     async def close_position(symbol: str, broker: Optional[str] = None) -> dict[str, Any]:
+        sym = symbol.upper()
         adapter = engine.adapters.get(broker)
-        order = await adapter.close_position(symbol.upper(), reason="api_manual_close")
+        positions = await adapter.get_positions()
+        existing = next((p for p in positions if p.symbol.upper() == sym), None)
+        order = await adapter.close_position(sym, reason="api_manual_close")
         if order is None:
-            raise HTTPException(status_code=404, detail=f"No open position for {symbol.upper()}")
+            raise HTTPException(status_code=404, detail=f"No open position for {sym}")
+        if adapter.adapter_id != "paper" and existing is not None:
+            engine.db.delete_position(sym, adapter.adapter_id)
+            if existing.trade_id:
+                engine._record_trade_event_safe(
+                    trade_id=existing.trade_id,
+                    symbol=sym,
+                    asset_class=existing.asset_class.value,
+                    broker=adapter.adapter_id,
+                    strategy_id=existing.strategy_id,
+                    event_type="position_closed",
+                    title="Manual Position Close",
+                    detail=f"Closed {existing.qty} {sym} via API",
+                    price=existing.market_price,
+                    qty=existing.qty,
+                    order_id=order.order_id,
+                )
         return order.model_dump()
 
     # --- Strategies & Walk-Forward Lab ---
@@ -939,22 +1100,311 @@ def create_app(
 
     @app.get("/api/options/portfolio-greeks")
     async def current_portfolio_greeks() -> dict[str, Any]:
-        # Sample synthetic book or active option positions
         positions = await engine.adapters.get().get_positions()
-        opt_pos = [
-            {
-                "spot": p.market_price,
-                "strike": round(p.market_price, 0),
-                "dte_days": 30.0,
-                "volatility": 0.25,
-                "qty": p.qty if p.side == "long" else -p.qty,
-                "contract_multiplier": p.contract_multiplier,
-                "option_type": OptionType.CALL,
-            }
-            for p in positions
-            if p.asset_class.value == "options"
-        ]
+        opt_pos = []
+        for p in positions:
+            if p.asset_class.value != "options":
+                continue
+            occ = parse_occ_symbol(p.symbol)
+            if occ:
+                und_q = engine.market_data.get_quote(occ["underlying"])
+                spec = engine.market_data.get_spec(occ["underlying"])
+                opt_pos.append(
+                    {
+                        "spot": und_q.last if und_q else 100.0,
+                        "strike": occ["strike"],
+                        "dte_days": max(0.5, occ["dte_days"]),
+                        "volatility": spec.annual_vol if spec else 0.25,
+                        "qty": p.qty if p.side == "long" else -p.qty,
+                        "contract_multiplier": p.contract_multiplier or 100.0,
+                        "option_type": OptionType(occ["option_type"]),
+                    }
+                )
+            else:
+                opt_pos.append(
+                    {
+                        "spot": p.market_price,
+                        "strike": round(p.market_price, 0),
+                        "dte_days": 30.0,
+                        "volatility": 0.25,
+                        "qty": p.qty if p.side == "long" else -p.qty,
+                        "contract_multiplier": p.contract_multiplier,
+                        "option_type": OptionType.CALL,
+                    }
+                )
         return aggregate_portfolio_greeks(opt_pos)
+
+    @app.get("/api/options/live-chain/{symbol}")
+    async def options_live_chain(
+        symbol: str,
+        dte_days: float = Query(default=30.0, gt=0.0, le=365.0),
+        expiry: Optional[str] = Query(default=None),
+    ) -> dict[str, Any]:
+        sym = symbol.upper()
+        if engine.market_data.get_quote(sym) is None:
+            raise HTTPException(status_code=404, detail=f"Symbol '{sym}' not found")
+        return await fetch_live_option_chain(
+            sym,
+            engine.market_data,
+            dte_days=dte_days,
+            expiry=expiry,
+            adapters=engine.adapters,
+        )
+
+    @app.post("/api/options/select-contract")
+    async def options_select_contract(payload: OptionSelectPayload) -> dict[str, Any]:
+        sym = payload.symbol.upper()
+        if engine.market_data.get_quote(sym) is None:
+            raise HTTPException(status_code=404, detail=f"Symbol '{sym}' not found")
+        adapter = engine.adapters.get()
+        account = engine.apply_drawdown_baseline(await adapter.get_account())
+        chain_data = await fetch_live_option_chain(
+            sym,
+            engine.market_data,
+            dte_days=payload.dte_days,
+            expiry=payload.expiry,
+            adapters=engine.adapters,
+        )
+        sel = select_option_trade(
+            symbol=sym,
+            side=payload.side,
+            equity=account.equity,
+            risk_dollars=account.equity * engine.settings.risk_per_trade_pct,
+            chain_data=chain_data,
+            settings=engine.settings,
+        )
+        return {"chain_source": chain_data["source"], "is_live": chain_data["is_live"], **sel}
+
+    @app.post("/api/options/order")
+    async def place_options_order(payload: OptionOrderPayload) -> dict[str, Any]:
+        sym = payload.symbol.upper()
+        adapter = engine.adapters.get()
+        account = engine.apply_drawdown_baseline(await adapter.get_account())
+        positions = await adapter.get_positions()
+        chain_data = await fetch_live_option_chain(
+            sym,
+            engine.market_data,
+            dte_days=payload.dte_days,
+            expiry=payload.expiry,
+            adapters=engine.adapters,
+        )
+        sel: Optional[dict[str, Any]] = None
+        if payload.occ_symbol and payload.short_occ_symbol:
+            mid = float(payload.limit_price or 1.50)
+            sel = {
+                "selected": True,
+                "structure": "vertical_debit_spread",
+                "occ_symbol": payload.occ_symbol.upper(),
+                "limit_price": mid,
+                "stop_loss": round(max(0.05, mid * 0.55), 2),
+                "take_profit": round(mid * 1.75, 2),
+                "legs": [
+                    {"occ_symbol": payload.occ_symbol.upper(), "side": "buy", "qty": payload.qty, "limit_price": mid},
+                    {"occ_symbol": payload.short_occ_symbol.upper(), "side": "sell", "qty": payload.qty, "limit_price": 0.50},
+                ],
+                "reason": f"Manual vertical spread {payload.occ_symbol}/{payload.short_occ_symbol}",
+            }
+        elif payload.occ_symbol:
+            all_rows = list(chain_data.get("calls", [])) + list(chain_data.get("puts", []))
+            match = next((r for r in all_rows if r["occ_symbol"] == payload.occ_symbol.upper()), None)
+            mid = float(payload.limit_price or (match["mid"] if match else 1.50))
+            sel = {
+                "selected": True,
+                "structure": "single_leg",
+                "occ_symbol": payload.occ_symbol.upper(),
+                "limit_price": mid,
+                "stop_loss": round(max(0.05, mid * 0.62), 2),
+                "take_profit": round(mid * 1.65, 2),
+                "iv": match["iv"] if match else chain_data.get("atm_iv", 0.25),
+                "reason": f"Manual OCC contract {payload.occ_symbol.upper()} @ ${mid:.2f}",
+            }
+        else:
+            sel = select_option_trade(
+                symbol=sym,
+                side=payload.side,
+                equity=account.equity,
+                risk_dollars=account.equity * engine.settings.risk_per_trade_pct,
+                chain_data=chain_data,
+                settings=engine.settings,
+            )
+
+        if not sel or not sel.get("selected"):
+            raise HTTPException(status_code=400, detail=(sel or {}).get("reason", "No qualifying option contract found"))
+
+        limit_px = float(payload.limit_price or sel["limit_price"])
+        notional = limit_px * 100.0 * payload.qty
+        comp = engine.compliance.check_order_compliance(
+            symbol=sel["occ_symbol"],
+            asset_class=AssetClass.OPTIONS,
+            side=OrderSide.BUY,
+            order_notional=notional,
+            account=account,
+            positions=positions,
+            broker_id=adapter.adapter_id,
+        )
+        if not comp.allowed:
+            raise HTTPException(status_code=400, detail=comp.reason)
+
+        check = engine.risk.check_pre_trade_risk(
+            account=account,
+            positions=positions,
+            order_notional=notional,
+            side=OrderSide.BUY,
+            symbol=sel["occ_symbol"],
+            kill_switch_active=engine.kill_switch_active,
+            asset_class=AssetClass.OPTIONS,
+        )
+        if not check.allowed:
+            raise HTTPException(status_code=400, detail=check.reason)
+
+        trade_id = f"tr-{uuid.uuid4().hex[:12]}"
+        if sel["structure"] == "vertical_debit_spread":
+            leg_reqs = [
+                OrderRequest(
+                    symbol=leg["occ_symbol"],
+                    side=OrderSide(leg["side"]),
+                    qty=float(payload.qty),
+                    order_type=OrderType.LIMIT,
+                    limit_price=float(leg["limit_price"]),
+                    asset_class=AssetClass.OPTIONS,
+                    broker=adapter.adapter_id,
+                    strategy_id="options_vol_surface",
+                    trade_id=trade_id,
+                    stop_loss=sel["stop_loss"] if leg["side"] == "buy" else None,
+                    take_profit=sel["take_profit"] if leg["side"] == "buy" else None,
+                    meta={"reason": sel["reason"], "structure": "vertical_debit_spread", "iv": chain_data.get("atm_iv")},
+                )
+                for leg in sel["legs"]
+            ]
+            orders = await adapter.place_multi_leg_order(leg_reqs, limit_price=limit_px, meta={"trade_id": trade_id})
+        else:
+            orders = [
+                await adapter.place_order(
+                    OrderRequest(
+                        symbol=sel["occ_symbol"],
+                        side=OrderSide.BUY,
+                        qty=float(payload.qty),
+                        order_type=OrderType.LIMIT,
+                        limit_price=limit_px,
+                        asset_class=AssetClass.OPTIONS,
+                        broker=adapter.adapter_id,
+                        strategy_id="options_vol_surface",
+                        trade_id=trade_id,
+                        stop_loss=sel["stop_loss"],
+                        take_profit=sel["take_profit"],
+                        meta={"reason": sel["reason"], "iv": sel.get("iv")},
+                    )
+                )
+            ]
+
+        engine._record_trade_event_safe(
+            trade_id=trade_id,
+            symbol=sel["occ_symbol"],
+            asset_class="options",
+            broker=adapter.adapter_id,
+            strategy_id="options_vol_surface",
+            event_type="order_filled" if orders[0].status == OrderStatus.FILLED else "order_submitted",
+            title=f"Options Order ({sel['structure']})",
+            detail=sel["reason"],
+            price=limit_px,
+            qty=float(payload.qty),
+            stop_loss=sel["stop_loss"],
+            take_profit=sel["take_profit"],
+            stop_mode="initial",
+            order_id=orders[0].order_id,
+        )
+        return {
+            "trade_id": trade_id,
+            "structure": sel["structure"],
+            "selection": sel,
+            "orders": [o.model_dump() for o in orders],
+        }
+
+    # --- Compliance, Multi-Asset Readiness, Real-Time Signaling & Trade Timelines ---
+
+    @app.get("/api/compliance/readiness")
+    async def get_compliance_readiness() -> dict[str, Any]:
+        adapter = engine.adapters.get()
+        try:
+            acct = engine.apply_drawdown_baseline(await adapter.get_account())
+            pos = await adapter.get_positions()
+        except Exception:
+            acct = engine.apply_drawdown_baseline(await engine.adapters.paper.get_account())
+            pos = await engine.adapters.paper.get_positions()
+        return engine.compliance.readiness_snapshot(
+            account=acct,
+            positions=pos,
+            active_broker=adapter.adapter_id,
+            market_data_mode=engine.settings.market_data_mode,
+        )
+
+    @app.get("/api/signals")
+    async def get_signals_feed(
+        symbol: Optional[str] = None,
+        strategy_id: Optional[str] = None,
+        asset_class: Optional[str] = None,
+        status: Optional[str] = None,
+        action: Optional[str] = None,
+        executed: Optional[bool] = None,
+        search: Optional[str] = None,
+        limit: int = Query(default=120, ge=1, le=500),
+    ) -> dict[str, Any]:
+        rows = engine.db.query_signals(
+            strategy_id=strategy_id,
+            symbol=symbol,
+            status=status,
+            asset_class=asset_class,
+            limit=limit,
+        )
+        if action:
+            act_l = action.strip().lower()
+            rows = [r for r in rows if r.action.value == act_l]
+        if executed is not None:
+            rows = [r for r in rows if bool(r.executed) == executed]
+        if search and search.strip():
+            q = search.strip().upper()
+            rows = [
+                r
+                for r in rows
+                if q in r.symbol.upper()
+                or q in r.strategy_id.upper()
+                or q in (r.decision_reason or "").upper()
+                or q in r.reason.upper()
+            ]
+        return {
+            "signals": [r.model_dump() for r in rows],
+            "stats": engine.db.signal_stats(limit=500),
+        }
+
+    @app.get("/api/signals/stats")
+    async def get_signal_stats() -> dict[str, Any]:
+        return engine.db.signal_stats(limit=500)
+
+    @app.post("/api/signals/scan")
+    async def scan_signals_now() -> dict[str, Any]:
+        return await engine.scan_signals_now()
+
+    @app.get("/api/trades/timelines")
+    async def get_trade_timelines(
+        asset_class: Optional[str] = None,
+        status: Optional[str] = None,
+        search: Optional[str] = None,
+        limit: int = Query(default=100, ge=1, le=500),
+    ) -> dict[str, Any]:
+        trades = engine.db.list_trade_timelines(
+            limit=limit,
+            asset_class=asset_class,
+            status=status,
+            search=search,
+        )
+        return {"trades": trades}
+
+    @app.get("/api/trades/{trade_id}/timeline")
+    async def get_trade_timeline_detail(trade_id: str) -> dict[str, Any]:
+        detail = await engine.get_trade_timeline(trade_id)
+        if detail is None:
+            raise HTTPException(status_code=404, detail=f"Trade timeline '{trade_id}' not found")
+        return detail
 
     # --- News & Sentiment ---
 

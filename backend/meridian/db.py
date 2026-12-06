@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import sqlite3
 import threading
+import uuid
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Optional
@@ -21,6 +22,7 @@ from meridian.models import (
     OrderType,
     Position,
     StrategySignal,
+    TradeEvent,
 )
 
 
@@ -348,6 +350,30 @@ class Database:
                 applied_at TEXT
             );
             CREATE INDEX IF NOT EXISTS idx_session_reviews_created ON session_reviews(created_at DESC);
+            CREATE TABLE IF NOT EXISTS trade_events (
+                event_id TEXT PRIMARY KEY,
+                trade_id TEXT NOT NULL,
+                symbol TEXT NOT NULL,
+                asset_class TEXT NOT NULL DEFAULT 'equity',
+                broker TEXT NOT NULL DEFAULT 'paper',
+                strategy_id TEXT,
+                event_type TEXT NOT NULL,
+                title TEXT NOT NULL,
+                detail TEXT NOT NULL DEFAULT '',
+                price REAL,
+                qty REAL,
+                stop_loss REAL,
+                take_profit REAL,
+                stop_mode TEXT,
+                r_multiple REAL,
+                pnl REAL,
+                order_id TEXT,
+                signal_id TEXT,
+                metadata_json TEXT NOT NULL DEFAULT '{}',
+                timestamp TEXT NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_trade_events_trade ON trade_events(trade_id, timestamp ASC);
+            CREATE INDEX IF NOT EXISTS idx_trade_events_ts ON trade_events(timestamp DESC);
             """
         )
         for stmt in (
@@ -358,6 +384,26 @@ class Database:
             "ALTER TABLE positions ADD COLUMN take_profit_1 REAL",
             "ALTER TABLE positions ADD COLUMN bars_held INTEGER NOT NULL DEFAULT 0",
             "ALTER TABLE positions ADD COLUMN stop_mode TEXT NOT NULL DEFAULT 'initial'",
+            "ALTER TABLE positions ADD COLUMN trade_id TEXT",
+            "ALTER TABLE positions ADD COLUMN broker_stop_order_id TEXT",
+            "ALTER TABLE orders ADD COLUMN trade_id TEXT",
+            "ALTER TABLE orders ADD COLUMN signal_id TEXT",
+            "ALTER TABLE signals ADD COLUMN asset_class TEXT NOT NULL DEFAULT 'equity'",
+            "ALTER TABLE signals ADD COLUMN status TEXT NOT NULL DEFAULT 'evaluated'",
+            "ALTER TABLE signals ADD COLUMN executed INTEGER NOT NULL DEFAULT 0",
+            "ALTER TABLE signals ADD COLUMN executed_at TEXT",
+            "ALTER TABLE signals ADD COLUMN execution_order_id TEXT",
+            "ALTER TABLE signals ADD COLUMN trade_id TEXT",
+            "ALTER TABLE signals ADD COLUMN decision_reason TEXT",
+            "ALTER TABLE signals ADD COLUMN decision_gates_json TEXT NOT NULL DEFAULT '[]'",
+            "ALTER TABLE signals ADD COLUMN effective_confidence REAL",
+            "ALTER TABLE signals ADD COLUMN regime TEXT",
+            "ALTER TABLE signals ADD COLUMN confluence_votes INTEGER NOT NULL DEFAULT 1",
+            "ALTER TABLE signals ADD COLUMN broker TEXT",
+            "ALTER TABLE signals ADD COLUMN mode TEXT",
+            "ALTER TABLE trade_journal ADD COLUMN parent_trade_id TEXT",
+            "ALTER TABLE trade_journal ADD COLUMN signal_id TEXT",
+            "CREATE INDEX IF NOT EXISTS idx_signals_trade ON signals(trade_id)",
         ):
             try:
                 self._conn.execute(stmt)
@@ -404,13 +450,15 @@ class Database:
                 INSERT INTO orders (
                     order_id, client_order_id, broker, symbol, asset_class, side,
                     order_type, qty, filled_qty, limit_price, stop_price,
-                    avg_fill_price, status, strategy_id, stop_loss, take_profit,
-                    reason, created_at, updated_at, meta_json
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    avg_fill_price, status, strategy_id, trade_id, signal_id,
+                    stop_loss, take_profit, reason, created_at, updated_at, meta_json
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(order_id) DO UPDATE SET
                     filled_qty = excluded.filled_qty,
                     avg_fill_price = excluded.avg_fill_price,
                     status = excluded.status,
+                    trade_id = COALESCE(excluded.trade_id, orders.trade_id),
+                    signal_id = COALESCE(excluded.signal_id, orders.signal_id),
                     reason = excluded.reason,
                     updated_at = excluded.updated_at,
                     meta_json = excluded.meta_json
@@ -430,6 +478,8 @@ class Database:
                     order.avg_fill_price,
                     order.status.value,
                     order.strategy_id,
+                    order.trade_id,
+                    order.signal_id,
                     order.stop_loss,
                     order.take_profit,
                     order.reason,
@@ -441,6 +491,7 @@ class Database:
             self._conn.commit()
 
     def _row_to_order(self, row: sqlite3.Row) -> Order:
+        keys = row.keys()
         return Order(
             order_id=row["order_id"],
             client_order_id=row["client_order_id"],
@@ -456,6 +507,8 @@ class Database:
             avg_fill_price=row["avg_fill_price"],
             status=OrderStatus(row["status"]),
             strategy_id=row["strategy_id"],
+            trade_id=row["trade_id"] if "trade_id" in keys else None,
+            signal_id=row["signal_id"] if "signal_id" in keys else None,
             stop_loss=row["stop_loss"],
             take_profit=row["take_profit"],
             reason=row["reason"],
@@ -566,8 +619,9 @@ class Database:
                     market_price, contract_multiplier, unrealized_pnl, realized_pnl,
                     stop_loss, take_profit, take_profit_1, partial_tp_taken, bars_held,
                     initial_risk_per_unit, trailing_atr, high_water_mark, low_water_mark,
-                    breakeven_activated, stop_mode, strategy_id, opened_at, updated_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    breakeven_activated, stop_mode, strategy_id, trade_id, broker_stop_order_id,
+                    opened_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(symbol, broker) DO UPDATE SET
                     qty = excluded.qty,
                     side = excluded.side,
@@ -588,6 +642,8 @@ class Database:
                     breakeven_activated = excluded.breakeven_activated,
                     stop_mode = excluded.stop_mode,
                     strategy_id = excluded.strategy_id,
+                    trade_id = COALESCE(excluded.trade_id, positions.trade_id),
+                    broker_stop_order_id = excluded.broker_stop_order_id,
                     updated_at = excluded.updated_at
                 """,
                 (
@@ -613,6 +669,8 @@ class Database:
                     1 if pos.breakeven_activated else 0,
                     pos.stop_mode or "initial",
                     pos.strategy_id,
+                    pos.trade_id,
+                    pos.broker_stop_order_id,
                     pos.opened_at,
                     pos.updated_at,
                 ),
@@ -665,6 +723,8 @@ class Database:
                         breakeven_activated=bool(r["breakeven_activated"]),
                         stop_mode=str(r["stop_mode"] or "initial") if "stop_mode" in keys else "initial",
                         strategy_id=r["strategy_id"],
+                        trade_id=r["trade_id"] if "trade_id" in keys else None,
+                        broker_stop_order_id=r["broker_stop_order_id"] if "broker_stop_order_id" in keys else None,
                         opened_at=r["opened_at"],
                         updated_at=r["updated_at"],
                     )
@@ -702,7 +762,41 @@ class Database:
             ).fetchall()
             return [dict(r) for r in reversed(rows)]
 
-    # --- Signals ---
+    # --- Signals & Audit Trail ---
+
+    def _row_to_signal(self, r: sqlite3.Row) -> StrategySignal:
+        keys = r.keys()
+        gates_raw = r["decision_gates_json"] if "decision_gates_json" in keys else "[]"
+        try:
+            gates = json.loads(gates_raw or "[]")
+        except Exception:
+            gates = []
+        return StrategySignal(
+            signal_id=r["signal_id"],
+            strategy_id=r["strategy_id"],
+            symbol=r["symbol"],
+            action=r["action"],
+            confidence=r["confidence"],
+            price=r["price"],
+            stop_loss=r["stop_loss"],
+            take_profit=r["take_profit"],
+            reason=r["reason"],
+            metadata=json.loads(r["metadata_json"]),
+            timestamp=r["timestamp"],
+            asset_class=str(r["asset_class"] or "equity") if "asset_class" in keys else "equity",
+            status=str(r["status"] or "evaluated") if "status" in keys else "evaluated",
+            executed=bool(r["executed"]) if "executed" in keys else False,
+            executed_at=r["executed_at"] if "executed_at" in keys else None,
+            execution_order_id=r["execution_order_id"] if "execution_order_id" in keys else None,
+            trade_id=r["trade_id"] if "trade_id" in keys else None,
+            decision_reason=r["decision_reason"] if "decision_reason" in keys else None,
+            decision_gates=gates,
+            effective_confidence=r["effective_confidence"] if "effective_confidence" in keys else None,
+            regime=r["regime"] if "regime" in keys else None,
+            confluence_votes=int(r["confluence_votes"] or 1) if "confluence_votes" in keys else 1,
+            broker=r["broker"] if "broker" in keys else None,
+            mode=r["mode"] if "mode" in keys else None,
+        )
 
     def save_signal(self, signal: StrategySignal) -> None:
         with self._lock:
@@ -710,8 +804,11 @@ class Database:
                 """
                 INSERT OR REPLACE INTO signals (
                     signal_id, strategy_id, symbol, action, confidence, price,
-                    stop_loss, take_profit, reason, metadata_json, timestamp
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    stop_loss, take_profit, reason, metadata_json, timestamp,
+                    asset_class, status, executed, executed_at, execution_order_id,
+                    trade_id, decision_reason, decision_gates_json, effective_confidence,
+                    regime, confluence_votes, broker, mode
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     signal.signal_id,
@@ -725,38 +822,252 @@ class Database:
                     signal.reason,
                     json.dumps(signal.metadata),
                     signal.timestamp,
+                    signal.asset_class or "equity",
+                    signal.status or "evaluated",
+                    1 if signal.executed else 0,
+                    signal.executed_at,
+                    signal.execution_order_id,
+                    signal.trade_id,
+                    signal.decision_reason,
+                    json.dumps(signal.decision_gates or []),
+                    signal.effective_confidence,
+                    signal.regime,
+                    int(signal.confluence_votes or 1),
+                    signal.broker,
+                    signal.mode,
+                ),
+            )
+            self._conn.commit()
+
+    def update_signal_outcome(
+        self,
+        signal_id: str,
+        status: str,
+        executed: bool = False,
+        executed_at: Optional[str] = None,
+        execution_order_id: Optional[str] = None,
+        trade_id: Optional[str] = None,
+        decision_reason: Optional[str] = None,
+        decision_gates: Optional[list[dict[str, Any]]] = None,
+    ) -> None:
+        with self._lock:
+            self._conn.execute(
+                """
+                UPDATE signals
+                SET status = ?,
+                    executed = ?,
+                    executed_at = COALESCE(?, executed_at),
+                    execution_order_id = COALESCE(?, execution_order_id),
+                    trade_id = COALESCE(?, trade_id),
+                    decision_reason = COALESCE(?, decision_reason),
+                    decision_gates_json = COALESCE(?, decision_gates_json)
+                WHERE signal_id = ?
+                """,
+                (
+                    status,
+                    1 if executed else 0,
+                    executed_at,
+                    execution_order_id,
+                    trade_id,
+                    decision_reason,
+                    json.dumps(decision_gates) if decision_gates is not None else None,
+                    signal_id,
                 ),
             )
             self._conn.commit()
 
     def list_signals(self, strategy_id: Optional[str] = None, limit: int = 100) -> list[StrategySignal]:
-        with self._lock:
-            if strategy_id:
-                rows = self._conn.execute(
-                    "SELECT * FROM signals WHERE strategy_id = ? ORDER BY timestamp DESC LIMIT ?",
-                    (strategy_id, limit),
-                ).fetchall()
+        return self.query_signals(strategy_id=strategy_id, limit=limit)
+
+    def query_signals(
+        self,
+        strategy_id: Optional[str] = None,
+        symbol: Optional[str] = None,
+        status: Optional[str] = None,
+        asset_class: Optional[str] = None,
+        limit: int = 100,
+    ) -> list[StrategySignal]:
+        clauses: list[str] = []
+        params: list[Any] = []
+        if strategy_id:
+            clauses.append("strategy_id = ?")
+            params.append(strategy_id)
+        if symbol:
+            clauses.append("symbol = ?")
+            params.append(symbol.upper())
+        if status:
+            if status == "executed":
+                clauses.append("executed = 1")
+            elif status == "unexecuted":
+                clauses.append("executed = 0")
             else:
-                rows = self._conn.execute(
-                    "SELECT * FROM signals ORDER BY timestamp DESC LIMIT ?",
-                    (limit,),
-                ).fetchall()
+                clauses.append("status = ?")
+                params.append(status)
+        if asset_class:
+            clauses.append("asset_class = ?")
+            params.append(asset_class.lower())
+        where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+        params.append(limit)
+        with self._lock:
+            rows = self._conn.execute(
+                f"SELECT * FROM signals {where} ORDER BY timestamp DESC LIMIT ?",
+                params,
+            ).fetchall()
+            return [self._row_to_signal(r) for r in rows]
+
+    def signal_stats(self, limit: int = 500) -> dict[str, Any]:
+        sigs = self.query_signals(limit=limit)
+        total = len(sigs)
+        executed = sum(1 for s in sigs if s.executed or s.status == "executed")
+        blocked = sum(1 for s in sigs if s.status == "blocked")
+        skipped = sum(1 for s in sigs if s.status == "skipped")
+        flipped = sum(1 for s in sigs if s.status == "flipped_exit")
+        sim_ready = sum(1 for s in sigs if s.status == "simulated_ready")
+        blocker_counts: dict[str, int] = {}
+        for s in sigs:
+            if not s.executed and s.decision_gates:
+                failed = [g.get("gate", "other") for g in s.decision_gates if not g.get("passed", True)]
+                for gate_name in failed[:1]:
+                    blocker_counts[gate_name] = blocker_counts.get(gate_name, 0) + 1
+            elif not s.executed and s.decision_reason:
+                key = s.decision_reason.split(":")[0][:36]
+                blocker_counts[key] = blocker_counts.get(key, 0) + 1
+        top_blockers = sorted(
+            [{"gate": k, "count": v} for k, v in blocker_counts.items()],
+            key=lambda x: x["count"],
+            reverse=True,
+        )[:6]
+        return {
+            "total": total,
+            "executed": executed,
+            "blocked": blocked,
+            "skipped": skipped,
+            "flipped_exit": flipped,
+            "simulated_ready": sim_ready,
+            "execution_rate_pct": round((executed / total) * 100.0, 1) if total > 0 else 0.0,
+            "top_blockers": top_blockers,
+        }
+
+    # --- Trade Lifecycle Event Timeline ---
+
+    def record_trade_event(
+        self,
+        trade_id: str,
+        symbol: str,
+        event_type: str,
+        title: str,
+        detail: str = "",
+        asset_class: str = "equity",
+        broker: str = "paper",
+        strategy_id: Optional[str] = None,
+        price: Optional[float] = None,
+        qty: Optional[float] = None,
+        stop_loss: Optional[float] = None,
+        take_profit: Optional[float] = None,
+        stop_mode: Optional[str] = None,
+        r_multiple: Optional[float] = None,
+        pnl: Optional[float] = None,
+        order_id: Optional[str] = None,
+        signal_id: Optional[str] = None,
+        metadata: Optional[dict[str, Any]] = None,
+        timestamp: Optional[str] = None,
+    ) -> TradeEvent:
+        ev = TradeEvent(
+            event_id=f"evt-{uuid.uuid4().hex[:12]}",
+            trade_id=trade_id,
+            symbol=symbol.upper(),
+            asset_class=asset_class,
+            broker=broker,
+            strategy_id=strategy_id,
+            event_type=event_type,
+            title=title,
+            detail=detail,
+            price=price,
+            qty=qty,
+            stop_loss=stop_loss,
+            take_profit=take_profit,
+            stop_mode=stop_mode,
+            r_multiple=r_multiple,
+            pnl=pnl,
+            order_id=order_id,
+            signal_id=signal_id,
+            metadata=metadata or {},
+            timestamp=timestamp or utc_now_iso(),
+        )
+        with self._lock:
+            self._conn.execute(
+                """
+                INSERT OR REPLACE INTO trade_events (
+                    event_id, trade_id, symbol, asset_class, broker, strategy_id,
+                    event_type, title, detail, price, qty, stop_loss, take_profit,
+                    stop_mode, r_multiple, pnl, order_id, signal_id, metadata_json, timestamp
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    ev.event_id,
+                    ev.trade_id,
+                    ev.symbol,
+                    ev.asset_class,
+                    ev.broker,
+                    ev.strategy_id,
+                    ev.event_type,
+                    ev.title,
+                    ev.detail,
+                    ev.price,
+                    ev.qty,
+                    ev.stop_loss,
+                    ev.take_profit,
+                    ev.stop_mode,
+                    ev.r_multiple,
+                    ev.pnl,
+                    ev.order_id,
+                    ev.signal_id,
+                    json.dumps(ev.metadata),
+                    ev.timestamp,
+                ),
+            )
+            self._conn.commit()
+        return ev
+
+    def list_trade_events(self, trade_id: str) -> list[TradeEvent]:
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT * FROM trade_events WHERE trade_id = ? ORDER BY timestamp ASC, rowid ASC",
+                (trade_id,),
+            ).fetchall()
             return [
-                StrategySignal(
-                    signal_id=r["signal_id"],
-                    strategy_id=r["strategy_id"],
+                TradeEvent(
+                    event_id=r["event_id"],
+                    trade_id=r["trade_id"],
                     symbol=r["symbol"],
-                    action=r["action"],
-                    confidence=r["confidence"],
+                    asset_class=r["asset_class"],
+                    broker=r["broker"],
+                    strategy_id=r["strategy_id"],
+                    event_type=r["event_type"],
+                    title=r["title"],
+                    detail=r["detail"],
                     price=r["price"],
+                    qty=r["qty"],
                     stop_loss=r["stop_loss"],
                     take_profit=r["take_profit"],
-                    reason=r["reason"],
-                    metadata=json.loads(r["metadata_json"]),
+                    stop_mode=r["stop_mode"],
+                    r_multiple=r["r_multiple"],
+                    pnl=r["pnl"],
+                    order_id=r["order_id"],
+                    signal_id=r["signal_id"],
+                    metadata=json.loads(r["metadata_json"] or "{}"),
                     timestamp=r["timestamp"],
                 )
                 for r in rows
             ]
+
+    def list_signals_for_trade(self, trade_id: str) -> list[StrategySignal]:
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT * FROM signals WHERE trade_id = ? ORDER BY timestamp ASC",
+                (trade_id,),
+            ).fetchall()
+            return [self._row_to_signal(r) for r in rows]
 
     # --- Strategy Configs & Versions ---
 
@@ -1677,8 +1988,8 @@ class Database:
                     trade_id, session_id, broker, mode, symbol, asset_class, strategy_id,
                     side, qty, entry_price, exit_price, gross_pnl, commission, net_pnl,
                     return_pct, r_multiple, hold_seconds, entry_reason, exit_reason,
-                    regime, opened_at, closed_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    regime, opened_at, closed_at, parent_trade_id, signal_id
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     entry["trade_id"],
@@ -1703,6 +2014,8 @@ class Database:
                     entry.get("regime"),
                     entry["opened_at"],
                     entry["closed_at"],
+                    entry.get("parent_trade_id") or str(entry["trade_id"]).removesuffix("-tp1"),
+                    entry.get("signal_id"),
                 ),
             )
             self._conn.commit()
@@ -1737,6 +2050,150 @@ class Database:
                 params,
             ).fetchall()
             return [dict(r) for r in rows]
+
+    def list_trade_timelines(
+        self,
+        limit: int = 120,
+        asset_class: Optional[str] = None,
+        status: Optional[str] = None,  # "open" | "closed" | "winners" | "losers"
+        search: Optional[str] = None,
+    ) -> list[dict[str, Any]]:
+        with self._lock:
+            ev_counts = {
+                r["trade_id"]: int(r["cnt"])
+                for r in self._conn.execute(
+                    "SELECT trade_id, COUNT(*) AS cnt FROM trade_events GROUP BY trade_id"
+                ).fetchall()
+            }
+
+            items_by_id: dict[str, dict[str, Any]] = {}
+            for p in self.list_positions():
+                tid = p.trade_id or f"pos-{p.broker}-{p.symbol}"
+                unr_r = (
+                    ((p.market_price - p.avg_entry_price) if p.side == "long" else (p.avg_entry_price - p.market_price))
+                    / max(float(p.initial_risk_per_unit or 0.0), 1e-9)
+                    if (p.initial_risk_per_unit or 0.0) > 0
+                    else 0.0
+                )
+                items_by_id[tid] = {
+                    "trade_id": tid,
+                    "status": "open",
+                    "symbol": p.symbol,
+                    "asset_class": p.asset_class.value,
+                    "broker": p.broker,
+                    "strategy_id": p.strategy_id or "manual",
+                    "side": p.side,
+                    "qty": p.qty,
+                    "entry_price": p.avg_entry_price,
+                    "exit_price": None,
+                    "market_price": p.market_price,
+                    "stop_loss": p.stop_loss,
+                    "take_profit": p.take_profit,
+                    "take_profit_1": p.take_profit_1,
+                    "partial_tp_taken": bool(p.partial_tp_taken),
+                    "stop_mode": p.stop_mode,
+                    "net_pnl": round(p.unrealized_pnl + p.realized_pnl, 2),
+                    "unrealized_pnl": p.unrealized_pnl,
+                    "realized_pnl": p.realized_pnl,
+                    "commission": 0.0,
+                    "r_multiple": round(unr_r, 3),
+                    "opened_at": p.opened_at,
+                    "closed_at": None,
+                    "exit_reason": None,
+                    "event_count": ev_counts.get(tid, 0),
+                }
+
+            # Group journal rows by parent_trade_id in chronological order so final close sets exit_price/closed_at
+            journal_rows = list(reversed(self.list_trade_journal(limit=limit * 3)))
+            closed_groups: dict[str, dict[str, Any]] = {}
+            for tr in journal_rows:
+                raw_tid = str(tr["trade_id"])
+                pid = str(tr.get("parent_trade_id") or raw_tid.removesuffix("-tp1"))
+                if pid in items_by_id:
+                    # Parent still open; partial profit is already counted in realized_pnl or ensure partial flag
+                    items_by_id[pid]["commission"] = round(float(items_by_id[pid]["commission"]) + float(tr.get("commission") or 0.0), 4)
+                    items_by_id[pid]["partial_tp_taken"] = True
+                    continue
+                is_tp1 = raw_tid.endswith("-tp1") or "partial_take_profit" in str(tr.get("exit_reason") or "")
+                grp = closed_groups.get(pid)
+                if grp is None:
+                    closed_groups[pid] = {
+                        "trade_id": pid,
+                        "status": "closed",
+                        "symbol": tr["symbol"],
+                        "asset_class": tr["asset_class"],
+                        "broker": tr["broker"],
+                        "strategy_id": tr.get("strategy_id") or "manual",
+                        "side": tr["side"],
+                        "qty": float(tr["qty"]),
+                        "entry_price": float(tr["entry_price"]),
+                        "exit_price": float(tr["exit_price"]),
+                        "market_price": float(tr["exit_price"]),
+                        "stop_loss": None,
+                        "take_profit": None,
+                        "take_profit_1": None,
+                        "partial_tp_taken": is_tp1,
+                        "stop_mode": None,
+                        "net_pnl": round(float(tr["net_pnl"]), 2),
+                        "commission": round(float(tr.get("commission") or 0.0), 4),
+                        "r_multiple": round(float(tr.get("r_multiple") or 0.0), 3),
+                        "hold_seconds": float(tr.get("hold_seconds") or 0.0),
+                        "opened_at": tr["opened_at"],
+                        "closed_at": tr["closed_at"],
+                        "exit_reason": tr.get("exit_reason"),
+                        "regime": tr.get("regime"),
+                        "event_count": ev_counts.get(pid, 0),
+                    }
+                else:
+                    grp["qty"] = round(float(grp["qty"]) + float(tr["qty"]), 6)
+                    grp["net_pnl"] = round(float(grp["net_pnl"]) + float(tr["net_pnl"]), 2)
+                    grp["commission"] = round(float(grp["commission"]) + float(tr.get("commission") or 0.0), 4)
+                    grp["partial_tp_taken"] = grp["partial_tp_taken"] or is_tp1
+                    grp["exit_price"] = float(tr["exit_price"])
+                    grp["market_price"] = float(tr["exit_price"])
+                    grp["closed_at"] = tr["closed_at"]
+                    grp["hold_seconds"] = max(float(grp.get("hold_seconds") or 0.0), float(tr.get("hold_seconds") or 0.0))
+                    grp["exit_reason"] = tr.get("exit_reason") or grp["exit_reason"]
+                    # Weighted/peak R across legs: keep latest or average weighted by qty
+                    grp["r_multiple"] = round((float(grp["r_multiple"]) + float(tr.get("r_multiple") or 0.0)) / 2.0, 3)
+
+            items = list(items_by_id.values()) + list(closed_groups.values())
+
+            if asset_class and asset_class != "all":
+                ac = asset_class.strip().lower()
+                items = [x for x in items if str(x.get("asset_class", "")).lower() == ac]
+            if status and status != "all":
+                st = status.strip().lower()
+                if st == "open":
+                    items = [x for x in items if x["status"] == "open"]
+                elif st == "closed":
+                    items = [x for x in items if x["status"] == "closed"]
+                elif st == "winners":
+                    items = [x for x in items if float(x.get("net_pnl") or 0.0) > 0.0]
+                elif st == "losers":
+                    items = [x for x in items if float(x.get("net_pnl") or 0.0) < 0.0]
+            if search and search.strip():
+                q = search.strip().upper()
+                items = [
+                    x
+                    for x in items
+                    if q in str(x.get("symbol", "")).upper()
+                    or q in str(x.get("strategy_id", "")).upper()
+                    or q in str(x.get("trade_id", "")).upper()
+                ]
+            open_rows = sorted([x for x in items if x["status"] == "open"], key=lambda x: x["opened_at"], reverse=True)
+            closed_rows = sorted(
+                [x for x in items if x["status"] != "open"],
+                key=lambda x: str(x.get("closed_at") or x["opened_at"]),
+                reverse=True,
+            )
+            return (open_rows + closed_rows)[:limit]
+
+    def get_trade_summary(self, trade_id: str) -> Optional[dict[str, Any]]:
+        for item in self.list_trade_timelines(limit=500):
+            if item["trade_id"] == trade_id or item.get("raw_trade_id") == trade_id:
+                return item
+        return None
 
     def save_session_review(self, review: dict[str, Any]) -> None:
         with self._lock:

@@ -8,6 +8,7 @@ import { NewsView } from "./components/NewsView";
 import { OptionsView } from "./components/OptionsView";
 import { SettingsView } from "./components/SettingsView";
 import { Sidebar, type NavTab } from "./components/Sidebar";
+import { SignalsView } from "./components/SignalsView";
 import { BacktestView } from "./components/BacktestView";
 import { StrategiesLabView } from "./components/StrategiesLabView";
 import { TerminalView } from "./components/TerminalView";
@@ -23,6 +24,7 @@ import type {
   Order,
   Position,
   Quote,
+  StrategySignal,
   Timeframe,
   WatchlistInfo,
 } from "./types/meridian";
@@ -43,10 +45,17 @@ export const App: React.FC = () => {
   const [fills, setFills] = useState<Fill[]>([]);
   const [equityCurve, setEquityCurve] = useState<EquityPoint[]>([]);
   const [adapters, setAdapters] = useState<BrokerAdapterInfo[]>([]);
+  const [recentSignals, setRecentSignals] = useState<StrategySignal[]>([]);
+  const [focusedTradeId, setFocusedTradeId] = useState<string | null>(null);
   const [notice, setNotice] = useState<{ text: string; isError: boolean } | null>(null);
 
   const notify = useCallback((text: string, isError = false) => {
     setNotice({ text, isError });
+  }, []);
+
+  const handleOpenTradeTimeline = useCallback((tradeId: string) => {
+    setFocusedTradeId(tradeId);
+    setActiveTab("signals");
   }, []);
 
   const refreshState = useCallback(async () => {
@@ -107,6 +116,9 @@ export const App: React.FC = () => {
         setOrders(frame.orders);
         setFills(frame.fills);
         setEquityCurve(frame.equity_curve);
+        if (Array.isArray(frame.recent_signals)) {
+          setRecentSignals(frame.recent_signals);
+        }
       },
       (connected) => setWsConnected(connected),
       (prog) => setBtProgress(prog)
@@ -134,6 +146,9 @@ export const App: React.FC = () => {
       setOrders(frame.orders);
       setFills(frame.fills);
       setEquityCurve(frame.equity_curve);
+      if (Array.isArray(frame.recent_signals)) {
+        setRecentSignals(frame.recent_signals);
+      }
     } catch (err) {
       notify(err instanceof Error ? err.message : "Step tick failed", true);
     }
@@ -212,6 +227,7 @@ export const App: React.FC = () => {
             activeBroker={status?.active_broker ?? "paper"}
             onRefresh={refreshState}
             onNotify={notify}
+            onOpenTradeTimeline={handleOpenTradeTimeline}
           />
         )}
 
@@ -225,11 +241,36 @@ export const App: React.FC = () => {
             onNotify={notify}
           />
         )}
-        {activeTab === "autonomy" && <AutonomyView onRefresh={refreshState} onNotify={notify} />}
+        {activeTab === "signals" && (
+          <SignalsView
+            recentSignals={recentSignals}
+            focusedTradeId={focusedTradeId}
+            onSelectSymbol={(sym) => {
+              setSelectedSymbol(sym);
+              setActiveTab("terminal");
+            }}
+            onNotify={notify}
+          />
+        )}
+        {activeTab === "autonomy" && (
+          <AutonomyView
+            onRefresh={refreshState}
+            onNotify={notify}
+            onOpenTradeTimeline={handleOpenTradeTimeline}
+          />
+        )}
         {activeTab === "strategies" && <StrategiesLabView quotes={quotes} onNotify={notify} />}
         {activeTab === "backtest" && <BacktestView quotes={quotes} btProgress={btProgress} onNotify={notify} />}
 
-        {activeTab === "options" && <OptionsView selectedSymbol={selectedSymbol} quotes={quotes} onNotify={notify} />}
+        {activeTab === "options" && (
+          <OptionsView
+            selectedSymbol={selectedSymbol}
+            quotes={quotes}
+            onRefresh={refreshState}
+            onOpenTradeTimeline={handleOpenTradeTimeline}
+            onNotify={notify}
+          />
+        )}
 
         {activeTab === "news" && <NewsView onNotify={notify} />}
 

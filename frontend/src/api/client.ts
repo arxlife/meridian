@@ -22,17 +22,25 @@ import type {
   Order,
   OrderSide,
   OrderType,
+  ComplianceReadiness,
+  LiveOptionChain,
+  OptionOrderResponse,
+  OptionTradeSelection,
   OverviewAccountsPayload,
   Quote,
   SentimentSummary,
   SessionReview,
   SettingsPayload,
+  SignalFeedPayload,
+  SignalStats,
   SnapshotFrame,
   StrategyAIAssistResponse,
   StrategyInfo,
   StrategySignal,
   Timeframe,
   TradeJournalPayload,
+  TradeTimelineDetail,
+  TradeTimelineSummary,
   WalkForwardResult,
   WatchlistInfo,
   WebhookEvent,
@@ -376,6 +384,69 @@ export const api = {
       "/api/market/sync-live",
       { method: "POST" }
     ),
+
+  // Live Options Chains & Defined-Risk Contracts
+  getLiveOptionChain: (symbol: string, dteDays = 30, expiry?: string) => {
+    const qs = new URLSearchParams({ dte_days: String(dteDays) });
+    if (expiry) qs.set("expiry", expiry);
+    return req<LiveOptionChain>(`/api/options/live-chain/${encodeURIComponent(symbol)}?${qs.toString()}`);
+  },
+  selectOptionContract: (payload: { symbol: string; side?: "buy" | "sell"; dte_days?: number; expiry?: string }) =>
+    req<OptionTradeSelection>("/api/options/select-contract", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
+  placeOptionOrder: (payload: {
+    symbol: string;
+    side?: "buy" | "sell";
+    dte_days?: number;
+    expiry?: string;
+    structure?: string;
+    occ_symbol?: string;
+    short_occ_symbol?: string;
+    qty?: number;
+    limit_price?: number;
+  }) =>
+    req<OptionOrderResponse>("/api/options/order", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
+
+  // Compliance Readiness, Real-Time Signaling Engine & Historical Trade Timeline
+  getComplianceReadiness: () => req<ComplianceReadiness>("/api/compliance/readiness"),
+  getSignalsFeed: (params?: {
+    symbol?: string;
+    strategy_id?: string;
+    asset_class?: string;
+    status?: string;
+    action?: string;
+    executed?: boolean;
+    search?: string;
+    limit?: number;
+  }) => {
+    const qs = new URLSearchParams();
+    if (params?.symbol) qs.set("symbol", params.symbol);
+    if (params?.strategy_id && params.strategy_id !== "all") qs.set("strategy_id", params.strategy_id);
+    if (params?.asset_class && params.asset_class !== "all") qs.set("asset_class", params.asset_class);
+    if (params?.status && params.status !== "all") qs.set("status", params.status);
+    if (params?.action && params.action !== "all") qs.set("action", params.action);
+    if (params?.executed !== undefined) qs.set("executed", String(params.executed));
+    if (params?.search) qs.set("search", params.search);
+    if (params?.limit) qs.set("limit", String(params.limit));
+    return req<SignalFeedPayload>(`/api/signals?${qs.toString()}`);
+  },
+  getSignalStats: () => req<SignalStats>("/api/signals/stats"),
+  scanSignals: () => req<SignalFeedPayload>("/api/signals/scan", { method: "POST" }),
+  getTradeTimelines: (params?: { asset_class?: string; status?: string; search?: string; limit?: number }) => {
+    const qs = new URLSearchParams();
+    if (params?.asset_class && params.asset_class !== "all") qs.set("asset_class", params.asset_class);
+    if (params?.status && params.status !== "all") qs.set("status", params.status);
+    if (params?.search) qs.set("search", params.search);
+    if (params?.limit) qs.set("limit", String(params.limit));
+    return req<{ trades: TradeTimelineSummary[] }>(`/api/trades/timelines?${qs.toString()}`);
+  },
+  getTradeTimelineDetail: (tradeId: string) =>
+    req<TradeTimelineDetail>(`/api/trades/${encodeURIComponent(tradeId)}/timeline`),
 };
 
 export function createMeridianSocket(

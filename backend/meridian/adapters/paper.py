@@ -15,12 +15,20 @@ from meridian.models import (
     AccountSnapshot,
     AssetClass,
     Fill,
+    OptionType,
     Order,
     OrderRequest,
     OrderSide,
     OrderStatus,
     OrderType,
     Position,
+)
+from meridian.quant.black_scholes import price_and_greeks
+from meridian.risk.asset_rules import (
+    estimate_commission,
+    get_futures_spec,
+    is_occ_option_symbol,
+    parse_occ_symbol,
 )
 
 
@@ -48,6 +56,7 @@ class PaperAdapter(BrokerAdapter):
         "short_selling",
         "trailing_sl_tp",
         "multi_asset_multipliers",
+        "multi_leg_options",
     ]
 
     def __init__(
@@ -78,6 +87,7 @@ class PaperAdapter(BrokerAdapter):
         self._orders: dict[str, Order] = {}
         self._fills: list[Fill] = []
         self._positions: dict[str, Position] = {}
+        self._occ_anchors: dict[str, tuple[float, float, float]] = {}
 
         if self.db:
             for o in self.db.list_orders(broker=self.adapter_id, limit=250):
@@ -112,15 +122,36 @@ class PaperAdapter(BrokerAdapter):
         }
 
     def _mark_price(self, symbol: str) -> float:
-        q = self.market_data.get_quote(symbol)
+        sym = symbol.upper()
+        q = self.market_data.get_quote(sym)
         if q is not None:
             return q.last
-        pos = self._positions.get(symbol.upper())
+        occ = parse_occ_symbol(sym)
+        if occ is not None:
+            und_q = self.market_data.get_quote(occ["underlying"])
+            spec = self.market_data.get_spec(occ["underlying"])
+            if und_q is not None:
+                spot_now = und_q.last
+                T = max(1.0 / 365.0, float(occ["dte_days"]) / 365.0)
+                iv = spec.annual_vol if spec else 0.25
+                opt_t = OptionType(occ["option_type"])
+                theo_now = price_and_greeks(spot_now, occ["strike"], T, 0.045, iv, opt_t).price
+                anchor = self._occ_anchors.get(sym)
+                if anchor is not None:
+                    a_spot, a_fill, a_iv = anchor
+                    if abs(spot_now - a_spot) <= 1e-6:
+                        return a_fill
+                    theo_entry = price_and_greeks(a_spot, occ["strike"], T, 0.045, a_iv, opt_t).price
+                    theo_mv = price_and_greeks(spot_now, occ["strike"], T, 0.045, a_iv, opt_t).price
+                    return round(max(0.01, a_fill + (theo_mv - theo_entry)), 2)
+                return round(max(0.01, theo_now), 2)
+        pos = self._positions.get(sym)
         return pos.market_price if pos else 100.0
 
     def _compute_snapshot(self) -> AccountSnapshot:
         unrealized = 0.0
         gross_exposure = 0.0
+        margin_used = 0.0
         now = _now_iso()
         for sym, pos in self._positions.items():
             mark = self._mark_price(sym)
@@ -132,7 +163,18 @@ class PaperAdapter(BrokerAdapter):
             )
             pos.updated_at = now
             unrealized += pos.unrealized_pnl
-            gross_exposure += abs(pos.qty * mark * pos.contract_multiplier)
+            if pos.asset_class == AssetClass.FUTURES:
+                fspec = get_futures_spec(sym)
+                per_ct = (
+                    (fspec.intraday_margin if self.settings.futures_intraday_only_under_overnight else fspec.overnight_margin)
+                    if fspec
+                    else 250.0
+                )
+                margin_used += pos.qty * per_ct
+                gross_exposure += abs(pos.qty * mark * pos.contract_multiplier)
+            else:
+                gross_exposure += abs(pos.qty * mark * pos.contract_multiplier)
+                margin_used += abs(pos.qty * mark * pos.contract_multiplier)
 
         equity = self._cash + unrealized
         if equity > self._peak_equity:
@@ -141,12 +183,13 @@ class PaperAdapter(BrokerAdapter):
         peak = max(self._peak_equity, self._day_start_equity)
         dd_pct = max(0.0, (peak - equity) / peak) if peak > 0 and equity > 0 else 0.0
         leverage = (gross_exposure / equity) if equity > 0 else 0.0
+        effective_bp = max(0.0, equity * self.settings.max_gross_leverage - margin_used)
 
         return AccountSnapshot(
             broker=self.adapter_id,
             equity=round(equity, 2),
             cash=round(self._cash, 2),
-            buying_power=round(max(0.0, equity * self.settings.max_gross_leverage - gross_exposure), 2),
+            buying_power=round(effective_bp, 2),
             realized_pnl=round(self._realized_pnl, 2),
             unrealized_pnl=round(unrealized, 2),
             day_pnl=round(day_pnl, 2),
@@ -294,17 +337,28 @@ class PaperAdapter(BrokerAdapter):
         return round(max(0.0001, cand), decimals)
 
     def _execute_fill(self, order: Order, raw_price: float) -> None:
-        slip = self.settings.paper_slippage_bps / 10_000.0
-        comm_rate = self.settings.paper_commission_bps / 10_000.0
+        sym = order.symbol.upper()
+        is_occ = is_occ_option_symbol(sym)
+        if order.asset_class == AssetClass.OPTIONS or is_occ:
+            slip = 0.0  # Options fill at negotiated/mid limit or quote price
+        else:
+            slip = self.settings.paper_slippage_bps / 10_000.0
         fill_px = raw_price * (1.0 + slip) if order.side == OrderSide.BUY else raw_price * (1.0 - slip)
-        decimals = 4 if order.asset_class == AssetClass.FOREX else 4
-        fill_px = round(max(0.0001, fill_px), decimals)
+        fill_px = round(max(0.0001, fill_px), 4)
 
-        mult = self.market_data.get_contract_multiplier(order.symbol)
-        commission = round(fill_px * order.qty * mult * comm_rate, 4)
+        mult = 100.0 if (order.asset_class == AssetClass.OPTIONS or is_occ) else self.market_data.get_contract_multiplier(order.symbol)
+        is_maker = bool(order.meta.get("post_only"))
+        commission = estimate_commission(
+            sym,
+            order.asset_class,
+            order.qty,
+            fill_px,
+            mult,
+            self.settings.paper_commission_bps,
+            is_maker=is_maker,
+        )
         self._cash -= commission
 
-        sym = order.symbol.upper()
         existing = self._positions.get(sym)
         realized = 0.0
         now = _now_iso()
@@ -314,8 +368,18 @@ class PaperAdapter(BrokerAdapter):
         order_dir = 1.0 if order.side == OrderSide.BUY else -1.0
 
         if existing is None:
+            trade_id = order.trade_id or (order.meta.get("trade_id") if order.meta else None) or f"tr-{uuid.uuid4().hex[:12]}"
+            order.trade_id = trade_id
             init_risk = abs(fill_px - order.stop_loss) if order.stop_loss is not None else None
             tp1 = self._compute_tp1(fill_px, order_dir, init_risk, order.take_profit, order.asset_class)
+            if is_occ:
+                occ = parse_occ_symbol(sym)
+                if occ:
+                    uq = self.market_data.get_quote(occ["underlying"])
+                    uspec = self.market_data.get_spec(occ["underlying"])
+                    a_spot = uq.last if uq else (uspec.base_price if uspec else 100.0)
+                    a_iv = float(order.meta.get("iv") or (uspec.annual_vol if uspec else 0.25))
+                    self._occ_anchors[sym] = (a_spot, fill_px, a_iv)
             pos = Position(
                 symbol=sym,
                 asset_class=order.asset_class,
@@ -338,6 +402,7 @@ class PaperAdapter(BrokerAdapter):
                 low_water_mark=fill_px,
                 breakeven_activated=False,
                 strategy_id=order.strategy_id,
+                trade_id=trade_id,
                 opened_at=now,
                 updated_at=now,
             )
@@ -346,6 +411,10 @@ class PaperAdapter(BrokerAdapter):
                 self.db.save_position(pos)
         else:
             existing_dir = 1.0 if existing.side == "long" else -1.0
+            if not existing.trade_id:
+                existing.trade_id = order.trade_id or f"tr-{uuid.uuid4().hex[:12]}"
+            order.trade_id = existing.trade_id
+
             if existing_dir == order_dir:
                 # Scale in
                 total_qty = existing.qty + order.qty
@@ -378,16 +447,33 @@ class PaperAdapter(BrokerAdapter):
 
                 unit_risk = float(existing.initial_risk_per_unit or 0.0)
                 risk_dollars = unit_risk * close_qty * mult
-                entry_comm = existing.avg_entry_price * close_qty * mult * comm_rate
-                exit_comm = fill_px * close_qty * mult * comm_rate
+                entry_comm = estimate_commission(
+                    sym,
+                    existing.asset_class,
+                    close_qty,
+                    existing.avg_entry_price,
+                    mult,
+                    self.settings.paper_commission_bps,
+                    is_maker=False,
+                )
+                exit_comm = commission
                 total_comm = entry_comm + exit_comm
                 net_trade_pnl = realized - total_comm
                 notional_entry = existing.avg_entry_price * close_qty * mult
                 ret_pct = (net_trade_pnl / notional_entry * 100.0) if notional_entry > 1e-6 else 0.0
                 r_mult = (net_trade_pnl / risk_dollars) if risk_dollars > 1e-6 else 0.0
 
+                parent_tid = existing.trade_id
+                is_partial_tp = "partial_take_profit" in (order.reason or "")
+                if remaining > 1e-8:
+                    rec_tid = f"{parent_tid}-tp1" if is_partial_tp else f"{parent_tid}-p-{uuid.uuid4().hex[:4]}"
+                else:
+                    rec_tid = parent_tid
+
                 closed_trade_record = {
-                    "trade_id": f"tr-{uuid.uuid4().hex[:12]}",
+                    "trade_id": rec_tid,
+                    "parent_trade_id": parent_tid,
+                    "signal_id": order.signal_id,
                     "session_id": "paper-default",
                     "broker": self.adapter_id,
                     "mode": "paper",
@@ -421,6 +507,7 @@ class PaperAdapter(BrokerAdapter):
                 else:
                     leftover = round(order.qty - close_qty, 6)
                     if leftover > 1e-8:
+                        new_tid = f"tr-{uuid.uuid4().hex[:12]}"
                         flip_risk = abs(fill_px - order.stop_loss) if order.stop_loss is not None else None
                         flip_tp1 = self._compute_tp1(fill_px, order_dir, flip_risk, order.take_profit, order.asset_class)
                         flipped = Position(
@@ -444,6 +531,7 @@ class PaperAdapter(BrokerAdapter):
                             low_water_mark=fill_px,
                             breakeven_activated=False,
                             strategy_id=order.strategy_id,
+                            trade_id=new_tid,
                             opened_at=now,
                             updated_at=now,
                         )
@@ -452,6 +540,7 @@ class PaperAdapter(BrokerAdapter):
                             self.db.save_position(flipped)
                     else:
                         del self._positions[sym]
+                        self._occ_anchors.pop(sym, None)
                         if self.db:
                             self.db.delete_position(sym, self.adapter_id)
 
@@ -511,9 +600,11 @@ class PaperAdapter(BrokerAdapter):
     async def place_order(self, req: OrderRequest) -> Order:
         with self._lock:
             sym = req.symbol.upper()
-            asset_class = req.asset_class or self.market_data.get_asset_class(sym)
+            is_occ = is_occ_option_symbol(sym)
+            asset_class = req.asset_class or (AssetClass.OPTIONS if is_occ else self.market_data.get_asset_class(sym))
             qty = float(req.qty or 0.0)
             now = _now_iso()
+            trade_id = req.trade_id or (req.meta.get("trade_id") if req.meta else None) or f"tr-{uuid.uuid4().hex[:12]}"
 
             if qty <= 0.0:
                 rejected = Order(
@@ -527,6 +618,8 @@ class PaperAdapter(BrokerAdapter):
                     qty=qty,
                     status=OrderStatus.REJECTED,
                     strategy_id=req.strategy_id,
+                    trade_id=trade_id,
+                    signal_id=req.signal_id,
                     reason="Order quantity must be positive",
                     created_at=now,
                     updated_at=now,
@@ -550,6 +643,8 @@ class PaperAdapter(BrokerAdapter):
                 stop_price=req.stop_price,
                 status=OrderStatus.NEW,
                 strategy_id=req.strategy_id,
+                trade_id=trade_id,
+                signal_id=req.signal_id,
                 stop_loss=req.stop_loss,
                 take_profit=req.take_profit,
                 reason=req.meta.get("reason") if req.meta else None,
@@ -562,7 +657,14 @@ class PaperAdapter(BrokerAdapter):
                 self.db.save_order(order)
 
             quote = self.market_data.get_quote(sym)
-            ref_px = (quote.ask if req.side == OrderSide.BUY else quote.bid) if quote else self._mark_price(sym)
+            if quote is not None:
+                ref_px = quote.ask if req.side == OrderSide.BUY else quote.bid
+            elif req.meta and req.meta.get("ref_price"):
+                ref_px = float(req.meta["ref_price"])
+            elif is_occ and req.limit_price is not None:
+                ref_px = float(req.limit_price)
+            else:
+                ref_px = self._mark_price(sym)
             if self._should_trigger(order, ref_px):
                 self._execute_fill(order, ref_px)
 
@@ -576,9 +678,12 @@ class PaperAdapter(BrokerAdapter):
                 if order.status != OrderStatus.NEW:
                     continue
                 quote = self.market_data.get_quote(order.symbol)
-                if not quote:
+                if quote is not None:
+                    ref_px = quote.ask if order.side == OrderSide.BUY else quote.bid
+                elif is_occ_option_symbol(order.symbol):
+                    ref_px = self._mark_price(order.symbol)
+                else:
                     continue
-                ref_px = quote.ask if order.side == OrderSide.BUY else quote.bid
                 if self._should_trigger(order, ref_px):
                     self._execute_fill(order, ref_px)
                     filled.append(order)
@@ -613,6 +718,7 @@ class PaperAdapter(BrokerAdapter):
                 asset_class=pos.asset_class,
                 broker=self.adapter_id,
                 strategy_id=pos.strategy_id,
+                trade_id=pos.trade_id,
                 meta={"reason": reason},
             )
         return await self.place_order(req)
@@ -653,6 +759,28 @@ class PaperAdapter(BrokerAdapter):
                 asset_class=pos.asset_class,
                 broker=self.adapter_id,
                 strategy_id=pos.strategy_id,
+                trade_id=pos.trade_id,
                 meta={"reason": reason},
             )
         return await self.place_order(req)
+
+    async def place_multi_leg_order(
+        self,
+        legs: list[OrderRequest],
+        limit_price: Optional[float] = None,
+        meta: Optional[dict[str, Any]] = None,
+    ) -> list[Order]:
+        """Execute a defined-risk multi-leg option spread atomically in Paper mode."""
+        spread_id = f"spr-{uuid.uuid4().hex[:10]}"
+        out: list[Order] = []
+        for idx, leg in enumerate(legs):
+            leg_meta = {
+                **(leg.meta or {}),
+                **(meta or {}),
+                "spread_id": spread_id,
+                "leg_index": idx,
+                "ref_price": leg.limit_price if leg.limit_price is not None else limit_price,
+            }
+            leg_req = leg.model_copy(update={"meta": leg_meta, "broker": self.adapter_id})
+            out.append(await self.place_order(leg_req))
+        return out

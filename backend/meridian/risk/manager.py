@@ -7,6 +7,13 @@ from typing import Optional
 
 from meridian.config import Settings
 from meridian.models import AccountSnapshot, AssetClass, OrderSide, Position
+from meridian.risk.asset_rules import (
+    get_crypto_spec,
+    get_futures_spec,
+    parse_occ_symbol,
+    round_price_for_asset,
+    round_qty_for_asset,
+)
 
 
 @dataclass(frozen=True)
@@ -20,6 +27,9 @@ class PositionSizingResult:
     risk_dollars: float
     kelly_fraction_used: float
     atr_used: float
+    margin_cap_qty: Optional[float] = None
+    required_margin: float = 0.0
+    tick_size: float = 0.01
 
 
 @dataclass(frozen=True)
@@ -96,8 +106,9 @@ class RiskManager:
         asset_class: AssetClass = AssetClass.EQUITY,
         sentiment_score: float = 0.0,
         vol_ratio: float = 1.0,
+        symbol: str = "",
     ) -> PositionSizingResult:
-        """Compute risk-bounded position size and initial dynamic ATR-based SL/TP levels."""
+        """Compute risk-bounded position size and initial dynamic SL/TP levels with asset-class rules."""
         if equity <= 0.0 or entry_price <= 0.0:
             raise ValueError("equity and entry_price must be positive")
 
@@ -112,6 +123,10 @@ class RiskManager:
 
         stop_distance = safe_atr * self.settings.atr_sl_mult * vol_adj
         tp_distance = safe_atr * self.settings.atr_tp_mult * (max(0.92, vol_adj) if self.settings.dynamic_stops_enabled else 1.0)
+        if asset_class == AssetClass.OPTIONS and mult >= 50.0:
+            # Options trade on contract premium rather than linear underlying ATR multiples
+            stop_distance = min(stop_distance, max(0.05, entry_price * 0.38))
+            tp_distance = max(0.10, entry_price * 0.65)
 
         if order_side == OrderSide.BUY:
             stop_loss = max(0.0001, entry_price - stop_distance)
@@ -141,27 +156,58 @@ class RiskManager:
         notional_cap = equity * self.settings.max_symbol_exposure_pct
         notional_cap_qty = notional_cap / (entry_price * mult)
 
-        raw_qty = min(atr_qty, kelly_qty if kelly_qty > 0 else atr_qty, notional_cap_qty)
+        margin_cap_qty: Optional[float] = None
+        per_ct_margin = 0.0
+        tick_size = 0.01
+
+        if asset_class == AssetClass.FUTURES:
+            spec = get_futures_spec(symbol) if symbol else None
+            tick_size = spec.tick_size if spec else 0.01
+            per_ct_margin = (
+                (spec.intraday_margin if self.settings.futures_intraday_only_under_overnight else spec.overnight_margin)
+                if spec
+                else max(100.0, entry_price * mult * 0.08)
+            )
+            margin_cap_qty = (equity * self.settings.futures_max_margin_pct) / max(per_ct_margin, 1.0)
+            cap_qty = margin_cap_qty
+        elif asset_class == AssetClass.CRYPTO:
+            cspec = get_crypto_spec(symbol or "BTC-USD")
+            tick_size = round(10 ** (-cspec.price_decimals), 6)
+            cap_qty = notional_cap_qty
+        elif asset_class == AssetClass.FOREX:
+            tick_size = 0.0001
+            cap_qty = notional_cap_qty
+        else:
+            cap_qty = notional_cap_qty
+
+        raw_qty = min(atr_qty, kelly_qty if kelly_qty > 0 else atr_qty, cap_qty)
 
         is_fractional = asset_class in {AssetClass.CRYPTO, AssetClass.FOREX} or (
             asset_class == AssetClass.EQUITY and self.settings.allow_fractional_equities
         )
         if is_fractional:
-            final_qty = round(max(0.001, raw_qty), 4)
+            floor_qty = get_crypto_spec(symbol or "BTC-USD").order_min_qty if asset_class == AssetClass.CRYPTO else 0.001
+            final_qty = round_qty_for_asset(symbol or "SPY", asset_class, max(floor_qty, raw_qty), self.settings.allow_fractional_equities)
         else:
             final_qty = float(max(1, int(raw_qty)))
 
-        decimals = 4 if asset_class == AssetClass.FOREX else 2
+        required_margin = round(final_qty * per_ct_margin, 2) if asset_class == AssetClass.FUTURES else 0.0
+        sl_rounded = round_price_for_asset(symbol or "", asset_class, stop_loss)
+        tp_rounded = round_price_for_asset(symbol or "", asset_class, take_profit)
+
         return PositionSizingResult(
             atr_qty=round(atr_qty, 4),
             kelly_qty=round(kelly_qty, 4),
             notional_cap_qty=round(notional_cap_qty, 4),
             final_qty=final_qty,
-            stop_loss=round(stop_loss, decimals),
-            take_profit=round(take_profit, decimals),
+            stop_loss=sl_rounded,
+            take_profit=tp_rounded,
             risk_dollars=round(risk_dollars, 2),
             kelly_fraction_used=kelly_f,
             atr_used=round(safe_atr, 4),
+            margin_cap_qty=round(margin_cap_qty, 4) if margin_cap_qty is not None else None,
+            required_margin=required_margin,
+            tick_size=tick_size,
         )
 
     def update_trailing_levels(
@@ -175,7 +221,7 @@ class RiskManager:
         swing_stop_ref: Optional[float] = None,
         dynamic_stops: Optional[bool] = None,
     ) -> TrailingUpdateResult:
-        """Apply two-stage partial TP, time-decay stop, breakeven lock, and dynamic Chandelier trailing stop."""
+        """Apply two-stage partial TP, time-decay stop, breakeven lock, dynamic Chandelier trail, and options expiry exit."""
         use_dyn = self.settings.dynamic_stops_enabled if dynamic_stops is None else dynamic_stops
         entry = position.avg_entry_price
         safe_atr = max(float(current_atr), entry * 0.002)
@@ -199,6 +245,23 @@ class RiskManager:
         stop_mode = position.stop_mode or "initial"
         trigger: Optional[str] = None
         decimals = 4 if position.asset_class == AssetClass.FOREX else 2
+
+        if position.asset_class == AssetClass.OPTIONS:
+            occ = parse_occ_symbol(position.symbol)
+            if occ and occ["dte_days"] <= float(self.settings.options_exit_dte):
+                return TrailingUpdateResult(
+                    sl,
+                    tp,
+                    hwm,
+                    lwm,
+                    be_active,
+                    "expiration_exit",
+                    partial_done,
+                    tp1,
+                    round(safe_atr * t_mult_used, decimals),
+                    "expiration_exit",
+                    round(t_mult_used, 3),
+                )
 
         if position.side == "long":
             if sl is not None and current_price <= sl:
@@ -378,15 +441,22 @@ class RiskManager:
                     if unr_r < 0.25:
                         trigger = "stale_exit"
 
+        sl_out = round_price_for_asset(position.symbol, position.asset_class, sl) if sl is not None else None
+        if sl_out is not None and position.stop_loss is not None:
+            if position.side == "long" and sl_out < position.stop_loss:
+                sl_out = position.stop_loss
+            elif position.side == "short" and sl_out > position.stop_loss:
+                sl_out = position.stop_loss
+
         return TrailingUpdateResult(
-            stop_loss=round(sl, decimals) if sl is not None else None,
-            take_profit=round(tp, decimals) if tp is not None else None,
+            stop_loss=sl_out,
+            take_profit=round_price_for_asset(position.symbol, position.asset_class, tp) if tp is not None else None,
             high_water_mark=round(hwm, decimals),
             low_water_mark=round(lwm, decimals),
             breakeven_activated=be_active,
             trigger=trigger,
             partial_tp_taken=partial_done,
-            take_profit_1=round(tp1, decimals) if tp1 is not None else None,
+            take_profit_1=round_price_for_asset(position.symbol, position.asset_class, tp1) if tp1 is not None else None,
             trailing_atr=round(safe_atr * t_mult_used, decimals),
             stop_mode=stop_mode,
             trail_mult_used=round(t_mult_used, 3),
@@ -402,6 +472,8 @@ class RiskManager:
         kill_switch_active: bool = False,
         sentiment_score: float = 0.0,
         enforce_symbol_cap: bool = False,
+        asset_class: Optional[AssetClass] = None,
+        required_margin: Optional[float] = None,
     ) -> PreTradeRiskCheck:
         if kill_switch_active:
             return PreTradeRiskCheck(False, "Kill switch is active; new entries halted")
@@ -437,6 +509,29 @@ class RiskManager:
 
         if account.equity <= 0:
             return PreTradeRiskCheck(False, "Account equity <= 0")
+
+        if asset_class == AssetClass.FUTURES and required_margin is not None:
+            if required_margin > account.equity * self.settings.futures_max_margin_pct * 1.15:
+                return PreTradeRiskCheck(
+                    False,
+                    f"Futures margin ${required_margin:,.0f} exceeds max_margin_pct ({self.settings.futures_max_margin_pct:.0%}) of equity",
+                )
+            open_fut_margin = 0.0
+            for p in positions:
+                if p.asset_class == AssetClass.FUTURES:
+                    fspec = get_futures_spec(p.symbol)
+                    per_ct = (
+                        (fspec.intraday_margin if self.settings.futures_intraday_only_under_overnight else fspec.overnight_margin)
+                        if fspec
+                        else 250.0
+                    )
+                    open_fut_margin += p.qty * per_ct
+            if (open_fut_margin + required_margin) > account.equity * 0.85:
+                return PreTradeRiskCheck(
+                    False,
+                    f"Total futures margin ${open_fut_margin + required_margin:,.0f} exceeds 85% of equity ${account.equity:,.0f}",
+                )
+            return PreTradeRiskCheck(True, "ok")
 
         if enforce_symbol_cap and abs(order_notional) > account.equity * self.settings.max_symbol_exposure_pct * 1.15:
             return PreTradeRiskCheck(

@@ -3,6 +3,7 @@ import { api } from "../api/client";
 import type {
   AutonomyConfig,
   AutonomyStatusPayload,
+  ComplianceReadiness,
   SessionReview,
   TradeJournalEntry,
 } from "../types/meridian";
@@ -10,10 +11,12 @@ import type {
 interface AutonomyViewProps {
   onRefresh: () => Promise<void>;
   onNotify: (msg: string, isError?: boolean) => void;
+  onOpenTradeTimeline?: (tradeId: string) => void;
 }
 
-export const AutonomyView: React.FC<AutonomyViewProps> = ({ onRefresh, onNotify }) => {
+export const AutonomyView: React.FC<AutonomyViewProps> = ({ onRefresh, onNotify, onOpenTradeTimeline }) => {
   const [status, setStatus] = useState<AutonomyStatusPayload | null>(null);
+  const [readiness, setReadiness] = useState<ComplianceReadiness | null>(null);
   const [cfg, setCfg] = useState<AutonomyConfig>({
     min_confidence: 0.60,
     flip_confidence: 0.74,
@@ -38,15 +41,17 @@ export const AutonomyView: React.FC<AutonomyViewProps> = ({ onRefresh, onNotify 
 
   const loadAll = async (ac = assetFilter) => {
     try {
-      const [st, revList, jrnl] = await Promise.all([
+      const [st, revList, jrnl, comp] = await Promise.all([
         api.getAutonomyConfig(),
         api.getSessionReviews(50),
         api.getTradeJournal({ asset_class: ac, limit: 250 }),
+        api.getComplianceReadiness(),
       ]);
       setStatus(st);
       setCfg(st.config);
       setReviews(revList);
       setJournal(jrnl.trades);
+      setReadiness(comp);
       if (revList.length > 0 && (!activeReview || !revList.some((r) => r.review_id === activeReview.review_id))) {
         setActiveReview(revList[0]);
       }
@@ -418,6 +423,55 @@ export const AutonomyView: React.FC<AutonomyViewProps> = ({ onRefresh, onNotify 
         </div>
       </section>
 
+      {/* Multi-Asset Readiness & Regulatory Guardrails */}
+      {readiness && (
+        <section className="panel" style={{ marginBottom: 12 }}>
+          <div className="panel-header">
+            <h2 className="panel-title">Multi-Asset Readiness &amp; Compliance Guardrails</h2>
+            <div className="row" style={{ gap: 8, fontSize: 11 }}>
+              <span className="tag tag-sky mono">ACCT: {readiness.account_type.toUpperCase()}</span>
+              <span className="tag mono">SETTLED: ${readiness.settled_cash.toFixed(0)}</span>
+              {readiness.unsettled_cash_t1 > 0 && (
+                <span className="tag tag-amber mono">T+1 UNSETTLED: ${readiness.unsettled_cash_t1.toFixed(0)}</span>
+              )}
+              {readiness.pdt_limit != null && (
+                <span className={`tag mono ${readiness.day_trades_5d >= readiness.pdt_limit ? "tag-crimson" : "tag-emerald"}`}>
+                  PDT: {readiness.day_trades_5d}/{readiness.pdt_limit} (5D)
+                </span>
+              )}
+            </div>
+          </div>
+          <div className="panel-body">
+            <div className="readiness-grid">
+              {(["equity", "crypto", "futures", "options"] as const).map((ac) => {
+                const item = readiness.assets[ac];
+                return (
+                  <div key={ac} className="readiness-card">
+                    <div className="row" style={{ justifyContent: "space-between", marginBottom: 4 }}>
+                      <strong className="mono">{ac.toUpperCase()}</strong>
+                      <div className="row" style={{ gap: 4 }}>
+                        <span className={`tag ${item.paper_ready ? "tag-emerald" : "tag-crimson"}`} style={{ fontSize: 9.5 }}>
+                          PAPER {item.paper_ready ? "OK" : "CAP"}
+                        </span>
+                        <span className={`tag ${item.live_ready ? "tag-sky" : "tag-amber"}`} style={{ fontSize: 9.5 }}>
+                          LIVE {item.live_ready ? "READY" : "CHECK"}
+                        </span>
+                      </div>
+                    </div>
+                    <div style={{ fontSize: 11.5, color: "var(--text-primary)" }}>{item.summary}</div>
+                    <ul>
+                      {item.issues.map((iss, idx) => (
+                        <li key={idx}>{iss}</li>
+                      ))}
+                    </ul>
+                  </div>
+                );
+              })}
+            </div>
+          </div>
+        </section>
+      )}
+
       {/* Persistent All-Time Trade Journal */}
       <section className="panel">
         <div className="panel-header">
@@ -448,38 +502,55 @@ export const AutonomyView: React.FC<AutonomyViewProps> = ({ onRefresh, onNotify 
                 <th>R-Mult</th>
                 <th>Regime</th>
                 <th>Exit Reason</th>
+                <th>Timeline</th>
               </tr>
             </thead>
             <tbody>
               {journal.length === 0 ? (
                 <tr>
-                  <td colSpan={9} className="muted" style={{ textAlign: "center" }}>
+                  <td colSpan={10} className="muted" style={{ textAlign: "center" }}>
                     No closed trades recorded in persistent journal yet (preserved even across paper resets).
                   </td>
                 </tr>
               ) : (
-                journal.map((tr) => (
-                  <tr key={tr.trade_id}>
-                    <td className="mono muted">{tr.closed_at.slice(5, 16).replace("T", " ")}</td>
-                    <td className="mono">
-                      <strong>{tr.symbol}</strong>
-                    </td>
-                    <td>
-                      <span className="tag">{tr.asset_class}</span>
-                    </td>
-                    <td className="mono">{tr.strategy_id}</td>
-                    <td className="mono">{tr.side.toUpperCase()}</td>
-                    <td className={`mono ${tr.net_pnl >= 0 ? "pos" : "neg"}`}>
-                      {tr.net_pnl >= 0 ? "+" : ""}${tr.net_pnl.toFixed(2)}
-                    </td>
-                    <td className={`mono ${tr.r_multiple >= 0 ? "pos" : "neg"}`}>
-                      {tr.r_multiple >= 0 ? "+" : ""}
-                      {tr.r_multiple.toFixed(2)}R
-                    </td>
-                    <td className="mono muted">{tr.regime || "—"}</td>
-                    <td className="mono muted">{tr.exit_reason || "close"}</td>
-                  </tr>
-                ))
+                journal.map((tr) => {
+                  const canonicalId = tr.trade_id.replace(/-tp1$/, "");
+                  return (
+                    <tr key={tr.trade_id}>
+                      <td className="mono muted">{tr.closed_at.slice(5, 16).replace("T", " ")}</td>
+                      <td className="mono">
+                        <strong>{tr.symbol}</strong>
+                      </td>
+                      <td>
+                        <span className="tag">{tr.asset_class}</span>
+                      </td>
+                      <td className="mono">{tr.strategy_id}</td>
+                      <td className="mono">{tr.side.toUpperCase()}</td>
+                      <td className={`mono ${tr.net_pnl >= 0 ? "pos" : "neg"}`}>
+                        {tr.net_pnl >= 0 ? "+" : ""}${tr.net_pnl.toFixed(2)}
+                      </td>
+                      <td className={`mono ${tr.r_multiple >= 0 ? "pos" : "neg"}`}>
+                        {tr.r_multiple >= 0 ? "+" : ""}
+                        {tr.r_multiple.toFixed(2)}R
+                      </td>
+                      <td className="mono muted">{tr.regime || "—"}</td>
+                      <td className="mono muted">{tr.exit_reason || "close"}</td>
+                      <td>
+                        {onOpenTradeTimeline ? (
+                          <button
+                            type="button"
+                            className="btn btn-sm"
+                            onClick={() => onOpenTradeTimeline(canonicalId)}
+                          >
+                            Timeline →
+                          </button>
+                        ) : (
+                          "—"
+                        )}
+                      </td>
+                    </tr>
+                  );
+                })
               )}
             </tbody>
           </table>

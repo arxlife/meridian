@@ -50,25 +50,48 @@ class AlpacaAdapter(BrokerAdapter):
 
     @staticmethod
     def normalize_symbol(symbol: str) -> str:
-        up = symbol.upper()
+        up = symbol.upper().strip()
         if up.endswith("-USD"):
             return up.replace("-USD", "/USD")
-        return up
+        return up.replace(" ", "")
+
+    @staticmethod
+    def _classify_symbol(symbol: str) -> AssetClass:
+        from meridian.risk.asset_rules import is_occ_option_symbol
+
+        up = symbol.upper().strip()
+        if "/" in up or up.endswith("-USD"):
+            return AssetClass.CRYPTO
+        if is_occ_option_symbol(up):
+            return AssetClass.OPTIONS
+        return AssetClass.EQUITY
 
     def build_order_payload(self, req: OrderRequest) -> dict[str, Any]:
+        sym = self.normalize_symbol(req.symbol)
+        ac = req.asset_class or self._classify_symbol(sym)
+        qty_f = float(req.qty or 0.0)
+        is_whole = qty_f >= 1.0 and abs(qty_f - round(qty_f)) < 1e-6
+
         payload: dict[str, Any] = {
-            "symbol": self.normalize_symbol(req.symbol),
-            "qty": str(req.qty),
+            "symbol": sym,
+            "qty": str(int(round(qty_f)) if is_whole else qty_f),
             "side": req.side.value,
             "type": req.order_type.value,
-            "time_in_force": "gtc" if req.asset_class == AssetClass.CRYPTO else "day",
+            "time_in_force": "gtc" if ac == AssetClass.CRYPTO else "day",
         }
         if req.limit_price is not None:
-            payload["limit_price"] = str(req.limit_price)
+            payload["limit_price"] = str(round(req.limit_price, 2))
         if req.stop_price is not None:
-            payload["stop_price"] = str(req.stop_price)
+            payload["stop_price"] = str(round(req.stop_price, 2))
         if req.client_order_id:
             payload["client_order_id"] = req.client_order_id
+
+        # Alpaca native bracket orders support whole-share equities cleanly
+        if ac == AssetClass.EQUITY and is_whole and req.stop_loss is not None and req.order_type in {OrderType.MARKET, OrderType.LIMIT}:
+            payload["order_class"] = "bracket"
+            payload["stop_loss"] = {"stop_price": str(round(req.stop_loss, 2))}
+            if req.take_profit is not None:
+                payload["take_profit"] = {"limit_price": str(round(req.take_profit, 2))}
         return payload
 
     async def health_check(self) -> dict[str, Any]:
@@ -148,15 +171,17 @@ class AlpacaAdapter(BrokerAdapter):
         for p in rows:
             qty = abs(float(p["qty"]))
             side = "long" if p.get("side", "long") == "long" else "short"
+            ac = self._classify_symbol(p["symbol"])
             out.append(
                 Position(
-                    symbol=p["symbol"],
-                    asset_class=AssetClass.CRYPTO if "/" in p["symbol"] else AssetClass.EQUITY,
+                    symbol=p["symbol"].replace("/", "-"),
+                    asset_class=ac,
                     broker=self.adapter_id,
                     qty=qty,
                     side=side,
                     avg_entry_price=float(p["avg_entry_price"]),
                     market_price=float(p["current_price"]),
+                    contract_multiplier=100.0 if ac == AssetClass.OPTIONS else 1.0,
                     unrealized_pnl=float(p["unrealized_pl"]),
                     opened_at=now,
                     updated_at=now,
@@ -174,17 +199,20 @@ class AlpacaAdapter(BrokerAdapter):
         out: list[Order] = []
         for o in rows:
             status_map = {"filled": OrderStatus.FILLED, "canceled": OrderStatus.CANCELED, "rejected": OrderStatus.REJECTED, "partially_filled": OrderStatus.PARTIALLY_FILLED}
+            otype_str = o["type"] if o["type"] in {"market", "limit", "stop", "stop_limit"} else "market"
             out.append(
                 Order(
                     order_id=o["id"],
                     client_order_id=o.get("client_order_id"),
                     broker=self.adapter_id,
-                    symbol=o["symbol"],
-                    asset_class=AssetClass.CRYPTO if "/" in o["symbol"] else AssetClass.EQUITY,
+                    symbol=o["symbol"].replace("/", "-"),
+                    asset_class=self._classify_symbol(o["symbol"]),
                     side=OrderSide(o["side"]),
-                    order_type=OrderType(o["type"]),
+                    order_type=OrderType(otype_str),
                     qty=float(o["qty"]),
                     filled_qty=float(o.get("filled_qty") or 0.0),
+                    limit_price=float(o["limit_price"]) if o.get("limit_price") else None,
+                    stop_price=float(o["stop_price"]) if o.get("stop_price") else None,
                     avg_fill_price=float(o["filled_avg_price"]) if o.get("filled_avg_price") else None,
                     status=status_map.get(o["status"], OrderStatus.NEW),
                     created_at=o["created_at"],
@@ -194,7 +222,38 @@ class AlpacaAdapter(BrokerAdapter):
         return out
 
     async def get_fills(self, limit: int = 100) -> list[Fill]:
-        return []
+        if not self.is_configured():
+            return []
+        try:
+            async with httpx.AsyncClient(timeout=6.0) as client:
+                r = await client.get(
+                    f"{self.base_url}/v2/account/activities/FILL",
+                    params={"page_size": limit},
+                    headers=self._headers(),
+                )
+                r.raise_for_status()
+                rows = r.json()
+        except Exception:
+            return []
+        out: list[Fill] = []
+        for row in rows:
+            sym = str(row.get("symbol", ""))
+            out.append(
+                Fill(
+                    fill_id=str(row.get("id", f"alp-f-{uuid.uuid4().hex[:8]}")),
+                    order_id=str(row.get("order_id", "")),
+                    broker=self.adapter_id,
+                    symbol=sym.replace("/", "-"),
+                    asset_class=self._classify_symbol(sym),
+                    side=OrderSide.BUY if row.get("side") == "buy" else OrderSide.SELL,
+                    qty=float(row.get("qty") or 0.0),
+                    price=float(row.get("price") or 0.0),
+                    commission=0.0,
+                    realized_pnl=0.0,
+                    timestamp=str(row.get("transaction_time", _now_iso())),
+                )
+            )
+        return out[:limit]
 
     async def place_order(self, req: OrderRequest) -> Order:
         if not self.is_configured():
@@ -209,12 +268,18 @@ class AlpacaAdapter(BrokerAdapter):
             client_order_id=o.get("client_order_id"),
             broker=self.adapter_id,
             symbol=req.symbol.upper(),
-            asset_class=req.asset_class or AssetClass.EQUITY,
+            asset_class=req.asset_class or self._classify_symbol(req.symbol),
             side=req.side,
             order_type=req.order_type,
             qty=float(req.qty or 0.0),
+            limit_price=req.limit_price,
+            stop_price=req.stop_price,
+            stop_loss=req.stop_loss,
+            take_profit=req.take_profit,
             status=OrderStatus.NEW,
             strategy_id=req.strategy_id,
+            trade_id=req.trade_id,
+            signal_id=req.signal_id,
             created_at=_now_iso(),
             updated_at=_now_iso(),
         )
@@ -252,7 +317,7 @@ class AlpacaAdapter(BrokerAdapter):
             order_id=o.get("id", f"alp-{uuid.uuid4().hex[:10]}"),
             broker=self.adapter_id,
             symbol=symbol.upper(),
-            asset_class=AssetClass.EQUITY,
+            asset_class=self._classify_symbol(symbol),
             side=OrderSide(o.get("side", "sell")),
             order_type=OrderType.MARKET,
             qty=float(o.get("qty", 0.0)),
@@ -261,3 +326,34 @@ class AlpacaAdapter(BrokerAdapter):
             created_at=_now_iso(),
             updated_at=_now_iso(),
         )
+
+    async def sync_stop_order(
+        self,
+        symbol: str,
+        side: str,
+        qty: float,
+        stop_price: float,
+        existing_order_id: Optional[str] = None,
+        asset_class: AssetClass = AssetClass.EQUITY,
+    ) -> Optional[str]:
+        if not self.is_configured():
+            return existing_order_id
+        # Crypto & Options do not support GTC trailing stop orders consistently via Alpaca bracket; protect equity/whole-share stops
+        if existing_order_id:
+            try:
+                await self.cancel_order(existing_order_id)
+            except Exception:
+                pass
+        exit_side = OrderSide.SELL if side == "long" else OrderSide.BUY
+        stop_ord = await self.place_order(
+            OrderRequest(
+                symbol=symbol.upper(),
+                side=exit_side,
+                qty=qty,
+                order_type=OrderType.STOP,
+                stop_price=round(stop_price, 2),
+                asset_class=asset_class,
+                broker=self.adapter_id,
+            )
+        )
+        return stop_ord.order_id

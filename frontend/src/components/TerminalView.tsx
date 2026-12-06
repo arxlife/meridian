@@ -34,6 +34,7 @@ interface TerminalViewProps {
   activeBroker: string;
   onRefresh: () => Promise<void>;
   onNotify: (msg: string, isError?: boolean) => void;
+  onOpenTradeTimeline?: (tradeId: string) => void;
 }
 
 export const TerminalView: React.FC<TerminalViewProps> = ({
@@ -53,6 +54,7 @@ export const TerminalView: React.FC<TerminalViewProps> = ({
   activeBroker,
   onRefresh,
   onNotify,
+  onOpenTradeTimeline,
 }) => {
   const [assetFilter, setAssetFilter] = useState<"all" | AssetClass>("all");
   const [wlCategory, setWlCategory] = useState<"all" | "paper" | "live" | "custom">("all");
@@ -760,15 +762,30 @@ export const TerminalView: React.FC<TerminalViewProps> = ({
                           {p.unrealized_pnl >= 0 ? "+" : ""}${p.unrealized_pnl.toFixed(2)}
                         </td>
                         <td>
-                          <button
-                            className="btn btn-sm btn-crimson"
-                            onClick={(e) => {
-                              e.stopPropagation();
-                              void handleClosePosition(p.symbol);
-                            }}
-                          >
-                            Close
-                          </button>
+                          <div className="row" style={{ gap: 4 }}>
+                            {onOpenTradeTimeline && p.trade_id && (
+                              <button
+                                type="button"
+                                className="btn btn-sm"
+                                title="Inspect signal gates & trade timeline"
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  onOpenTradeTimeline(p.trade_id!);
+                                }}
+                              >
+                                Timeline
+                              </button>
+                            )}
+                            <button
+                              className="btn btn-sm btn-crimson"
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                void handleClosePosition(p.symbol);
+                              }}
+                            >
+                              Close
+                            </button>
+                          </div>
                         </td>
                       </tr>
                     );

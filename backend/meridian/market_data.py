@@ -49,6 +49,8 @@ DEFAULT_UNIVERSE: tuple[SymbolSpec, ...] = (
     SymbolSpec("AMD", AssetClass.EQUITY, 138.0, 0.44, 2.5, 1.0, 220_000.0, "QQQ", 154),
     SymbolSpec("IWM", AssetClass.EQUITY, 228.0, 0.22, 2.0, 1.0, 185_000.0, "SPY", 165),
     SymbolSpec("PLTR", AssetClass.EQUITY, 68.0, 0.56, 3.5, 1.0, 290_000.0, "QQQ", 176),
+    SymbolSpec("MES", AssetClass.FUTURES, 6_045.0, 0.16, 1.5, 5.0, 140_000.0, "MNQ", 187),
+    SymbolSpec("MNQ", AssetClass.FUTURES, 21_340.0, 0.22, 2.0, 2.0, 115_000.0, "MES", 198),
 )
 
 
@@ -122,7 +124,7 @@ class MarketDataHub:
             "live",
             "High-liquidity symbols approved for live broker routing",
         )
-        for s in ("SPY", "QQQ", "NVDA", "AMD", "BTC-USD", "ES"):
+        for s in ("SPY", "QQQ", "NVDA", "AMD", "BTC-USD", "ES", "MES"):
             self.db.add_watchlist_symbol("wl-live-core", s)
 
         self.db.upsert_watchlist(
@@ -131,16 +133,16 @@ class MarketDataHub:
             "custom",
             "High-volatility intraday & 24/7 crypto scalping focus list",
         )
-        for s in ("NVDA", "AMD", "PLTR", "BTC-USD", "SOL-USD", "ES", "NQ"):
+        for s in ("NVDA", "AMD", "PLTR", "BTC-USD", "SOL-USD", "ES", "NQ", "MES", "MNQ"):
             self.db.add_watchlist_symbol("wl-custom-scalp", s)
 
         self.db.upsert_watchlist(
             "wl-futures-fx",
             "Futures & Forex Desk",
             "custom",
-            "Whole-contract CME futures and FX pairs for larger capital tiers",
+            "Micro & standard CME futures and FX pairs",
         )
-        for s in ("ES", "NQ", "GC", "CL", "EUR-USD"):
+        for s in ("MES", "MNQ", "ES", "NQ", "GC", "CL", "EUR-USD"):
             self.db.add_watchlist_symbol("wl-futures-fx", s)
 
     def _generate_bars_for_spec(self, spec: SymbolSpec, n_bars: int, market_factor: Optional[np.ndarray] = None) -> list[Bar]:

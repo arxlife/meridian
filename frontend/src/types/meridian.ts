@@ -90,6 +90,7 @@ export interface Position {
   breakeven_activated: boolean;
   stop_mode?: string;
   strategy_id?: string | null;
+  trade_id?: string | null;
   opened_at: string;
   updated_at: string;
 }
@@ -158,6 +159,12 @@ export interface StrategyInfo {
   rules?: CustomStrategyRules | null;
 }
 
+export interface SignalGateResult {
+  gate: string;
+  passed: boolean;
+  detail: string;
+}
+
 export interface StrategySignal {
   signal_id: string;
   strategy_id: string;
@@ -170,6 +177,35 @@ export interface StrategySignal {
   reason: string;
   metadata: Record<string, unknown>;
   timestamp: string;
+  asset_class?: string;
+  status?: "evaluated" | "executed" | "blocked" | "skipped" | "flipped_exit" | "simulated_ready" | string;
+  executed?: boolean;
+  executed_at?: string | null;
+  execution_order_id?: string | null;
+  trade_id?: string | null;
+  decision_reason?: string | null;
+  decision_gates?: SignalGateResult[];
+  effective_confidence?: number | null;
+  regime?: string | null;
+  confluence_votes?: number;
+  broker?: string | null;
+  mode?: string | null;
+}
+
+export interface SignalStats {
+  total: number;
+  executed: number;
+  blocked: number;
+  skipped: number;
+  flipped_exit: number;
+  simulated_ready: number;
+  execution_rate_pct: number;
+  top_blockers: Array<{ gate: string; count: number }>;
+}
+
+export interface SignalFeedPayload {
+  signals: StrategySignal[];
+  stats: SignalStats;
 }
 
 export interface WalkForwardFoldResult {
@@ -323,6 +359,7 @@ export interface SnapshotFrame {
   fills: Fill[];
   equity_curve: EquityPoint[];
   sentiment: SentimentSummary;
+  recent_signals?: StrategySignal[];
 }
 
 export type SettingCategory = "core" | "risk" | "brokers" | "ai" | "custom";
@@ -570,6 +607,188 @@ export interface BacktestProgressEvent {
   current_bar?: number;
   total_bars?: number;
   status: string;
+}
+
+export interface TradeEvent {
+  event_id: string;
+  trade_id: string;
+  symbol: string;
+  asset_class: string;
+  broker: string;
+  strategy_id?: string | null;
+  event_type: string;
+  title: string;
+  detail: string;
+  price?: number | null;
+  qty?: number | null;
+  stop_loss?: number | null;
+  take_profit?: number | null;
+  stop_mode?: string | null;
+  r_multiple?: number | null;
+  pnl?: number | null;
+  order_id?: string | null;
+  signal_id?: string | null;
+  metadata: Record<string, unknown>;
+  timestamp: string;
+}
+
+export interface TradeTimelineSummary {
+  trade_id: string;
+  status: "open" | "closed" | string;
+  symbol: string;
+  asset_class: string;
+  broker: string;
+  strategy_id: string;
+  side: string;
+  qty: number;
+  entry_price: number;
+  exit_price?: number | null;
+  market_price: number;
+  stop_loss?: number | null;
+  take_profit?: number | null;
+  take_profit_1?: number | null;
+  partial_tp_taken: boolean;
+  stop_mode?: string | null;
+  net_pnl: number;
+  unrealized_pnl?: number;
+  realized_pnl?: number;
+  commission: number;
+  r_multiple: number;
+  hold_seconds?: number;
+  opened_at: string;
+  closed_at?: string | null;
+  exit_reason?: string | null;
+  regime?: string | null;
+  event_count: number;
+}
+
+export interface TradeTimelineDetail {
+  trade: TradeTimelineSummary | null;
+  events: TradeEvent[];
+  signals: StrategySignal[];
+  bars: Bar[];
+}
+
+export interface ComplianceAssetStatus {
+  status: string;
+  paper_ready: boolean;
+  live_ready: boolean;
+  summary: string;
+  issues: string[];
+}
+
+export interface ComplianceReadiness {
+  account_type: string;
+  equity: number;
+  cash: number;
+  settled_cash: number;
+  unsettled_cash_t1: number;
+  day_trades_5d: number;
+  pdt_limit?: number | null;
+  active_broker: string;
+  market_data_mode: string;
+  cme_session: {
+    is_halted: boolean;
+    in_flatten_window?: boolean;
+    mins_to_close?: number | null;
+    session_phase: string;
+  };
+  assets: {
+    equity: ComplianceAssetStatus;
+    crypto: ComplianceAssetStatus;
+    futures: ComplianceAssetStatus;
+    options: ComplianceAssetStatus;
+  };
+}
+
+export interface LiveOptionContract {
+  occ_symbol: string;
+  underlying: string;
+  expiry: string;
+  dte_days: number;
+  strike: number;
+  option_type: "call" | "put";
+  bid: number;
+  ask: number;
+  mid: number;
+  last: number;
+  spread_pct: number;
+  volume: number;
+  open_interest: number;
+  iv: number;
+  delta: number;
+  gamma: number;
+  vega: number;
+  theta: number;
+  is_live: boolean;
+}
+
+export interface LiveOptionChainRow {
+  strike: number;
+  iv: number;
+  moneyness_pct: number;
+  call: LiveOptionContract;
+  put: LiveOptionContract;
+}
+
+export interface LiveOptionChain {
+  symbol: string;
+  spot: number;
+  source: string;
+  is_live: boolean;
+  expirations: string[];
+  selected_expiry: string;
+  dte_days: number;
+  atm_iv: number;
+  realized_vol: number;
+  vrp_ratio: number;
+  put_call_skew_25d: number;
+  calls: LiveOptionContract[];
+  puts: LiveOptionContract[];
+  chain: LiveOptionChainRow[];
+}
+
+export interface OptionTradeSelection {
+  chain_source?: string;
+  is_live?: boolean;
+  selected: boolean;
+  structure: "single_leg" | "vertical_debit_spread" | "none" | string;
+  underlying?: string;
+  option_type?: "call" | "put";
+  occ_symbol?: string;
+  short_occ_symbol?: string;
+  spread_label?: string;
+  spread_symbol?: string;
+  expiry?: string;
+  dte_days?: number;
+  qty?: number;
+  limit_price?: number;
+  net_debit?: number;
+  width?: number;
+  stop_loss?: number;
+  take_profit?: number;
+  max_loss?: number;
+  max_profit?: number | null;
+  breakeven?: number;
+  delta?: number;
+  iv?: number;
+  legs?: Array<{
+    occ_symbol: string;
+    side: "buy" | "sell";
+    qty: number;
+    limit_price: number;
+    strike?: number;
+    option_type?: "call" | "put";
+    delta?: number;
+  }>;
+  reason: string;
+}
+
+export interface OptionOrderResponse {
+  trade_id: string;
+  structure: string;
+  selection: OptionTradeSelection;
+  orders: Order[];
 }
 
 export interface AttributionGroup {

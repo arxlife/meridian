@@ -86,6 +86,8 @@ class OrderRequest(BaseModel):
     stop_loss: Optional[float] = None
     take_profit: Optional[float] = None
     client_order_id: Optional[str] = None
+    trade_id: Optional[str] = None
+    signal_id: Optional[str] = None
     auto_size: bool = False
     meta: dict[str, Any] = Field(default_factory=dict)
 
@@ -105,6 +107,8 @@ class Order(BaseModel):
     avg_fill_price: Optional[float] = None
     status: OrderStatus
     strategy_id: Optional[str] = None
+    trade_id: Optional[str] = None
+    signal_id: Optional[str] = None
     stop_loss: Optional[float] = None
     take_profit: Optional[float] = None
     reason: Optional[str] = None
@@ -152,6 +156,8 @@ class Position(BaseModel):
     breakeven_activated: bool = False
     stop_mode: str = "initial"
     strategy_id: Optional[str] = None
+    trade_id: Optional[str] = None
+    broker_stop_order_id: Optional[str] = None
     opened_at: str
     updated_at: str
 
@@ -181,6 +187,42 @@ class StrategySignal(BaseModel):
     stop_loss: Optional[float] = None
     take_profit: Optional[float] = None
     reason: str
+    metadata: dict[str, Any] = Field(default_factory=dict)
+    timestamp: str
+    asset_class: str = "equity"
+    status: str = "evaluated"
+    executed: bool = False
+    executed_at: Optional[str] = None
+    execution_order_id: Optional[str] = None
+    trade_id: Optional[str] = None
+    decision_reason: Optional[str] = None
+    decision_gates: list[dict[str, Any]] = Field(default_factory=list)
+    effective_confidence: Optional[float] = None
+    regime: Optional[str] = None
+    confluence_votes: int = 1
+    broker: Optional[str] = None
+    mode: Optional[str] = None
+
+
+class TradeEvent(BaseModel):
+    event_id: str
+    trade_id: str
+    symbol: str
+    asset_class: str = "equity"
+    broker: str = "paper"
+    strategy_id: Optional[str] = None
+    event_type: str
+    title: str
+    detail: str = ""
+    price: Optional[float] = None
+    qty: Optional[float] = None
+    stop_loss: Optional[float] = None
+    take_profit: Optional[float] = None
+    stop_mode: Optional[str] = None
+    r_multiple: Optional[float] = None
+    pnl: Optional[float] = None
+    order_id: Optional[str] = None
+    signal_id: Optional[str] = None
     metadata: dict[str, Any] = Field(default_factory=dict)
     timestamp: str
 

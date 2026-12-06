@@ -3,6 +3,7 @@ import React from "react";
 export type NavTab =
   | "terminal"
   | "desks"
+  | "signals"
   | "strategies"
   | "backtest"
   | "autonomy"
@@ -23,6 +24,7 @@ interface SidebarProps {
 const NAV_ITEMS: Array<{ id: NavTab; label: string; badgeKey?: "pos" | "strat" | "const"; badgeText?: string }> = [
   { id: "terminal", label: "Execution Terminal", badgeKey: "pos" },
   { id: "desks", label: "Trade Desks", badgeKey: "const", badgeText: "4+" },
+  { id: "signals", label: "Signals & Timeline", badgeKey: "const", badgeText: "LIVE" },
   { id: "strategies", label: "Strategies & Lab", badgeKey: "strat" },
   { id: "backtest", label: "Backtest & Data", badgeKey: "const", badgeText: "SIM" },
   { id: "autonomy", label: "Autonomy Journal", badgeKey: "const", badgeText: "LOG" },

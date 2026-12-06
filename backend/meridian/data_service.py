@@ -25,7 +25,7 @@ _YAHOO_FX_MAP: dict[str, str] = {
     "USD-CAD": "USDCAD=X",
     "USD-CHF": "USDCHF=X",
 }
-_YAHOO_FUTURES: set[str] = {"ES", "NQ", "MES", "MNQ", "RTY", "YM", "GC", "SI", "CL", "NG", "ZB", "ZN"}
+_YAHOO_FUTURES: set[str] = {"ES", "NQ", "MES", "MNQ", "RTY", "M2K", "YM", "MYM", "GC", "MGC", "SI", "CL", "MCL", "NG", "ZB", "ZN"}
 
 
 def _yahoo_symbol(sym: str) -> str:
@@ -60,6 +60,8 @@ CATALOG_INSTRUMENTS: tuple[dict[str, Any], ...] = (
     # Futures
     {"symbol": "MES", "name": "Micro E-mini S&P 500", "asset_class": "futures", "exchange": "CME", "contract_multiplier": 5.0, "spread_bps": 1.5, "base_price": 6045.0, "annual_vol": 0.16, "pair_benchmark": "MNQ"},
     {"symbol": "MNQ", "name": "Micro E-mini Nasdaq 100", "asset_class": "futures", "exchange": "CME", "contract_multiplier": 2.0, "spread_bps": 2.0, "base_price": 21340.0, "annual_vol": 0.22, "pair_benchmark": "MES"},
+    {"symbol": "MGC", "name": "Micro Gold Futures (10 oz)", "asset_class": "futures", "exchange": "COMEX", "contract_multiplier": 10.0, "spread_bps": 2.5, "base_price": 2665.0, "annual_vol": 0.17, "pair_benchmark": "GC"},
+    {"symbol": "MCL", "name": "Micro Crude Oil WTI", "asset_class": "futures", "exchange": "NYMEX", "contract_multiplier": 100.0, "spread_bps": 3.5, "base_price": 70.4, "annual_vol": 0.34, "pair_benchmark": "CL"},
     {"symbol": "RTY", "name": "E-mini Russell 2000", "asset_class": "futures", "exchange": "CME", "contract_multiplier": 50.0, "spread_bps": 2.5, "base_price": 2415.0, "annual_vol": 0.22, "pair_benchmark": "ES"},
     {"symbol": "YM", "name": "E-mini Dow ($5)", "asset_class": "futures", "exchange": "CBOT", "contract_multiplier": 5.0, "spread_bps": 2.0, "base_price": 44820.0, "annual_vol": 0.15, "pair_benchmark": "ES"},
     {"symbol": "SI", "name": "Silver Futures", "asset_class": "futures", "exchange": "COMEX", "contract_multiplier": 5000.0, "spread_bps": 3.5, "base_price": 31.4, "annual_vol": 0.28, "pair_benchmark": "GC"},
@@ -72,12 +74,16 @@ CATALOG_INSTRUMENTS: tuple[dict[str, Any], ...] = (
 
 
 def _infer_asset_class(symbol: str) -> str:
+    from meridian.risk.asset_rules import is_occ_option_symbol
+
     up = symbol.upper()
+    if is_occ_option_symbol(up):
+        return "options"
     if "-USD" in up or "/USD" in up or up.endswith("USDT"):
         if up in {"EUR-USD", "GBP-USD", "USD-JPY", "AUD-USD", "USD-CAD", "USD-CHF"}:
             return "forex"
         return "crypto"
-    if up in {"ES", "NQ", "MES", "MNQ", "RTY", "YM", "GC", "SI", "CL", "NG", "ZB", "ZN"}:
+    if up in _YAHOO_FUTURES:
         return "futures"
     return "equity"
 

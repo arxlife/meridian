@@ -29,6 +29,7 @@ class AdapterRegistry:
         getenv: Callable[[str, str], str] = os.getenv,
     ) -> None:
         self.settings = settings
+        self.market_data = market_data
         self.db = db
         self._getenv = getenv
         self.paper = PaperAdapter(settings=settings, market_data=market_data, db=db)
@@ -43,7 +44,7 @@ class AdapterRegistry:
         self._adapters = {
             "paper": self.paper,
             "alpaca": AlpacaAdapter(getenv=getenv),
-            "kraken": KrakenAdapter(getenv=getenv),
+            "kraken": KrakenAdapter(getenv=getenv, market_data=self.market_data),
             "ibkr": IBKRAdapter(getenv=getenv),
             "tradovate": TradovateAdapter(getenv=getenv),
             "ninjatrader": NinjaTraderAdapter(getenv=getenv),

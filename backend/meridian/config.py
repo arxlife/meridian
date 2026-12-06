@@ -80,6 +80,23 @@ class Settings:
     paper_slippage_bps: float = 3.0
     paper_commission_bps: float = 1.0
 
+    # US Compliance & Multi-Asset Readiness
+    account_type: str = "cash"  # "cash" (T+1, no PDT) | "margin" (PDT < $25k)
+    pdt_guard_enabled: bool = True
+    gfv_guard_enabled: bool = True
+    crypto_allow_short: bool = False
+    crypto_prefer_maker_limit: bool = True
+    futures_intraday_only_under_overnight: bool = True
+    futures_max_margin_pct: float = 0.40
+    futures_flatten_mins_before_close: int = 15
+    options_auto_trade_contracts: bool = False
+    options_min_dte: int = 14
+    options_max_dte: int = 45
+    options_exit_dte: int = 2
+    options_max_spread_pct: float = 0.12
+    options_min_oi: int = 100
+    options_prefer_vertical_spreads: bool = True
+
     # AI harness defaults
     default_ai_harness: str = "openrouter"
 
@@ -138,5 +155,20 @@ class Settings:
             sentiment_veto_threshold=_env_float("MERIDIAN_SENTIMENT_VETO_THRESHOLD", -0.75, getenv),
             paper_slippage_bps=_env_float("MERIDIAN_PAPER_SLIPPAGE_BPS", 3.0, getenv),
             paper_commission_bps=_env_float("MERIDIAN_PAPER_COMMISSION_BPS", 1.0, getenv),
+            account_type=_env_str("MERIDIAN_ACCOUNT_TYPE", "cash", getenv).lower(),
+            pdt_guard_enabled=_env_bool("MERIDIAN_PDT_GUARD", True, getenv),
+            gfv_guard_enabled=_env_bool("MERIDIAN_GFV_GUARD", True, getenv),
+            crypto_allow_short=_env_bool("MERIDIAN_CRYPTO_ALLOW_SHORT", False, getenv),
+            crypto_prefer_maker_limit=_env_bool("MERIDIAN_CRYPTO_MAKER_LIMIT", True, getenv),
+            futures_intraday_only_under_overnight=_env_bool("MERIDIAN_FUTURES_INTRADAY_ONLY", True, getenv),
+            futures_max_margin_pct=_env_float("MERIDIAN_FUTURES_MAX_MARGIN_PCT", 0.40, getenv),
+            futures_flatten_mins_before_close=_env_int("MERIDIAN_FUTURES_FLATTEN_MINS", 15, getenv),
+            options_auto_trade_contracts=_env_bool("MERIDIAN_OPTIONS_AUTO_CONTRACTS", False, getenv),
+            options_min_dte=_env_int("MERIDIAN_OPTIONS_MIN_DTE", 14, getenv),
+            options_max_dte=_env_int("MERIDIAN_OPTIONS_MAX_DTE", 45, getenv),
+            options_exit_dte=_env_int("MERIDIAN_OPTIONS_EXIT_DTE", 2, getenv),
+            options_max_spread_pct=_env_float("MERIDIAN_OPTIONS_MAX_SPREAD_PCT", 0.12, getenv),
+            options_min_oi=_env_int("MERIDIAN_OPTIONS_MIN_OI", 100, getenv),
+            options_prefer_vertical_spreads=_env_bool("MERIDIAN_OPTIONS_VERTICAL_SPREADS", True, getenv),
             default_ai_harness=_env_str("MERIDIAN_AI_HARNESS", "openrouter", getenv),
         )

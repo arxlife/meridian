@@ -52,6 +52,39 @@ class BrokerAdapter(ABC):
     async def close_position(self, symbol: str, reason: str = "manual_close") -> Optional[Order]:
         """Flatten an existing position by symbol."""
 
+    async def partial_close_position(
+        self,
+        symbol: str,
+        fraction: float = 0.60,
+        reason: str = "risk:partial_take_profit",
+    ) -> Optional[Order]:
+        """Scale out part of an open position (implemented by adapters supporting fractional/multi-unit exits)."""
+        return None
+
+    async def sync_stop_order(
+        self,
+        symbol: str,
+        side: str,
+        qty: float,
+        stop_price: float,
+        existing_order_id: Optional[str] = None,
+        asset_class: AssetClass = AssetClass.EQUITY,
+    ) -> Optional[str]:
+        """Replace or submit a broker-side protective stop order and return its order ID."""
+        return existing_order_id
+
+    async def place_multi_leg_order(
+        self,
+        legs: list[OrderRequest],
+        limit_price: Optional[float] = None,
+        meta: Optional[dict[str, Any]] = None,
+    ) -> list[Order]:
+        """Submit a multi-leg spread (falls back to sequential legs unless overridden)."""
+        out: list[Order] = []
+        for leg in legs:
+            out.append(await self.place_order(leg))
+        return out
+
     def descriptor(self, active_broker: str) -> dict[str, Any]:
         return {
             "adapter_id": self.adapter_id,
