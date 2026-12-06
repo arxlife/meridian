@@ -382,9 +382,9 @@ export const StrategiesLabView: React.FC<StrategiesLabViewProps> = ({ quotes, on
       {/* Strategy Registry Grid */}
       <section className="panel" style={{ marginBottom: 12 }}>
         <div className="panel-header">
-          <div className="row" style={{ gap: 10 }}>
+          <div className="row" style={{ gap: 10, flexWrap: "wrap", minWidth: 0 }}>
             <h2 className="panel-title">Strategy Registry ({strategies.length} Active Models)</h2>
-            <div className="pill-tabs">
+            <div className="pill-tabs pill-tabs-scroll">
               <button
                 type="button"
                 className={`pill-tab ${studioTab === "lab" ? "active" : ""}`}

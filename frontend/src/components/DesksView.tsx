@@ -86,7 +86,7 @@ export const DesksView: React.FC<DesksViewProps> = ({
         <div className="panel-header">
           <div className="row" style={{ gap: 8, flexWrap: "wrap" }}>
             <h2 className="panel-title">Trade-Type Desks</h2>
-            <div className="pill-tabs">
+            <div className="pill-tabs pill-tabs-scroll">
               {DESK_TABS.map((t) => (
                 <button
                   key={t.id}
@@ -103,7 +103,7 @@ export const DesksView: React.FC<DesksViewProps> = ({
               ))}
             </div>
           </div>
-          <div className="row" style={{ gap: 6 }}>
+          <div className="row" style={{ gap: 6, flexWrap: "wrap" }}>
             {assetClass === "options" && (
               <button type="button" className="btn btn-sm btn-primary" onClick={onOpenOptionsTab}>
                 Open Option Chain & Greeks
@@ -118,7 +118,7 @@ export const DesksView: React.FC<DesksViewProps> = ({
         {/* Dynamic Strategy Pills for selected Desk */}
         {summary && (
           <div style={{ padding: "8px 12px", borderBottom: "1px solid var(--border-subtle)" }}>
-            <div className="pill-tabs">
+            <div className="pill-tabs pill-tabs-scroll">
               <button
                 type="button"
                 className={`pill-tab ${strategyFilter === "all" ? "active" : ""}`}

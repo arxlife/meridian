@@ -7,6 +7,7 @@ import type {
   OptionTradeSelection,
   Quote,
 } from "../types/meridian";
+import { useContainerWidth } from "../utils/useContainerWidth";
 
 interface OptionsViewProps {
   selectedSymbol: string;
@@ -23,6 +24,8 @@ export const OptionsView: React.FC<OptionsViewProps> = ({
   onOpenTradeTimeline,
   onNotify,
 }) => {
+  const [payoffEl, setPayoffEl] = useState<HTMLDivElement | null>(null);
+  const payoffWidth = useContainerWidth(payoffEl, 440);
   const [spot, setSpot] = useState(588.5);
   const [strike, setStrike] = useState(590.0);
   const [dteDays, setDteDays] = useState(30);
@@ -183,7 +186,7 @@ export const OptionsView: React.FC<OptionsViewProps> = ({
     }
     const minP = Math.min(...pts.map((p) => p.pnl), -prem);
     const maxP = Math.max(...pts.map((p) => p.pnl), prem * 1.5, 5);
-    const w = 440;
+    const w = Math.max(280, payoffWidth);
     const h = 150;
     const y0 = 14 + ((maxP - 0) / Math.max(maxP - minP, 1e-6)) * (h - 28);
     const poly = pts
@@ -341,10 +344,12 @@ export const OptionsView: React.FC<OptionsViewProps> = ({
                   2nd Order · Vanna: {greeks.vanna.toFixed(4)} · Charm: {greeks.charm.toFixed(4)} · Volga: {greeks.volga.toFixed(4)}
                 </div>
 
-                <svg viewBox={`0 0 ${payoffSvg.w} ${payoffSvg.h}`} style={{ width: "100%", height: 140, background: "var(--bg-inset)", borderRadius: 4, border: "1px solid var(--border-subtle)" }}>
-                  <line x1={16} y1={payoffSvg.y0} x2={payoffSvg.w - 16} y2={payoffSvg.y0} stroke="rgba(148,163,184,0.28)" strokeDasharray="3 3" />
-                  <polyline fill="none" stroke="#10b981" strokeWidth="2" points={payoffSvg.poly} />
-                </svg>
+                <div ref={setPayoffEl} style={{ width: "100%" }}>
+                  <svg viewBox={`0 0 ${payoffSvg.w} ${payoffSvg.h}`} style={{ width: "100%", height: 145, display: "block", background: "var(--bg-inset)", borderRadius: 4, border: "1px solid var(--border-subtle)" }}>
+                    <line x1={16} y1={payoffSvg.y0} x2={payoffSvg.w - 16} y2={payoffSvg.y0} stroke="rgba(148,163,184,0.28)" strokeDasharray="3 3" />
+                    <polyline fill="none" stroke="#10b981" strokeWidth="2" points={payoffSvg.poly} />
+                  </svg>
+                </div>
               </>
             )}
           </div>

@@ -9,6 +9,7 @@ import type {
   TradeTimelineSummary,
 } from "../types/meridian";
 import { computeDynamicTimeTicks, formatDynamicTimeLabel } from "../utils/timeAxis";
+import { useContainerWidth } from "../utils/useContainerWidth";
 
 interface SignalsViewProps {
   recentSignals?: StrategySignal[];
@@ -49,12 +50,15 @@ function formatDuration(sec?: number): string {
 
 function TradeReplayChart({ detail }: { detail: TradeTimelineDetail }) {
   const { trade, events, bars } = detail;
+  const [wrapEl, setWrapEl] = useState<HTMLDivElement | null>(null);
+  const measuredW = useContainerWidth(wrapEl, 760);
 
   const model = useMemo(() => {
-    const W = 760;
-    const H = 220;
-    const PAD_L = 56;
-    const PAD_R = 16;
+    const W = Math.max(300, measuredW);
+    const compact = W < 500;
+    const H = compact ? 195 : 220;
+    const PAD_L = compact ? 44 : 56;
+    const PAD_R = compact ? 10 : 16;
     const PAD_T = 18;
     const PAD_B = 28;
 
@@ -208,23 +212,25 @@ function TradeReplayChart({ detail }: { detail: TradeTimelineDetail }) {
       startLabel: formatDynamicTimeLabel(plotBars[0].ts, Math.max(0, lastTs - firstTs), true),
       endLabel: formatDynamicTimeLabel(plotBars[plotBars.length - 1].ts, Math.max(0, lastTs - firstTs), true),
     };
-  }, [bars, events, trade]);
+  }, [bars, events, trade, measuredW]);
 
   if (!model) {
     return (
-      <div className="muted mono" style={{ padding: 14, background: "#000000", border: "1px solid var(--border-subtle)", borderRadius: 4 }}>
-        No price bar or event trajectory available to chart for this trade yet.
+      <div ref={setWrapEl} style={{ width: "100%" }}>
+        <div className="muted mono" style={{ padding: 14, background: "#000000", border: "1px solid var(--border-subtle)", borderRadius: 4 }}>
+          No price bar or event trajectory available to chart for this trade yet.
+        </div>
       </div>
     );
   }
 
   return (
-    <div>
+    <div ref={setWrapEl} style={{ width: "100%" }}>
       <svg
         viewBox={`0 0 ${model.W} ${model.H}`}
         style={{
           width: "100%",
-          height: 215,
+          height: model.H,
           background: "#000000",
           border: "1px solid var(--border-subtle)",
           borderRadius: 4,
@@ -301,22 +307,25 @@ function TradeReplayChart({ detail }: { detail: TradeTimelineDetail }) {
           </g>
         ))}
 
-        {model.timeTicks.map((tk) => (
-          <g key={`st-${tk.index}`}>
-            <line x1={tk.x} y1={18} x2={tk.x} y2={model.H - model.PAD_B} stroke="rgba(255,255,255,0.06)" />
-            <text
-              x={tk.x}
-              y={model.H - 8}
-              textAnchor="middle"
-              fill={tk.isMajor ? "#a3a3a3" : "#737373"}
-              fontWeight={tk.isMajor ? 600 : 400}
-              fontSize="9.5"
-              fontFamily="var(--font-mono)"
-            >
-              {tk.label}
-            </text>
-          </g>
-        ))}
+        {model.timeTicks.map((tk, idx, arr) => {
+          const anchor = idx === 0 ? "start" : idx === arr.length - 1 ? "end" : "middle";
+          return (
+            <g key={`st-${tk.index}`}>
+              <line x1={tk.x} y1={18} x2={tk.x} y2={model.H - model.PAD_B} stroke="rgba(255,255,255,0.06)" />
+              <text
+                x={idx === 0 ? Math.max(model.PAD_L, tk.x) : idx === arr.length - 1 ? Math.min(model.W - model.PAD_R, tk.x) : tk.x}
+                y={model.H - 8}
+                textAnchor={anchor}
+                fill={tk.isMajor ? "#a3a3a3" : "#737373"}
+                fontWeight={tk.isMajor ? 600 : 400}
+                fontSize="9.5"
+                fontFamily="var(--font-mono)"
+              >
+                {tk.label}
+              </text>
+            </g>
+          );
+        })}
       </svg>
 
       <div className="row" style={{ gap: 12, flexWrap: "wrap", marginTop: 6, fontSize: 10.5 }} aria-label="Chart Legend">
@@ -562,7 +571,7 @@ export const SignalsView: React.FC<SignalsViewProps> = ({
           {/* Filter Bar */}
           <section className="panel">
             <div className="panel-header" style={{ flexWrap: "wrap", gap: 8 }}>
-              <div className="pill-tabs">
+              <div className="pill-tabs pill-tabs-scroll">
                 {(["all", "equity", "crypto", "futures", "options", "forex"] as const).map((ac) => (
                   <button
                     key={ac}
@@ -574,8 +583,8 @@ export const SignalsView: React.FC<SignalsViewProps> = ({
                   </button>
                 ))}
               </div>
-              <div className="row" style={{ gap: 6, flexWrap: "wrap" }}>
-                <select aria-label="Filter Signal Outcome" value={sigStatus} onChange={(e) => setSigStatus(e.target.value)} style={{ width: 130 }}>
+              <div className="filter-controls">
+                <select aria-label="Filter Signal Outcome" className="filter-select-md" value={sigStatus} onChange={(e) => setSigStatus(e.target.value)}>
                   <option value="all">All Outcomes</option>
                   <option value="executed">Executed</option>
                   <option value="blocked">Blocked</option>
@@ -583,17 +592,17 @@ export const SignalsView: React.FC<SignalsViewProps> = ({
                   <option value="flipped_exit">Flipped Exit</option>
                   <option value="simulated_ready">Ready (Scan)</option>
                 </select>
-                <select aria-label="Filter Signal Side" value={sigAction} onChange={(e) => setSigAction(e.target.value)} style={{ width: 100 }}>
+                <select aria-label="Filter Signal Side" className="filter-select-sm" value={sigAction} onChange={(e) => setSigAction(e.target.value)}>
                   <option value="all">All Sides</option>
                   <option value="buy">BUY</option>
                   <option value="sell">SELL</option>
                 </select>
                 <input
                   type="text"
+                  className="filter-input-search"
                   placeholder="Search symbol / strategy / why..."
                   value={sigSearch}
                   onChange={(e) => setSigSearch(e.target.value)}
-                  style={{ width: 200 }}
                 />
                 <button type="button" className="btn btn-sm" onClick={() => void loadSignals()}>
                   Refresh
@@ -738,7 +747,7 @@ export const SignalsView: React.FC<SignalsViewProps> = ({
               <h2 className="panel-title">Trades ({timelines.length})</h2>
             </div>
             <div className="panel-body" style={{ padding: 8, borderBottom: "1px solid var(--border-subtle)" }}>
-              <div className="pill-tabs" style={{ marginBottom: 6 }}>
+              <div className="pill-tabs pill-tabs-scroll" style={{ marginBottom: 6 }}>
                 {(["all", "equity", "crypto", "futures", "options"] as const).map((ac) => (
                   <button
                     key={ac}
@@ -750,8 +759,8 @@ export const SignalsView: React.FC<SignalsViewProps> = ({
                   </button>
                 ))}
               </div>
-              <div className="row" style={{ gap: 6 }}>
-                <select value={tlStatus} onChange={(e) => setTlStatus(e.target.value)} style={{ flex: 1 }}>
+              <div className="filter-controls">
+                <select value={tlStatus} onChange={(e) => setTlStatus(e.target.value)} className="filter-select-sm">
                   <option value="all">All Status</option>
                   <option value="open">Open</option>
                   <option value="closed">Closed</option>
@@ -760,10 +769,10 @@ export const SignalsView: React.FC<SignalsViewProps> = ({
                 </select>
                 <input
                   type="text"
+                  className="filter-input-search"
                   placeholder="Symbol / ID..."
                   value={tlSearch}
                   onChange={(e) => setTlSearch(e.target.value)}
-                  style={{ flex: 1.4 }}
                 />
               </div>
             </div>

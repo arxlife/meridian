@@ -330,12 +330,12 @@ export const SettingsView: React.FC<SettingsViewProps> = ({ onRefresh, onNotify 
         </div>
       </section>
 
-      <div className="two-col-grid" style={{ gridTemplateColumns: "2fr 1fr" }}>
+      <div className="settings-split-grid">
         {/* Main Variable Editor */}
         <section className="panel">
           <div className="panel-header" style={{ flexWrap: "wrap", gap: 8 }}>
             <h2 className="panel-title">Environment & Credential Vault</h2>
-            <div className="pill-tabs">
+            <div className="pill-tabs pill-tabs-scroll">
               {(Object.keys(CATEGORY_LABELS) as Array<"all" | SettingCategory>).map((cat) => (
                 <button
                   key={cat}
@@ -351,14 +351,16 @@ export const SettingsView: React.FC<SettingsViewProps> = ({ onRefresh, onNotify 
           </div>
 
           <form className="panel-body" onSubmit={handleSaveAll}>
-            <div style={{ display: "flex", gap: 8, marginBottom: 12 }}>
+            <div className="filter-controls" style={{ marginBottom: 12 }}>
               <input
                 id="settings-search-input"
+                className="filter-input-search"
+                style={{ flex: "1 1 180px" }}
                 placeholder="Filter by key, label, or description..."
                 value={search}
                 onChange={(e) => setSearch(e.target.value)}
               />
-              <button id="btn-save-settings" type="submit" disabled={saving} className="btn btn-emerald" style={{ whiteSpace: "nowrap" }}>
+              <button id="btn-save-settings" type="submit" disabled={saving} className="btn btn-emerald">
                 {saving ? "Saving & Reloading..." : "Save & Hot-Reload"}
               </button>
             </div>
@@ -386,14 +388,14 @@ export const SettingsView: React.FC<SettingsViewProps> = ({ onRefresh, onNotify 
                       background: "var(--bg-inset)",
                     }}
                   >
-                    <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8, marginBottom: 6 }}>
-                      <div>
+                    <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", flexWrap: "wrap", gap: 6, marginBottom: 6 }}>
+                      <div style={{ minWidth: 0 }}>
                         <strong style={{ fontSize: 12 }}>{v.label}</strong>{" "}
-                        <span className="mono muted" style={{ fontSize: 11 }}>
+                        <span className="mono muted" style={{ fontSize: 11, wordBreak: "break-all" }}>
                           ({v.key})
                         </span>
                       </div>
-                      <div style={{ display: "flex", gap: 6, alignItems: "center" }}>
+                      <div style={{ display: "flex", gap: 6, alignItems: "center", flexWrap: "wrap" }}>
                         {v.is_secret && <span className="tag tag-amber">ENCRYPTED</span>}
                         <span className={`tag ${sourceTag}`}>{v.source.toUpperCase()}</span>
                         {v.source === "vault" && (

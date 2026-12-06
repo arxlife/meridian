@@ -7,7 +7,7 @@ import { DesksView } from "./components/DesksView";
 import { NewsView } from "./components/NewsView";
 import { OptionsView } from "./components/OptionsView";
 import { SettingsView } from "./components/SettingsView";
-import { Sidebar, type NavTab } from "./components/Sidebar";
+import { NAV_ITEMS, Sidebar, type NavTab } from "./components/Sidebar";
 import { SignalsView } from "./components/SignalsView";
 import { BacktestView } from "./components/BacktestView";
 import { StrategiesLabView } from "./components/StrategiesLabView";
@@ -31,6 +31,7 @@ import type {
 
 export const App: React.FC = () => {
   const [activeTab, setActiveTab] = useState<NavTab>("terminal");
+  const [mobileNavOpen, setMobileNavOpen] = useState(false);
   const [wsConnected, setWsConnected] = useState(false);
   const [status, setStatus] = useState<EngineStatus | null>(null);
   const [account, setAccount] = useState<AccountSnapshot | null>(null);
@@ -49,14 +50,36 @@ export const App: React.FC = () => {
   const [focusedTradeId, setFocusedTradeId] = useState<string | null>(null);
   const [notice, setNotice] = useState<{ text: string; isError: boolean } | null>(null);
 
+  const activeTabLabel = NAV_ITEMS.find((i) => i.id === activeTab)?.shortLabel ?? "Terminal";
+
   const notify = useCallback((text: string, isError = false) => {
     setNotice({ text, isError });
+  }, []);
+
+  const handleSelectTab = useCallback((tab: NavTab) => {
+    setActiveTab(tab);
+    setMobileNavOpen(false);
   }, []);
 
   const handleOpenTradeTimeline = useCallback((tradeId: string) => {
     setFocusedTradeId(tradeId);
     setActiveTab("signals");
+    setMobileNavOpen(false);
   }, []);
+
+  useEffect(() => {
+    if (!mobileNavOpen) return;
+    const prevOverflow = document.body.style.overflow;
+    document.body.style.overflow = "hidden";
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") setMobileNavOpen(false);
+    };
+    window.addEventListener("keydown", onKey);
+    return () => {
+      document.body.style.overflow = prevOverflow;
+      window.removeEventListener("keydown", onKey);
+    };
+  }, [mobileNavOpen]);
 
   const refreshState = useCallback(async () => {
     try {
@@ -178,6 +201,9 @@ export const App: React.FC = () => {
         account={account}
         adapters={adapters}
         wsConnected={wsConnected}
+        activeTabLabel={activeTabLabel}
+        mobileNavOpen={mobileNavOpen}
+        onToggleMobileNav={() => setMobileNavOpen((v) => !v)}
         onToggleAutonomous={handleToggleAutonomous}
         onStep={handleStep}
         onKillSwitch={handleKillSwitch}
@@ -187,16 +213,20 @@ export const App: React.FC = () => {
 
       <Sidebar
         activeTab={activeTab}
-        onSelect={setActiveTab}
+        onSelect={handleSelectTab}
         openPositionsCount={positions.length}
         enabledStrategiesCount={status?.enabled_strategies.length ?? 10}
         buildSha={status?.build_sha}
+        isOpen={mobileNavOpen}
+        onClose={() => setMobileNavOpen(false)}
       />
 
       <main className="main-workspace">
         {status?.kill_switch_active && (
           <div className="notice-banner error">
-            <strong>EMERGENCY KILL SWITCH ACTIVE:</strong> {status.kill_switch_reason || "Trading halted"}
+            <span>
+              <strong>EMERGENCY KILL SWITCH ACTIVE:</strong> {status.kill_switch_reason || "Trading halted"}
+            </span>
           </div>
         )}
 
@@ -236,9 +266,9 @@ export const App: React.FC = () => {
           <DesksView
             onSelectSymbolInTerminal={(sym) => {
               setSelectedSymbol(sym);
-              setActiveTab("terminal");
+              handleSelectTab("terminal");
             }}
-            onOpenOptionsTab={() => setActiveTab("options")}
+            onOpenOptionsTab={() => handleSelectTab("options")}
             onNotify={notify}
           />
         )}
@@ -248,7 +278,7 @@ export const App: React.FC = () => {
             focusedTradeId={focusedTradeId}
             onSelectSymbol={(sym) => {
               setSelectedSymbol(sym);
-              setActiveTab("terminal");
+              handleSelectTab("terminal");
             }}
             onNotify={notify}
           />

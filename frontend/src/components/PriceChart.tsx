@@ -1,6 +1,7 @@
-import React, { useEffect, useMemo, useRef, useState } from "react";
+import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type { Bar, ChartTradeMarker, Order, Position, Timeframe } from "../types/meridian";
 import { computeDynamicTimeTicks, formatCountdown, formatCrosshairTimestamp } from "../utils/timeAxis";
+import { useContainerWidth } from "../utils/useContainerWidth";
 
 interface PriceChartProps {
   symbol: string;
@@ -299,6 +300,7 @@ export const PriceChart: React.FC<PriceChartProps> = ({
   const [showDrawer, setShowDrawer] = useState(false);
   const [showStops, setShowStops] = useState(true);
   const [focusMode, setFocusMode] = useState(false);
+  const [touchMode, setTouchMode] = useState<"pan" | "crosshair">("pan");
   const [hoverLocalIdx, setHoverLocalIdx] = useState<number | null>(null);
   const [hoverY, setHoverY] = useState<number | null>(null);
 
@@ -328,6 +330,12 @@ export const PriceChart: React.FC<PriceChartProps> = ({
   }, [bars.length, symbol]);
 
   const containerRef = useRef<HTMLDivElement | null>(null);
+  const [viewportEl, setViewportEl] = useState<HTMLDivElement | null>(null);
+  const setViewportNode = useCallback((node: HTMLDivElement | null) => {
+    containerRef.current = node;
+    setViewportEl(node);
+  }, []);
+  const measuredW = useContainerWidth(viewportEl, 860);
   const panStateRef = useRef<{
     mode: "none" | "pan" | "box";
     startX: number;
@@ -341,18 +349,20 @@ export const PriceChart: React.FC<PriceChartProps> = ({
   const safeEnd = Math.min(bars.length, Math.max(safeStart + Math.min(12, bars.length), viewRange[1]));
   const visibleBars = bars.slice(safeStart, safeEnd);
 
-  // Geometry constants
+  // Dynamic Geometry Constants (1:1 container scaling for crystal-clear mobile & desktop text)
   const subPaneCount = (ind.rsiOn ? 1 : 0) + (ind.macdOn ? 1 : 0) + (ind.atrOn ? 1 : 0);
-  const subH = 62;
-  const subGap = 10;
-  const svgW = 920;
-  const padL = 12;
-  const padR = 84;
+  const svgW = Math.max(300, measuredW);
+  const isCompact = svgW < 540;
+  const effectiveHeight = isCompact ? Math.min(height, 290) : height;
+  const subH = isCompact ? 52 : 62;
+  const subGap = isCompact ? 8 : 10;
+  const padL = isCompact ? 6 : 12;
+  const padR = isCompact ? 62 : 84;
   const padT = 14;
   const padB = 22;
-  const totalH = height + subPaneCount * (subH + subGap);
-  const plotW = svgW - padL - padR;
-  const mainH = height - padT - padB;
+  const totalH = effectiveHeight + subPaneCount * (subH + subGap);
+  const plotW = Math.max(120, svgW - padL - padR);
+  const mainH = effectiveHeight - padT - padB;
 
   const zoomWindow = (factor: number, anchorFrac = 0.5) => {
     if (bars.length <= 12) return;
@@ -374,20 +384,54 @@ export const PriceChart: React.FC<PriceChartProps> = ({
     });
   };
 
-  // Non-passive wheel zoom so page does not scroll over chart
+  // Non-passive wheel zoom + unified touch pinch/pan/scrub/tap gestures
   const viewRangeRef = useRef(viewRange);
   viewRangeRef.current = [safeStart, safeEnd];
   const barsLenRef = useRef(bars.length);
   barsLenRef.current = bars.length;
+  const focusModeRef = useRef(focusMode);
+  focusModeRef.current = focusMode;
+  const touchModeRef = useRef(touchMode);
+  touchModeRef.current = touchMode;
+  const geoRef = useRef({ svgW, padL, padR, padT, mainH, plotW, totalH });
+  geoRef.current = { svgW, padL, padR, padT, mainH, plotW, totalH };
+  const lastTapRef = useRef<number>(0);
 
   useEffect(() => {
-    const el = containerRef.current;
+    const el = viewportEl;
     if (!el) return;
+
+    const toLocalCoords = (clientX: number, clientY: number) => {
+      const rect = el.getBoundingClientRect();
+      const { svgW: w, padL: pL, plotW: pW, totalH: tH } = geoRef.current;
+      const sx = ((clientX - rect.left) / Math.max(1, rect.width)) * w;
+      const sy = ((clientY - rect.top) / Math.max(1, rect.height)) * tH;
+      const [s, e] = viewRangeRef.current;
+      const vc = Math.max(1, e - s);
+      const slot = pW / vc;
+      const localIdx = Math.floor((sx - pL) / Math.max(0.01, slot));
+      return { rect, sx, sy, localIdx, vc };
+    };
+
+    const touchState = {
+      mode: "none" as "none" | "pending" | "pan" | "scroll" | "crosshair" | "box" | "pinch",
+      startClientX: 0,
+      startClientY: 0,
+      startSx: 0,
+      curSx: 0,
+      initStart: 0,
+      initEnd: 0,
+      initDist: 0,
+      anchorFrac: 0.5,
+      moved: false,
+    };
+
     const onWheel = (ev: WheelEvent) => {
       ev.preventDefault();
       const rect = el.getBoundingClientRect();
-      const relX = ((ev.clientX - rect.left) / Math.max(1, rect.width)) * svgW;
-      const anchorFrac = Math.max(0, Math.min(1, (relX - padL) / plotW));
+      const { svgW: w, padL: pL, plotW: pW } = geoRef.current;
+      const relX = ((ev.clientX - rect.left) / Math.max(1, rect.width)) * w;
+      const anchorFrac = Math.max(0, Math.min(1, (relX - pL) / pW));
       const factor = ev.deltaY > 0 ? 1.18 : 0.84;
       const total = barsLenRef.current;
       if (total <= 12) return;
@@ -407,9 +451,172 @@ export const PriceChart: React.FC<PriceChartProps> = ({
       }
       setViewRange([ns, ne]);
     };
+
+    const onTouchStart = (ev: TouchEvent) => {
+      const [s, e] = viewRangeRef.current;
+      if (ev.touches.length === 2) {
+        const dx = ev.touches[0].clientX - ev.touches[1].clientX;
+        const dy = ev.touches[0].clientY - ev.touches[1].clientY;
+        const midX = 0.5 * (ev.touches[0].clientX + ev.touches[1].clientX);
+        const { sx } = toLocalCoords(midX, ev.touches[0].clientY);
+        const { padL: pL, plotW: pW } = geoRef.current;
+        touchState.mode = "pinch";
+        touchState.initDist = Math.max(10, Math.hypot(dx, dy));
+        touchState.initStart = s;
+        touchState.initEnd = e;
+        touchState.anchorFrac = Math.max(0, Math.min(1, (sx - pL) / pW));
+        touchState.moved = true;
+        return;
+      }
+      if (ev.touches.length !== 1) return;
+      const t = ev.touches[0];
+      const { sx, sy, localIdx, vc } = toLocalCoords(t.clientX, t.clientY);
+      touchState.startClientX = t.clientX;
+      touchState.startClientY = t.clientY;
+      touchState.startSx = sx;
+      touchState.curSx = sx;
+      touchState.initStart = s;
+      touchState.initEnd = e;
+      touchState.moved = false;
+
+      if (focusModeRef.current) {
+        touchState.mode = "box";
+        setFocusBoxPx({ x1: sx, x2: sx });
+      } else if (touchModeRef.current === "crosshair") {
+        touchState.mode = "crosshair";
+        if (localIdx >= 0 && localIdx < vc) {
+          setHoverLocalIdx(localIdx);
+          setHoverY(sy);
+        }
+      } else {
+        touchState.mode = "pending";
+      }
+    };
+
+    const onTouchMove = (ev: TouchEvent) => {
+      if (ev.touches.length === 2 && touchState.mode === "pinch") {
+        ev.preventDefault();
+        const dx = ev.touches[0].clientX - ev.touches[1].clientX;
+        const dy = ev.touches[0].clientY - ev.touches[1].clientY;
+        const dist = Math.max(10, Math.hypot(dx, dy));
+        const total = barsLenRef.current;
+        if (total <= 12) return;
+        const curW = Math.max(12, touchState.initEnd - touchState.initStart);
+        const factor = touchState.initDist / dist;
+        const nextW = Math.max(12, Math.min(total, Math.round(curW * factor)));
+        const anchorIdx = touchState.initStart + curW * touchState.anchorFrac;
+        let ns = Math.round(anchorIdx - nextW * touchState.anchorFrac);
+        let ne = ns + nextW;
+        if (ns < 0) {
+          ns = 0;
+          ne = Math.min(total, nextW);
+        }
+        if (ne > total) {
+          ne = total;
+          ns = Math.max(0, ne - nextW);
+        }
+        setViewRange([ns, ne]);
+        return;
+      }
+      if (ev.touches.length !== 1) return;
+      const t = ev.touches[0];
+      const dxPx = t.clientX - touchState.startClientX;
+      const dyPx = t.clientY - touchState.startClientY;
+
+      if (touchState.mode === "pending") {
+        if (Math.abs(dxPx) > 6 || Math.abs(dyPx) > 6) {
+          touchState.mode = Math.abs(dxPx) >= Math.abs(dyPx) ? "pan" : "scroll";
+        } else {
+          return;
+        }
+      }
+
+      if (touchState.mode === "scroll") return;
+
+      const { sx, sy, localIdx, vc } = toLocalCoords(t.clientX, t.clientY);
+      const { plotW: pW } = geoRef.current;
+      const total = barsLenRef.current;
+
+      if (touchState.mode === "pan") {
+        ev.preventDefault();
+        touchState.moved = true;
+        const sxDelta = sx - touchState.startSx;
+        const winW = touchState.initEnd - touchState.initStart;
+        const barShift = Math.round((-sxDelta / Math.max(1, pW)) * winW);
+        let ns = touchState.initStart + barShift;
+        if (ns < 0) ns = 0;
+        if (ns + winW > total) ns = Math.max(0, total - winW);
+        setViewRange([ns, Math.min(total, ns + winW)]);
+      } else if (touchState.mode === "crosshair") {
+        ev.preventDefault();
+        touchState.moved = true;
+        if (localIdx >= 0 && localIdx < vc) {
+          setHoverLocalIdx(localIdx);
+          setHoverY(sy);
+        }
+      } else if (touchState.mode === "box") {
+        ev.preventDefault();
+        touchState.moved = true;
+        touchState.curSx = sx;
+        setFocusBoxPx({ x1: Math.min(touchState.startSx, sx), x2: Math.max(touchState.startSx, sx) });
+      }
+    };
+
+    const onTouchEnd = (ev: TouchEvent) => {
+      if (touchState.mode === "box" && ev.changedTouches.length > 0) {
+        const { sx } = toLocalCoords(ev.changedTouches[0].clientX, ev.changedTouches[0].clientY);
+        const { svgW: w, padL: pL, padR: pR, plotW: pW } = geoRef.current;
+        const x1 = Math.max(pL, Math.min(touchState.startSx, sx));
+        const x2 = Math.min(w - pR, Math.max(touchState.startSx, sx));
+        const [s, e] = viewRangeRef.current;
+        const vc = Math.max(1, e - s);
+        const slot = pW / vc;
+        const total = barsLenRef.current;
+        if (x2 - x1 > 16) {
+          const i1 = s + Math.max(0, Math.floor((x1 - pL) / slot));
+          const i2 = s + Math.min(vc, Math.ceil((x2 - pL) / slot));
+          const ns = Math.max(0, Math.min(i1, Math.max(0, total - 12)));
+          const ne = Math.min(total, Math.max(ns + 12, i2));
+          setViewRange([ns, ne]);
+          setFocusMode(false);
+        }
+        setFocusBoxPx(null);
+      } else if (touchState.mode === "pending" && !touchState.moved && ev.changedTouches.length > 0) {
+        const now = Date.now();
+        if (now - lastTapRef.current < 280) {
+          const total = barsLenRef.current;
+          const initWin = Math.min(total, 120);
+          setViewRange([Math.max(0, total - initWin), total]);
+          setHoverLocalIdx(null);
+          setHoverY(null);
+          lastTapRef.current = 0;
+        } else {
+          lastTapRef.current = now;
+          const t = ev.changedTouches[0];
+          const { sx, sy, localIdx, vc } = toLocalCoords(t.clientX, t.clientY);
+          const { svgW: w, padL: pL, padR: pR } = geoRef.current;
+          if (localIdx >= 0 && localIdx < vc && sx >= pL && sx <= w - pR) {
+            setHoverLocalIdx(localIdx);
+            setHoverY(sy);
+          }
+        }
+      }
+      touchState.mode = "none";
+    };
+
     el.addEventListener("wheel", onWheel, { passive: false });
-    return () => el.removeEventListener("wheel", onWheel);
-  }, [plotW]);
+    el.addEventListener("touchstart", onTouchStart, { passive: true });
+    el.addEventListener("touchmove", onTouchMove, { passive: false });
+    el.addEventListener("touchend", onTouchEnd, { passive: true });
+    el.addEventListener("touchcancel", onTouchEnd, { passive: true });
+    return () => {
+      el.removeEventListener("wheel", onWheel);
+      el.removeEventListener("touchstart", onTouchStart);
+      el.removeEventListener("touchmove", onTouchMove);
+      el.removeEventListener("touchend", onTouchEnd);
+      el.removeEventListener("touchcancel", onTouchEnd);
+    };
+  }, [viewportEl]);
 
   // Precompute all indicators on full bar series so edge calculations are exact
   const computed = useMemo(() => {
@@ -675,7 +882,7 @@ export const PriceChart: React.FC<PriceChartProps> = ({
   });
 
   // Lower sub-pane layout cursors
-  let nextPaneTop = height + 4;
+  let nextPaneTop = effectiveHeight + 4;
   const rsiTop = ind.rsiOn ? nextPaneTop : 0;
   if (ind.rsiOn) nextPaneTop += subH + subGap;
   const macdTop = ind.macdOn ? nextPaneTop : 0;
@@ -708,10 +915,10 @@ export const PriceChart: React.FC<PriceChartProps> = ({
   const atrSpan = Math.max(1e-6, atrMax - atrMin);
 
   return (
-    <div style={{ display: "flex", flexDirection: "column" }}>
+    <div style={{ display: "flex", flexDirection: "column", minWidth: 0 }}>
       {/* Pro Chart Toolbar */}
       <div className="chart-toolbar">
-        <div className="row" style={{ gap: 10 }}>
+        <div className="row" style={{ gap: 8, flexWrap: "wrap", minWidth: 0 }}>
           <strong className="mono" style={{ fontSize: 13 }}>
             {title ?? symbol}
           </strong>
@@ -731,13 +938,13 @@ export const PriceChart: React.FC<PriceChartProps> = ({
           </div>
         </div>
 
-        <div className="row" style={{ gap: 6 }}>
+        <div className="row" style={{ gap: 5, flexWrap: "wrap" }}>
           <span className="mono muted" style={{ fontSize: 10.5 }}>
-            {visCount}/{bars.length} bars
+            {visCount}/{bars.length}
           </span>
           {barSecondsRemaining != null && (
             <span className="tag mono" style={{ fontSize: 10, padding: "1px 6px" }} title="Countdown until active forming candle closes">
-              NEXT BAR {formatCountdown(barSecondsRemaining)}
+              BAR {formatCountdown(barSecondsRemaining)}
             </span>
           )}
           <button type="button" className="btn btn-sm" onClick={() => zoomWindow(0.75)} title="Zoom In">
@@ -745,6 +952,15 @@ export const PriceChart: React.FC<PriceChartProps> = ({
           </button>
           <button type="button" className="btn btn-sm" onClick={() => zoomWindow(1.35)} title="Zoom Out">
             -
+          </button>
+          <button
+            type="button"
+            id="btn-chart-touch-mode"
+            className={`btn btn-sm ${touchMode === "crosshair" ? "btn-primary" : ""}`}
+            onClick={() => setTouchMode((m) => (m === "pan" ? "crosshair" : "pan"))}
+            title="Switch between touch drag-pan and single-finger OHLCV crosshair scrub"
+          >
+            {touchMode === "crosshair" ? "Scrub" : "Pan"}
           </button>
           <button
             type="button"
@@ -761,6 +977,7 @@ export const PriceChart: React.FC<PriceChartProps> = ({
               const initWin = Math.min(bars.length, 120);
               setViewRange([Math.max(0, bars.length - initWin), bars.length]);
               setFocusMode(false);
+              setHoverLocalIdx(null);
             }}
             title="Reset zoom to default window"
           >
@@ -1006,7 +1223,7 @@ export const PriceChart: React.FC<PriceChartProps> = ({
           </span>
         )}
         <span style={{ marginLeft: "auto", color: "var(--text-muted)", fontSize: 10 }}>
-          Drag: Pan · Wheel: Zoom · Shift+Drag: Focus
+          {isCompact ? "Pinch: Zoom · Drag: Pan · Tap: Inspect" : "Drag: Pan · Wheel: Zoom · Shift+Drag: Focus"}
         </span>
       </div>
 
@@ -1071,7 +1288,7 @@ export const PriceChart: React.FC<PriceChartProps> = ({
 
       {/* Main SVG Viewport */}
       <div
-        ref={containerRef}
+        ref={setViewportNode}
         onMouseDown={handleMouseDown}
         onMouseMove={handleMouseMove}
         onMouseUp={handleMouseUp}
@@ -1085,6 +1302,7 @@ export const PriceChart: React.FC<PriceChartProps> = ({
           background: "#000000",
           cursor: focusMode ? "crosshair" : panStateRef.current.mode === "pan" ? "grabbing" : "grab",
           userSelect: "none",
+          touchAction: focusMode || touchMode === "crosshair" ? "none" : "pan-y",
         }}
       >
         <svg viewBox={`0 0 ${svgW} ${totalH}`} style={{ width: "100%", height: totalH, display: "block" }}>
@@ -1338,7 +1556,7 @@ export const PriceChart: React.FC<PriceChartProps> = ({
                   <rect
                     x={svgW - padR + 2}
                     y={rawY - 8}
-                    width={78}
+                    width={Math.max(54, padR - 4)}
                     height={16}
                     rx={2}
                     fill="#09090d"
@@ -1513,28 +1731,32 @@ export const PriceChart: React.FC<PriceChartProps> = ({
           {computeDynamicTimeTicks(
             visibleBars.map((b) => b.timestamp),
             plotW
-          ).map((tk) => (
-            <g key={`xt-${tk.index}`}>
-              <line
-                x1={xForLocal(tk.index)}
-                y1={padT}
-                x2={xForLocal(tk.index)}
-                y2={padT + mainH}
-                stroke={tk.isMajor ? "rgba(148,163,184,0.16)" : "rgba(148,163,184,0.07)"}
-              />
-              <text
-                x={xForLocal(tk.index)}
-                y={height - 6}
-                textAnchor="middle"
-                fill={tk.isMajor ? "#94a3b8" : "#64748b"}
-                fontWeight={tk.isMajor ? 600 : 400}
-                fontSize={9.5}
-                fontFamily="var(--font-mono)"
-              >
-                {tk.label}
-              </text>
-            </g>
-          ))}
+          ).map((tk, idx, arr) => {
+            const tx = xForLocal(tk.index);
+            const anchor = idx === 0 ? "start" : idx === arr.length - 1 ? "end" : "middle";
+            return (
+              <g key={`xt-${tk.index}`}>
+                <line
+                  x1={tx}
+                  y1={padT}
+                  x2={tx}
+                  y2={padT + mainH}
+                  stroke={tk.isMajor ? "rgba(148,163,184,0.16)" : "rgba(148,163,184,0.07)"}
+                />
+                <text
+                  x={idx === 0 ? Math.max(padL, tx) : idx === arr.length - 1 ? Math.min(svgW - padR, tx) : tx}
+                  y={effectiveHeight - 6}
+                  textAnchor={anchor}
+                  fill={tk.isMajor ? "#94a3b8" : "#64748b"}
+                  fontWeight={tk.isMajor ? 600 : 400}
+                  fontSize={isCompact ? 8.8 : 9.5}
+                  fontFamily="var(--font-mono)"
+                >
+                  {tk.label}
+                </text>
+              </g>
+            );
+          })}
 
           {/* Interactive Crosshair */}
           {hoverLocalIdx !== null && (
@@ -1551,7 +1773,7 @@ export const PriceChart: React.FC<PriceChartProps> = ({
                 <g>
                   <rect
                     x={Math.max(padL, Math.min(svgW - padR - 92, xForLocal(hoverLocalIdx) - 46))}
-                    y={height - 17}
+                    y={effectiveHeight - 17}
                     width={92}
                     height={15}
                     fill="#0a0a0a"
@@ -1560,7 +1782,7 @@ export const PriceChart: React.FC<PriceChartProps> = ({
                   />
                   <text
                     x={Math.max(padL + 46, Math.min(svgW - padR - 46, xForLocal(hoverLocalIdx)))}
-                    y={height - 6}
+                    y={effectiveHeight - 6}
                     textAnchor="middle"
                     fill="#38bdf8"
                     fontSize={9}
@@ -1580,12 +1802,12 @@ export const PriceChart: React.FC<PriceChartProps> = ({
                     stroke="rgba(148,163,184,0.35)"
                     strokeDasharray="3 3"
                   />
-                  <rect x={svgW - padR + 2} y={hoverY - 8} width={78} height={16} fill="#0a0a0a" stroke="rgba(255,255,255,0.16)" rx={2} />
+                  <rect x={svgW - padR + 2} y={hoverY - 8} width={Math.max(54, padR - 4)} height={16} fill="#0a0a0a" stroke="rgba(255,255,255,0.16)" rx={2} />
                   <text
                     x={svgW - padR + 6}
                     y={hoverY + 3}
                     fill="#38bdf8"
-                    fontSize={9.5}
+                    fontSize={isCompact ? 8.8 : 9.5}
                     fontFamily="var(--font-mono)"
                   >
                     {formatPx(pMax - ((hoverY - padT) / mainH) * pSpan)}

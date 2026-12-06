@@ -13,6 +13,7 @@ import type {
 } from "../types/meridian";
 import { PriceChart } from "./PriceChart";
 import { computeDynamicTimeTicks } from "../utils/timeAxis";
+import { useContainerWidth } from "../utils/useContainerWidth";
 
 interface BacktestViewProps {
   quotes: Quote[];
@@ -21,23 +22,26 @@ interface BacktestViewProps {
 }
 
 function EquityAndDrawdownChart({ result }: { result: BacktestResult }) {
+  const [wrapEl, setWrapEl] = useState<HTMLDivElement | null>(null);
+  const measuredW = useContainerWidth(wrapEl, 860);
   const pts = result.equity_curve;
   if (!pts || pts.length < 2) {
     return (
-      <div className="panel-body muted" style={{ textAlign: "center" }}>
+      <div ref={setWrapEl} className="panel-body muted" style={{ textAlign: "center" }}>
         Insufficient equity points for curve visualization.
       </div>
     );
   }
 
-  const w = 900;
-  const eqH = 190;
-  const ddH = 75;
-  const padL = 56;
-  const padR = 16;
+  const w = Math.max(300, measuredW);
+  const compact = w < 520;
+  const eqH = compact ? 165 : 190;
+  const ddH = compact ? 64 : 75;
+  const padL = compact ? 46 : 56;
+  const padR = compact ? 10 : 16;
   const padT = 14;
   const padB = 18;
-  const plotW = w - padL - padR;
+  const plotW = Math.max(120, w - padL - padR);
 
   let minEq = Infinity;
   let maxEq = -Infinity;
@@ -72,45 +76,51 @@ function EquityAndDrawdownChart({ result }: { result: BacktestResult }) {
   );
 
   return (
-    <svg viewBox={`0 0 ${w} ${eqH + ddH + 26}`} style={{ width: "100%", height: eqH + ddH + 26, display: "block", background: "#000000" }}>
-      {[0, 0.5, 1].map((frac, idx) => {
-        const val = minEq + frac * eqSpan;
-        const y = yEq(val);
-        return (
-          <g key={idx}>
-            <line x1={padL} y1={y} x2={w - padR} y2={y} stroke="rgba(148,163,184,0.12)" />
-            <text x={padL - 6} y={y + 3} textAnchor="end" fill="#64748b" fontSize={10} fontFamily="var(--font-mono)">
-              ${Math.round(val).toLocaleString()}
-            </text>
-          </g>
-        );
-      })}
-      <path d={bnhPath} fill="none" stroke="rgba(148,163,184,0.48)" strokeWidth={1.3} strokeDasharray="4 3" />
-      <path d={stratPath} fill="none" stroke="#10b981" strokeWidth={1.8} />
+    <div ref={setWrapEl} style={{ width: "100%" }}>
+      <svg viewBox={`0 0 ${w} ${eqH + ddH + 26}`} style={{ width: "100%", height: eqH + ddH + 26, display: "block", background: "#000000" }}>
+        {[0, 0.5, 1].map((frac, idx) => {
+          const val = minEq + frac * eqSpan;
+          const y = yEq(val);
+          return (
+            <g key={idx}>
+              <line x1={padL} y1={y} x2={w - padR} y2={y} stroke="rgba(148,163,184,0.12)" />
+              <text x={padL - 5} y={y + 3} textAnchor="end" fill="#64748b" fontSize={compact ? 9 : 10} fontFamily="var(--font-mono)">
+                ${Math.round(val).toLocaleString()}
+              </text>
+            </g>
+          );
+        })}
+        <path d={bnhPath} fill="none" stroke="rgba(148,163,184,0.48)" strokeWidth={1.3} strokeDasharray="4 3" />
+        <path d={stratPath} fill="none" stroke="#10b981" strokeWidth={1.8} />
 
-      <line x1={padL} y1={ddTop} x2={w - padR} y2={ddTop} stroke="rgba(148,163,184,0.16)" />
-      <path d={ddArea} fill="rgba(239,68,68,0.28)" stroke="#ef4444" strokeWidth={1} />
-      <text x={padL - 6} y={ddTop + 12} textAnchor="end" fill="#ef4444" fontSize={9.5} fontFamily="var(--font-mono)">
-        DD {maxDd.toFixed(1)}%
-      </text>
+        <line x1={padL} y1={ddTop} x2={w - padR} y2={ddTop} stroke="rgba(148,163,184,0.16)" />
+        <path d={ddArea} fill="rgba(239,68,68,0.28)" stroke="#ef4444" strokeWidth={1} />
+        <text x={padL - 5} y={ddTop + 12} textAnchor="end" fill="#ef4444" fontSize={compact ? 8.5 : 9.5} fontFamily="var(--font-mono)">
+          DD {maxDd.toFixed(1)}%
+        </text>
 
-      {timeTicks.map((tk) => (
-        <g key={`eqt-${tk.index}`}>
-          <line x1={xFor(tk.index)} y1={padT} x2={xFor(tk.index)} y2={eqH + ddH} stroke="rgba(148,163,184,0.08)" />
-          <text
-            x={xFor(tk.index)}
-            y={eqH + ddH + 16}
-            textAnchor="middle"
-            fill={tk.isMajor ? "#94a3b8" : "#64748b"}
-            fontWeight={tk.isMajor ? 600 : 400}
-            fontSize={9.5}
-            fontFamily="var(--font-mono)"
-          >
-            {tk.label}
-          </text>
-        </g>
-      ))}
-    </svg>
+        {timeTicks.map((tk, idx, arr) => {
+          const tx = xFor(tk.index);
+          const anchor = idx === 0 ? "start" : idx === arr.length - 1 ? "end" : "middle";
+          return (
+            <g key={`eqt-${tk.index}`}>
+              <line x1={tx} y1={padT} x2={tx} y2={eqH + ddH} stroke="rgba(148,163,184,0.08)" />
+              <text
+                x={idx === 0 ? Math.max(padL, tx) : idx === arr.length - 1 ? Math.min(w - padR, tx) : tx}
+                y={eqH + ddH + 16}
+                textAnchor={anchor}
+                fill={tk.isMajor ? "#94a3b8" : "#64748b"}
+                fontWeight={tk.isMajor ? 600 : 400}
+                fontSize={compact ? 8.5 : 9.5}
+                fontFamily="var(--font-mono)"
+              >
+                {tk.label}
+              </text>
+            </g>
+          );
+        })}
+      </svg>
+    </div>
   );
 }
 
@@ -348,7 +358,7 @@ export const BacktestView: React.FC<BacktestViewProps> = ({ quotes, btProgress, 
           </button>
         </div>
         <div className="panel-body">
-          <form onSubmit={handleFetchData} className="field-row" style={{ marginBottom: 10 }}>
+          <form onSubmit={handleFetchData} className="auto-form-grid" style={{ marginBottom: 10 }}>
             <div className="field-group">
               <label>Symbol</label>
               <input value={fetchSymbol} onChange={(e) => setFetchSymbol(e.target.value.toUpperCase())} list="bt-sym-list" />

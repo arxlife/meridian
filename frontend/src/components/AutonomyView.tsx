@@ -188,7 +188,7 @@ export const AutonomyView: React.FC<AutonomyViewProps> = ({ onRefresh, onNotify,
               </div>
             </div>
 
-            <div className="field-row" style={{ flexWrap: "wrap", marginBottom: 10 }}>
+            <div className="checkbox-grid" style={{ marginBottom: 10 }}>
               <label className="row" style={{ gap: 5, textTransform: "none" }}>
                 <input
                   type="checkbox"

@@ -82,6 +82,7 @@ export const TerminalView: React.FC<TerminalViewProps> = ({
   const [takeProfit, setTakeProfit] = useState<string>("");
   const [broker, setBroker] = useState<string>(activeBroker);
   const [blotterTab, setBlotterTab] = useState<"positions" | "orders" | "fills">("positions");
+  const [mobilePane, setMobilePane] = useState<"chart" | "trade" | "watchlist" | "positions" | "all">("chart");
   const [submitting, setSubmitting] = useState(false);
 
   const catWatchlists = watchlists.filter((w) => wlCategory === "all" || w.category === wlCategory);
@@ -248,9 +249,56 @@ export const TerminalView: React.FC<TerminalViewProps> = ({
 
   return (
     <div>
+      {/* Mobile Terminal Pane Switcher (hidden on >768px desktop/tablet) */}
+      <div className="mobile-terminal-bar" role="region" aria-label="Mobile Terminal Pane Switcher">
+        <div className="mobile-terminal-symbol-row">
+          <button
+            type="button"
+            className="btn btn-sm"
+            onClick={() => setMobilePane("watchlist")}
+            title="Switch symbol from watchlist"
+          >
+            <strong className="mono">{selectedSymbol}</strong>
+            {currentQuote && (
+              <span className={`mono ${currentQuote.change_pct >= 0 ? "pos" : "neg"}`}>
+                {currentQuote.last >= 1000 ? currentQuote.last.toFixed(1) : currentQuote.last.toFixed(2)} (
+                {currentQuote.change_pct >= 0 ? "+" : ""}
+                {currentQuote.change_pct.toFixed(2)}%)
+              </span>
+            )}
+          </button>
+          <span className="mono muted" style={{ fontSize: 10.5 }}>
+            {openPos
+              ? `${openPos.side.toUpperCase()} ${Number(openPos.qty.toFixed(3))} (${openPos.unrealized_pnl >= 0 ? "+" : ""}$${openPos.unrealized_pnl.toFixed(2)})`
+              : "FLAT"}
+          </span>
+        </div>
+        <div className="mobile-terminal-tabs">
+          {(
+            [
+              { id: "chart", label: "Chart" },
+              { id: "trade", label: "Trade" },
+              { id: "watchlist", label: `Watch (${filteredQuotes.length})` },
+              { id: "positions", label: `Blotter (${positions.length})` },
+              { id: "all", label: "All" },
+            ] as const
+          ).map((pane) => (
+            <button
+              key={pane.id}
+              id={`mobile-pane-${pane.id}`}
+              type="button"
+              className={`mobile-terminal-tab ${mobilePane === pane.id ? "active" : ""}`}
+              onClick={() => setMobilePane(pane.id)}
+            >
+              {pane.label}
+            </button>
+          ))}
+        </div>
+      </div>
+
       <div className="terminal-grid">
         {/* Watchlists & Broker Lookup */}
-        <section className="panel">
+        <section className={`panel term-pane-watchlist ${mobilePane !== "watchlist" && mobilePane !== "all" ? "mobile-pane-hidden" : ""}`}>
           <div className="panel-header">
             <h2 className="panel-title">Watchlists</h2>
             <div className="row" style={{ gap: 4 }}>
@@ -276,7 +324,7 @@ export const TerminalView: React.FC<TerminalViewProps> = ({
           </div>
 
           <div className="watchlist-toolbar">
-            <div className="pill-tabs">
+            <div className="pill-tabs pill-tabs-scroll">
               {(["all", "paper", "live", "custom"] as const).map((cat) => (
                 <button
                   key={cat}
@@ -319,7 +367,7 @@ export const TerminalView: React.FC<TerminalViewProps> = ({
               </div>
             )}
 
-            <div className="pill-tabs">
+            <div className="pill-tabs pill-tabs-scroll">
               {(["all", "equity", "crypto", "futures", "forex"] as const).map((cls) => (
                 <button
                   key={cls}
@@ -371,8 +419,8 @@ export const TerminalView: React.FC<TerminalViewProps> = ({
                   {searchingLookup ? "..." : "Find"}
                 </button>
               </form>
-              <div className="row" style={{ justifyContent: "space-between", fontSize: 11 }}>
-                <select value={lookupBroker} onChange={(e) => setLookupBroker(e.target.value)} style={{ width: 110 }}>
+              <div className="filter-controls" style={{ justifyContent: "space-between", fontSize: 11 }}>
+                <select value={lookupBroker} onChange={(e) => setLookupBroker(e.target.value)} className="filter-select-sm">
                   <option value="auto">All Brokers</option>
                   <option value="kraken">Kraken</option>
                   <option value="alpaca">Alpaca</option>
@@ -446,7 +494,10 @@ export const TerminalView: React.FC<TerminalViewProps> = ({
                   <tr
                     key={q.symbol}
                     className={`clickable-row ${q.symbol === selectedSymbol ? "selected-row" : ""}`}
-                    onClick={() => onSelectSymbol(q.symbol)}
+                    onClick={() => {
+                      onSelectSymbol(q.symbol);
+                      if (mobilePane === "watchlist") setMobilePane("chart");
+                    }}
                   >
                     <td>
                       <strong className="mono">{q.symbol}</strong>
@@ -491,7 +542,7 @@ export const TerminalView: React.FC<TerminalViewProps> = ({
         </section>
 
         {/* Pro Interactive Chart Panel */}
-        <section className="panel" style={{ overflow: "hidden" }}>
+        <section className={`panel term-pane-chart ${mobilePane !== "chart" && mobilePane !== "all" ? "mobile-pane-hidden" : ""}`} style={{ overflow: "hidden" }}>
           <PriceChart
             symbol={selectedSymbol}
             bars={bars}
@@ -507,6 +558,8 @@ export const TerminalView: React.FC<TerminalViewProps> = ({
             style={{
               display: "flex",
               justifyContent: "space-between",
+              flexWrap: "wrap",
+              gap: 6,
               padding: "6px 10px",
               borderTop: "1px solid var(--border-subtle)",
               background: "var(--bg-inset)",
@@ -532,10 +585,32 @@ export const TerminalView: React.FC<TerminalViewProps> = ({
               </span>
             )}
           </div>
+          <div className="mobile-quick-trade-bar">
+            <button
+              type="button"
+              className="btn btn-emerald"
+              onClick={() => {
+                setSide("buy");
+                setMobilePane("trade");
+              }}
+            >
+              Buy / Long {selectedSymbol}
+            </button>
+            <button
+              type="button"
+              className="btn btn-crimson"
+              onClick={() => {
+                setSide("sell");
+                setMobilePane("trade");
+              }}
+            >
+              Sell / Short {selectedSymbol}
+            </button>
+          </div>
         </section>
 
         {/* Order Ticket */}
-        <section className="panel">
+        <section className={`panel term-pane-order ${mobilePane !== "trade" && mobilePane !== "all" ? "mobile-pane-hidden" : ""}`}>
           <div className="panel-header">
             <h2 className="panel-title">Order Ticket · {selectedSymbol}</h2>
             <button id="btn-auto-size" type="button" className="btn btn-sm btn-primary" onClick={handleSizePreview}>
@@ -544,7 +619,7 @@ export const TerminalView: React.FC<TerminalViewProps> = ({
           </div>
           <form className="panel-body" onSubmit={handlePlaceOrder}>
             {currentQuote && (
-              <div style={{ display: "flex", justifyContent: "space-between", marginBottom: 10, fontSize: 11.5 }} className="mono">
+              <div style={{ display: "flex", justifyContent: "space-between", flexWrap: "wrap", gap: 4, marginBottom: 10, fontSize: 11.5 }} className="mono">
                 <span className="muted">Bid: {currentQuote.bid}</span>
                 <span>
                   Last: {currentQuote.last}{" "}
@@ -556,7 +631,7 @@ export const TerminalView: React.FC<TerminalViewProps> = ({
               </div>
             )}
 
-            <div className="field-row" style={{ marginBottom: 10 }}>
+            <div className="field-row field-row-keep-2" style={{ marginBottom: 10 }}>
               <button
                 type="button"
                 id="order-side-buy"
@@ -677,9 +752,9 @@ export const TerminalView: React.FC<TerminalViewProps> = ({
       </div>
 
       {/* Positions / Orders / Fills Blotter */}
-      <section className="panel">
+      <section className={`panel term-pane-blotter ${mobilePane !== "positions" && mobilePane !== "all" ? "mobile-pane-hidden" : ""}`}>
         <div className="panel-header">
-          <div className="pill-tabs">
+          <div className="pill-tabs pill-tabs-scroll">
             <button
               id="blotter-tab-positions"
               className={`pill-tab ${blotterTab === "positions" ? "active" : ""}`}
@@ -702,7 +777,7 @@ export const TerminalView: React.FC<TerminalViewProps> = ({
               Fills ({fills.length})
             </button>
           </div>
-          <span className="muted mono" style={{ fontSize: 11 }}>
+          <span className="muted mono hide-mobile" style={{ fontSize: 11 }}>
             Click row to inspect dynamic stops on chart · 60% TP1 scale-out + volatility-adaptive Chandelier SL
           </span>
         </div>
@@ -739,7 +814,10 @@ export const TerminalView: React.FC<TerminalViewProps> = ({
                       <tr
                         key={p.symbol + p.broker}
                         className={`clickable-row ${p.symbol === selectedSymbol ? "selected-row" : ""}`}
-                        onClick={() => onSelectSymbol(p.symbol)}
+                        onClick={() => {
+                          onSelectSymbol(p.symbol);
+                          if (mobilePane === "positions") setMobilePane("chart");
+                        }}
                         title={`Inspect ${p.symbol} stops on chart`}
                       >
                         <td className="mono">
