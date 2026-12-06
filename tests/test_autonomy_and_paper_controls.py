@@ -295,14 +295,18 @@ def test_autonomous_safeguards_sizing_trailing_and_cooldown(client: TestClient):
         opened_at=now,
         updated_at=now,
     )
-    # +0.125R move (below +0.5R threshold = 4.0) with tight ATR should keep initial SL untouched at 92.0
+    # +0.125R move and +0.5625R move (below delayed +0.85R threshold) keep initial SL untouched at 92.0
     u_early = rm.update_trailing_levels(pos, current_price=101.0, current_atr=1.0)
     assert u_early.trigger is None
     assert u_early.stop_loss == 92.0
 
-    # +0.5625R move (>= 0.5R) activates trailing ratchet
     pos.high_water_mark = u_early.high_water_mark
-    u_prog = rm.update_trailing_levels(pos, current_price=104.5, current_atr=1.0)
+    u_mid = rm.update_trailing_levels(pos, current_price=104.5, current_atr=1.0)
+    assert u_mid.stop_loss == 92.0
+
+    # +0.90R move (>= 0.85R) activates trailing ratchet
+    pos.high_water_mark = u_mid.high_water_mark
+    u_prog = rm.update_trailing_levels(pos, current_price=107.2, current_atr=1.0)
     assert u_prog.stop_loss is not None and u_prog.stop_loss > 92.0
 
     # 2. High-notional whole-contract futures (ES) skipped when equity is too small ($10,000)

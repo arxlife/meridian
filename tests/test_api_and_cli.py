@@ -21,7 +21,7 @@ def test_api_end_to_end_and_websocket(client: TestClient):
 
     st = client.get("/api/status").json()
     assert st["active_broker"] == "paper"
-    assert len(st["enabled_strategies"]) == 6
+    assert len(st["enabled_strategies"]) == 10
 
     # Market quotes & bars
     quotes = client.get("/api/market/quotes").json()
@@ -119,7 +119,7 @@ def test_meridian_cli_offline_commands(capsys):
     rc2 = cli_main(["strategies", "list"])
     assert rc2 == 0
     out2 = json.loads(capsys.readouterr().out)
-    assert len(out2) == 6
+    assert len(out2) == 10
 
     rc3 = cli_main(["lab", "run", "--strategy", "momentum_breakout", "--symbol", "SPY", "--folds", "3", "--local"])
     assert rc3 == 0

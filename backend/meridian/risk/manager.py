@@ -117,16 +117,28 @@ class RiskManager:
         safe_atr = max(float(atr), entry_price * 0.0025)
 
         if self.settings.dynamic_stops_enabled:
-            vol_adj = min(1.18, max(0.85, max(0.25, float(vol_ratio)) ** 0.30))
+            vol_adj = min(1.30, max(0.85, max(0.25, float(vol_ratio)) ** 0.35))
+            atr_pct = safe_atr / max(entry_price, 1e-9)
+            vol_pct_cushion = 1.20 if atr_pct >= 0.03 else (1.10 if atr_pct >= 0.015 else 1.0)
+            class_sl_mult = (
+                1.25 if asset_class == AssetClass.CRYPTO
+                else (1.10 if asset_class == AssetClass.FUTURES else 1.0)
+            )
         else:
             vol_adj = 1.0
+            vol_pct_cushion = 1.0
+            class_sl_mult = 1.0
 
-        stop_distance = safe_atr * self.settings.atr_sl_mult * vol_adj
-        tp_distance = safe_atr * self.settings.atr_tp_mult * (max(0.92, vol_adj) if self.settings.dynamic_stops_enabled else 1.0)
+        stop_distance = safe_atr * self.settings.atr_sl_mult * vol_adj * vol_pct_cushion * class_sl_mult
+        tp_distance = (
+            safe_atr
+            * self.settings.atr_tp_mult
+            * (max(0.95, vol_adj) * class_sl_mult if self.settings.dynamic_stops_enabled else 1.0)
+        )
         if asset_class == AssetClass.OPTIONS and mult >= 50.0:
             # Options trade on contract premium rather than linear underlying ATR multiples
-            stop_distance = min(stop_distance, max(0.05, entry_price * 0.38))
-            tp_distance = max(0.10, entry_price * 0.65)
+            stop_distance = min(stop_distance, max(0.05, entry_price * 0.40))
+            tp_distance = max(0.10, entry_price * 0.70)
 
         if order_side == OrderSide.BUY:
             stop_loss = max(0.0001, entry_price - stop_distance)
@@ -263,6 +275,11 @@ class RiskManager:
                     round(t_mult_used, 3),
                 )
 
+        class_trail_mult = (
+            1.15 if (use_dyn and position.asset_class == AssetClass.CRYPTO)
+            else (1.08 if (use_dyn and position.asset_class == AssetClass.FUTURES) else 1.0)
+        )
+
         if position.side == "long":
             if sl is not None and current_price <= sl:
                 return TrailingUpdateResult(
@@ -281,7 +298,7 @@ class RiskManager:
             if tp1 is not None and not partial_done and current_price >= tp1:
                 partial_done = True
                 be_active = True
-                lock_px = entry + init_risk * (0.12 if use_dyn else 0.10)
+                lock_px = entry + init_risk * (0.22 if use_dyn else 0.15)
                 sl = lock_px if sl is None else max(sl, lock_px)
                 stop_mode = "tp1_lock"
                 trigger = "partial_take_profit"
@@ -292,7 +309,7 @@ class RiskManager:
                     and bars_held >= 8
                     and mfe_r < 0.40
                 ):
-                    decay = min(0.45, (bars_held - 7) * 0.04)
+                    decay = min(0.40, (bars_held - 7) * 0.035)
                     time_sl = entry - init_risk * (1.0 - decay)
                     if sl is None or time_sl > sl:
                         sl = time_sl
@@ -301,28 +318,28 @@ class RiskManager:
 
                 if not be_active and (current_price - entry) >= init_risk * self.settings.breakeven_trigger_r:
                     be_active = True
-                    be_px = entry + init_risk * (0.06 if use_dyn else 0.05)
+                    be_px = entry + init_risk * (0.10 if use_dyn else 0.05)
                     sl = be_px if sl is None else max(sl, be_px)
                     stop_mode = "breakeven"
 
-                if partial_done or be_active or mfe_r >= 0.50:
+                if partial_done or be_active or mfe_r >= 0.85:
                     if use_dyn:
-                        scale = base_trail_mult / 1.05
+                        scale = base_trail_mult / 1.65
                         if mfe_r >= 2.2:
-                            t_mult_used = 0.55 * scale
+                            t_mult_used = 1.15 * scale
                             tier_mode = "tight_trail"
                         elif mfe_r >= 1.5:
-                            t_mult_used = 0.72 * scale
+                            t_mult_used = 1.35 * scale
                             tier_mode = "tight_trail"
                         elif partial_done:
-                            t_mult_used = 0.90 * scale
+                            t_mult_used = 1.55 * scale
                             tier_mode = "chandelier_trail"
                         else:
-                            t_mult_used = 1.05 * scale
+                            t_mult_used = 1.75 * scale
                             tier_mode = "chandelier_trail"
 
-                        vol_factor = min(1.18, max(0.82, max(0.25, float(vol_ratio)) ** 0.25))
-                        t_mult_used *= vol_factor
+                        vol_factor = min(1.25, max(0.85, max(0.25, float(vol_ratio)) ** 0.25))
+                        t_mult_used *= vol_factor * class_trail_mult
 
                         if momentum_fading and mfe_r >= 1.10:
                             t_mult_used *= 0.78
@@ -334,7 +351,11 @@ class RiskManager:
                     trail_dist = safe_atr * t_mult_used
                     candidate_sl = hwm - trail_dist
                     if use_dyn and partial_done and swing_stop_ref is not None:
-                        candidate_sl = max(candidate_sl, min(swing_stop_ref, current_price - safe_atr * 0.40))
+                        swing_padded = swing_stop_ref - safe_atr * 0.35
+                        candidate_sl = max(candidate_sl, min(swing_padded, current_price - safe_atr * 0.55))
+                    if use_dyn and not momentum_fading and 0.85 <= mfe_r < 2.2:
+                        peak_cushion_cap = entry + max(0.0, hwm - entry) * 0.68
+                        candidate_sl = min(candidate_sl, peak_cushion_cap)
                     if be_active:
                         candidate_sl = max(candidate_sl, entry)
                     if sl is None or candidate_sl > sl:
@@ -370,7 +391,7 @@ class RiskManager:
             if tp1 is not None and not partial_done and current_price <= tp1:
                 partial_done = True
                 be_active = True
-                lock_px = entry - init_risk * (0.12 if use_dyn else 0.10)
+                lock_px = entry - init_risk * (0.22 if use_dyn else 0.15)
                 sl = lock_px if sl is None else min(sl, lock_px)
                 stop_mode = "tp1_lock"
                 trigger = "partial_take_profit"
@@ -381,7 +402,7 @@ class RiskManager:
                     and bars_held >= 8
                     and mfe_r < 0.40
                 ):
-                    decay = min(0.45, (bars_held - 7) * 0.04)
+                    decay = min(0.40, (bars_held - 7) * 0.035)
                     time_sl = entry + init_risk * (1.0 - decay)
                     if sl is None or time_sl < sl:
                         sl = time_sl
@@ -390,28 +411,28 @@ class RiskManager:
 
                 if not be_active and (entry - current_price) >= init_risk * self.settings.breakeven_trigger_r:
                     be_active = True
-                    be_px = entry - init_risk * (0.06 if use_dyn else 0.05)
+                    be_px = entry - init_risk * (0.10 if use_dyn else 0.05)
                     sl = be_px if sl is None else min(sl, be_px)
                     stop_mode = "breakeven"
 
-                if partial_done or be_active or mfe_r >= 0.50:
+                if partial_done or be_active or mfe_r >= 0.85:
                     if use_dyn:
-                        scale = base_trail_mult / 1.05
+                        scale = base_trail_mult / 1.65
                         if mfe_r >= 2.2:
-                            t_mult_used = 0.55 * scale
+                            t_mult_used = 1.15 * scale
                             tier_mode = "tight_trail"
                         elif mfe_r >= 1.5:
-                            t_mult_used = 0.72 * scale
+                            t_mult_used = 1.35 * scale
                             tier_mode = "tight_trail"
                         elif partial_done:
-                            t_mult_used = 0.90 * scale
+                            t_mult_used = 1.55 * scale
                             tier_mode = "chandelier_trail"
                         else:
-                            t_mult_used = 1.05 * scale
+                            t_mult_used = 1.75 * scale
                             tier_mode = "chandelier_trail"
 
-                        vol_factor = min(1.18, max(0.82, max(0.25, float(vol_ratio)) ** 0.25))
-                        t_mult_used *= vol_factor
+                        vol_factor = min(1.25, max(0.85, max(0.25, float(vol_ratio)) ** 0.25))
+                        t_mult_used *= vol_factor * class_trail_mult
 
                         if momentum_fading and mfe_r >= 1.10:
                             t_mult_used *= 0.78
@@ -423,7 +444,11 @@ class RiskManager:
                     trail_dist = safe_atr * t_mult_used
                     candidate_sl = lwm + trail_dist
                     if use_dyn and partial_done and swing_stop_ref is not None:
-                        candidate_sl = min(candidate_sl, max(swing_stop_ref, current_price + safe_atr * 0.40))
+                        swing_padded = swing_stop_ref + safe_atr * 0.35
+                        candidate_sl = min(candidate_sl, max(swing_padded, current_price + safe_atr * 0.55))
+                    if use_dyn and not momentum_fading and 0.85 <= mfe_r < 2.2:
+                        peak_cushion_cap = entry - max(0.0, entry - lwm) * 0.68
+                        candidate_sl = max(candidate_sl, peak_cushion_cap)
                     if be_active:
                         candidate_sl = min(candidate_sl, entry)
                     if sl is None or candidate_sl < sl:

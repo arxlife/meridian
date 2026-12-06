@@ -411,6 +411,9 @@ class EngineStatus(BaseModel):
     active_broker: str
     tick_count: int
     tick_interval: float
+    bar_timeframe: str = "1h"
+    sim_time_scale: float = 1.0
+    bar_seconds_remaining: int = 0
     started_at: str
     last_tick_at: Optional[str] = None
     enabled_strategies: list[str]
@@ -421,5 +424,9 @@ class EngineStatus(BaseModel):
     live_quotes_count: int = 0
     account_profile: str = "small_1k"
     portfolio_heat_pct: float = 0.0
+    reconciled_positions_count: int = 0
+    last_reconciled_at: Optional[str] = None
+    next_scheduled_review_at: Optional[str] = None
+    notification_channels_count: int = 0
     build_sha: str = "dev"
     build_time: Optional[str] = None

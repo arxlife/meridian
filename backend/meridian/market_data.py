@@ -3,9 +3,10 @@
 from __future__ import annotations
 
 import threading
+import time
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
-from typing import TYPE_CHECKING, Optional
+from typing import TYPE_CHECKING, Any, Optional
 
 import numpy as np
 
@@ -17,6 +18,34 @@ if TYPE_CHECKING:
 
 
 SUPPORTED_TIMEFRAMES: tuple[str, ...] = ("1m", "5m", "15m", "1h", "4h", "1d")
+TIMEFRAME_SECONDS: dict[str, int] = {
+    "1m": 60,
+    "5m": 300,
+    "15m": 900,
+    "1h": 3600,
+    "4h": 14400,
+    "1d": 86400,
+}
+
+
+def floor_dt_to_timeframe(dt: datetime, tf_sec: int) -> datetime:
+    utc = dt.astimezone(timezone.utc) if dt.tzinfo else dt.replace(tzinfo=timezone.utc)
+    epoch = int(utc.timestamp())
+    floored = epoch - (epoch % max(1, int(tf_sec)))
+    return datetime.fromtimestamp(floored, tz=timezone.utc)
+
+
+def infer_asset_class(symbol: str) -> AssetClass:
+    up = (symbol or "").upper().strip()
+    if "-USD" in up or (up.endswith("USD") and len(up) > 6 and "/" not in up):
+        return AssetClass.CRYPTO
+    if up in {"EUR-USD", "GBP-USD", "USD-JPY", "AUD-USD"}:
+        return AssetClass.FOREX
+    if up in {"ES", "NQ", "MES", "MNQ", "RTY", "YM", "GC", "SI", "CL", "NG", "ZB"}:
+        return AssetClass.FUTURES
+    if len(up) > 10 and ("C" in up or "P" in up):
+        return AssetClass.OPTIONS
+    return AssetClass.EQUITY
 
 
 @dataclass(frozen=True)
@@ -55,7 +84,7 @@ DEFAULT_UNIVERSE: tuple[SymbolSpec, ...] = (
 
 
 class MarketDataHub:
-    """Multi-asset OHLCV & L1 quote hub with SQLite recording and live/simulated feed support."""
+    """Multi-asset OHLCV & L1 quote hub with SQLite recording, live feeds, and real-time sub-bar ticks."""
 
     def __init__(
         self,
@@ -63,14 +92,20 @@ class MarketDataHub:
         seed: int = 42,
         db: Optional["Database"] = None,
         mode: str = "simulated",
+        bar_timeframe: str = "1h",
+        sim_time_scale: float = 1.0,
     ) -> None:
         self._lock = threading.RLock()
         self._seed = seed
         self._initial_bars = initial_bars
         self.db = db
         self.mode: str = mode if mode in {"live", "simulated"} else "live"
+        tf_norm = (bar_timeframe or "1h").lower()
+        self.bar_timeframe: str = tf_norm if tf_norm in SUPPORTED_TIMEFRAMES else "1h"
+        self.sim_time_scale: float = max(0.01, float(sim_time_scale))
         self._specs: dict[str, SymbolSpec] = {s.symbol: s for s in DEFAULT_UNIVERSE}
         self._bars: dict[str, list[Bar]] = {}
+        self._tf_bars: dict[tuple[str, str], list[Bar]] = {}
         self._quotes: dict[str, Quote] = {}
         self._sources: dict[str, str] = {}
         self._prev_closes: dict[str, float] = {}
@@ -80,7 +115,11 @@ class MarketDataHub:
         self._rngs: dict[str, np.random.Generator] = {}
         self._tick_counter = 0
         self.last_live_sync_at: Optional[str] = None
-        self._base_time = datetime.now(timezone.utc) - timedelta(hours=initial_bars)
+        now_utc = datetime.now(timezone.utc)
+        self._sim_clock_dt: datetime = now_utc
+        self._last_step_wall: float = time.monotonic()
+        tf_sec = TIMEFRAME_SECONDS.get(self.bar_timeframe, 3600)
+        self._base_time = floor_dt_to_timeframe(now_utc, tf_sec) - timedelta(seconds=tf_sec * max(0, initial_bars - 1))
 
         if self.db is not None:
             self._load_saved_instruments()
@@ -151,18 +190,19 @@ class MarketDataHub:
         if market_factor is None:
             market_factor = np.random.default_rng(self._seed).normal(0.0, 1.0, size=n_bars + 2)
 
-        dt = 1.0 / (252.0 * 24.0)
+        tf_sec = TIMEFRAME_SECONDS.get(self.bar_timeframe, 3600)
+        dt = float(tf_sec) / (252.0 * 86400.0)
         sigma_bar = spec.annual_vol * np.sqrt(dt)
         price = spec.base_price
         prev_ret = 0.0
         bars: list[Bar] = []
 
         for i in range(n_bars):
-            ts = (self._base_time + timedelta(hours=i)).isoformat()
+            ts = (self._base_time + timedelta(seconds=tf_sec * i)).isoformat()
             regime_wave = np.sin((i + spec.seed_offset) / 26.0) * 0.45
             corr_component = 0.48 * market_factor[i]
             idio_component = 0.85 * rng.normal(0.0, 1.0)
-            drift = 0.00018 * regime_wave + 0.22 * prev_ret
+            drift = 0.00018 * (tf_sec / 3600.0) * regime_wave + 0.22 * prev_ret
             ret = drift + sigma_bar * (corr_component + idio_component)
             prev_ret = float(ret)
 
@@ -173,7 +213,7 @@ class MarketDataHub:
             high_px = max(open_px, close_px) * (1.0 + wick_up)
             low_px = max(0.001, min(open_px, close_px) * (1.0 - wick_dn))
             vol_mult = 1.0 + abs(ret) / max(sigma_bar, 1e-6) * 0.55 + abs(float(rng.normal(0.0, 0.25)))
-            volume = round(spec.base_volume * max(0.25, vol_mult), 2)
+            volume = round(spec.base_volume * (tf_sec / 3600.0) * max(0.25, vol_mult), 2)
 
             bars.append(
                 Bar(
@@ -383,12 +423,13 @@ class MarketDataHub:
         if not bars or splits <= 1:
             return list(bars)
         out: list[Bar] = []
+        base_minutes = max(1, splits * step_minutes)
         for idx, b in enumerate(bars):
             try:
                 end_dt = datetime.fromisoformat(b.timestamp.replace("Z", "+00:00"))
             except ValueError:
                 end_dt = datetime.now(timezone.utc)
-            start_dt = end_dt - timedelta(minutes=60)
+            start_dt = end_dt - timedelta(minutes=base_minutes)
             rng = np.random.default_rng(abs(hash((b.symbol, b.timestamp, idx))) % (2**32))
             path = np.linspace(b.open, b.close, splits + 1)
             jitter = rng.normal(0.0, max(1e-6, (b.high - b.low) * 0.22), size=splits + 1)
@@ -416,80 +457,171 @@ class MarketDataHub:
                 )
         return out
 
+    def bar_seconds_remaining(self, now_utc: Optional[datetime] = None) -> int:
+        with self._lock:
+            tf_sec = TIMEFRAME_SECONDS.get(self.bar_timeframe, 3600)
+            ref = now_utc or (datetime.now(timezone.utc) if self.mode == "live" else self._sim_clock_dt)
+            bucket_start = floor_dt_to_timeframe(ref, tf_sec)
+            elapsed = max(0.0, (ref - bucket_start).total_seconds())
+            return max(0, int(round(tf_sec - elapsed)))
+
+    def set_timing(
+        self,
+        *,
+        bar_timeframe: Optional[str] = None,
+        sim_time_scale: Optional[float] = None,
+    ) -> dict[str, Any]:
+        """Hot-reconfigure active bar timeframe and simulated speed scale without interrupting streams."""
+        with self._lock:
+            if bar_timeframe is not None:
+                tf = bar_timeframe.strip().lower()
+                if tf not in SUPPORTED_TIMEFRAMES:
+                    raise ValueError(f"Unsupported timeframe '{bar_timeframe}'; choose from {', '.join(SUPPORTED_TIMEFRAMES)}")
+                if tf != self.bar_timeframe:
+                    new_bars_map: dict[str, list[Bar]] = {}
+                    for sym in self._specs:
+                        cur = self.get_bars(sym, limit=340, timeframe=tf)
+                        if cur:
+                            new_bars_map[sym] = cur
+                    for sym, resampled in new_bars_map.items():
+                        self._bars[sym] = resampled
+                    self._tf_bars.clear()
+                    self.bar_timeframe = tf
+                    now_utc = datetime.now(timezone.utc)
+                    self._sim_clock_dt = now_utc
+                    tf_sec = TIMEFRAME_SECONDS.get(tf, 3600)
+                    # Align latest bar bucket so forming ticks continue smoothly inside current bucket
+                    cur_bucket_iso = floor_dt_to_timeframe(now_utc, tf_sec).isoformat()
+                    for sym, sym_bars in self._bars.items():
+                        if sym_bars:
+                            sym_bars[-1] = sym_bars[-1].model_copy(update={"timestamp": cur_bucket_iso})
+            if sim_time_scale is not None:
+                scale = float(sim_time_scale)
+                self.sim_time_scale = max(0.01, min(3600.0, scale))
+            self._last_step_wall = time.monotonic()
+            return {
+                "bar_timeframe": self.bar_timeframe,
+                "sim_time_scale": self.sim_time_scale,
+                "bar_seconds_remaining": self.bar_seconds_remaining(),
+            }
+
     def get_bars(self, symbol: str, limit: int = 240, timeframe: str = "1h") -> list[Bar]:
         with self._lock:
             sym = symbol.upper()
-            tf = (timeframe or "1h").lower()
+            tf = (timeframe or self.bar_timeframe or "1h").lower()
             if tf not in SUPPORTED_TIMEFRAMES:
-                tf = "1h"
+                tf = self.bar_timeframe
 
-            # Check SQLite persisted dataset for non-default or explicit real-data timeframes first
-            if self.db is not None and tf != "1h":
+            base_tf = self.bar_timeframe or "1h"
+            base_sec = TIMEFRAME_SECONDS.get(base_tf, 3600)
+            req_sec = TIMEFRAME_SECONDS.get(tf, 3600)
+
+            # Check SQLite persisted dataset for non-active real-data timeframes first
+            if self.db is not None and tf != base_tf:
                 stored = self.db.list_market_bars(sym, tf, limit=limit if limit > 0 else 5000)
                 if stored:
                     return stored
 
             base = self._bars.get(sym, [])
             if not base and self.db is not None:
-                base = self.db.list_market_bars(sym, "1h", limit=1000)
+                base = self.db.list_market_bars(sym, base_tf, limit=1000)
 
             if not base:
                 return []
 
-            if tf == "1h":
+            if req_sec == base_sec:
                 return list(base[-limit:]) if limit > 0 else list(base)
-            if tf == "4h":
-                agg = self._aggregate_higher_tf(base, 4)
-                return agg[-limit:] if limit > 0 else agg
-            if tf == "1d":
-                agg = self._aggregate_higher_tf(base, 24)
+            if req_sec > base_sec:
+                group = max(2, req_sec // base_sec)
+                agg = self._aggregate_higher_tf(base, group)
                 return agg[-limit:] if limit > 0 else agg
 
-            sub_cfg = {"15m": (4, 15), "5m": (12, 5), "1m": (60, 1)}
-            splits, step_min = sub_cfg[tf]
+            splits = max(2, base_sec // req_sec)
+            step_min = max(1, req_sec // 60)
             needed_base = max(4, (limit // splits) + 3) if limit > 0 else len(base)
             sub = self._subdivide_lower_tf(base[-needed_base:], splits=splits, step_minutes=step_min)
             return sub[-limit:] if limit > 0 else sub
 
-    def step_all(self) -> dict[str, Quote]:
-        """Advance all symbols by one bar/tick in simulation and persist recorded bars."""
+    def step_all(self, elapsed_wall_sec: Optional[float] = None) -> dict[str, Quote]:
+        """Advance simulated markets in real-time sub-bar increments; roll over candles only at timeframe boundaries."""
         with self._lock:
             self._tick_counter += 1
-            now = datetime.now(timezone.utc)
+            now_wall = time.monotonic()
+            if elapsed_wall_sec is not None:
+                dt_wall = max(0.05, float(elapsed_wall_sec))
+            else:
+                dt_wall = max(0.25, min(60.0, now_wall - self._last_step_wall))
+            self._last_step_wall = now_wall
+
+            sim_dt_sec = max(0.05, dt_wall * self.sim_time_scale)
+            if elapsed_wall_sec is None and abs(self.sim_time_scale - 1.0) < 1e-6:
+                now_real = datetime.now(timezone.utc)
+                self._sim_clock_dt = now_real if now_real > self._sim_clock_dt else (self._sim_clock_dt + timedelta(seconds=sim_dt_sec))
+            else:
+                self._sim_clock_dt = self._sim_clock_dt + timedelta(seconds=sim_dt_sec)
+
+            tf_sec = TIMEFRAME_SECONDS.get(self.bar_timeframe, 3600)
+            bucket_dt = floor_dt_to_timeframe(self._sim_clock_dt, tf_sec)
+            bucket_iso = bucket_dt.isoformat()
             shared_shock = float(np.random.default_rng(self._seed + self._tick_counter * 17).normal(0.0, 1.0))
             updated: dict[str, Quote] = {}
-            dt = 1.0 / (252.0 * 24.0)
+            dt_years = sim_dt_sec / (252.0 * 86400.0)
+            frac_of_bar = max(0.0005, min(1.0, sim_dt_sec / float(tf_sec)))
 
             for symbol, spec in self._specs.items():
                 rng = self._rngs[symbol]
                 bars = self._bars[symbol]
                 prev_close = bars[-1].close
-                sigma_bar = spec.annual_vol * np.sqrt(dt)
+                sigma_tick = spec.annual_vol * np.sqrt(dt_years)
                 regime = np.sin((len(bars) + spec.seed_offset) / 24.0) * 0.4
                 prev_ret = self._prev_rets.get(symbol, 0.0)
-                ret = 0.00015 * regime + 0.22 * prev_ret + sigma_bar * (0.45 * shared_shock + 0.85 * float(rng.normal(0.0, 1.0)))
+                ret = (
+                    0.00015 * (sim_dt_sec / 3600.0) * regime
+                    + 0.15 * prev_ret
+                    + sigma_tick * (0.45 * shared_shock + 0.85 * float(rng.normal(0.0, 1.0)))
+                )
                 self._prev_rets[symbol] = float(ret)
 
-                open_px = prev_close
-                close_px = max(0.01, open_px * float(np.exp(ret)))
-                wick_up = abs(float(rng.normal(0.0, sigma_bar * 0.35)))
-                wick_dn = abs(float(rng.normal(0.0, sigma_bar * 0.35)))
-                high_px = max(open_px, close_px) * (1.0 + wick_up)
-                low_px = max(0.001, min(open_px, close_px) * (1.0 - wick_dn))
-                vol = round(spec.base_volume * max(0.3, 1.0 + abs(float(rng.normal(0.0, 0.35)))), 2)
-
-                bar = Bar(
-                    symbol=symbol,
-                    timestamp=now.isoformat(),
-                    open=round(open_px, 4),
-                    high=round(high_px, 4),
-                    low=round(low_px, 4),
-                    close=round(close_px, 4),
-                    volume=vol,
+                px_prec = 5 if spec.asset_class == AssetClass.FOREX else 4
+                close_px = max(0.0001, round(prev_close * float(np.exp(ret)), px_prec))
+                tick_vol = round(
+                    spec.base_volume * (tf_sec / 3600.0) * frac_of_bar * max(0.3, 1.0 + abs(float(rng.normal(0.0, 0.35)))),
+                    2,
                 )
-                bars.append(bar)
-                if len(bars) > 1000:
-                    del bars[: len(bars) - 1000]
+
+                same_bucket = False
+                if bars:
+                    try:
+                        last_dt = datetime.fromisoformat(bars[-1].timestamp.replace("Z", "+00:00"))
+                        same_bucket = floor_dt_to_timeframe(last_dt, tf_sec) == bucket_dt
+                    except ValueError:
+                        same_bucket = False
+
+                if bars and same_bucket:
+                    cur = bars[-1]
+                    cur.high = round(max(cur.high, close_px), px_prec)
+                    cur.low = round(min(cur.low, close_px), px_prec)
+                    cur.close = close_px
+                    cur.volume = round(cur.volume + tick_vol, 2)
+                    cur.timestamp = bucket_iso
+                    persisted_bar = cur
+                else:
+                    wick_up = abs(float(rng.normal(0.0, sigma_tick * 0.35)))
+                    wick_dn = abs(float(rng.normal(0.0, sigma_tick * 0.35)))
+                    high_px = round(max(prev_close, close_px) * (1.0 + wick_up), px_prec)
+                    low_px = round(max(0.0001, min(prev_close, close_px) * (1.0 - wick_dn)), px_prec)
+                    persisted_bar = Bar(
+                        symbol=symbol,
+                        timestamp=bucket_iso,
+                        open=round(prev_close, px_prec),
+                        high=high_px,
+                        low=low_px,
+                        close=close_px,
+                        volume=max(0.01, tick_vol),
+                    )
+                    bars.append(persisted_bar)
+                    if len(bars) > 1000:
+                        del bars[: len(bars) - 1000]
 
                 self._sources[symbol] = "simulated"
                 self._live_bids.pop(symbol, None)
@@ -497,7 +629,7 @@ class MarketDataHub:
                 self._prev_closes.pop(symbol, None)
 
                 if self.db is not None:
-                    self.db.upsert_market_bars(symbol, "1h", [bar], source="recorded")
+                    self.db.upsert_market_bars(symbol, self.bar_timeframe, [persisted_bar], source="recorded")
 
                 quote = self._build_quote(spec, bars)
                 self._quotes[symbol] = quote
@@ -541,8 +673,8 @@ class MarketDataHub:
                 self._prev_closes.pop(sym, None)
 
             if self.db is not None:
-                self.db.delete_market_bars_by_source(sym, "1h", ("recorded", "simulated"))
-                self.db.upsert_market_bars(sym, "1h", clean, source=source)
+                self.db.delete_market_bars_by_source(sym, self.bar_timeframe, ("recorded", "simulated"))
+                self.db.upsert_market_bars(sym, self.bar_timeframe, clean, source=source)
 
             if live_price is not None and live_price > 0.0:
                 self.apply_live_quote(
@@ -570,7 +702,7 @@ class MarketDataHub:
         source: str = "yahoo",
         timestamp: Optional[str] = None,
     ) -> Optional[Quote]:
-        """Update live bid/ask/last quote & current hourly candle from external market telemetry without random drift."""
+        """Update live bid/ask/last quote & current forming candle from external market telemetry without random drift."""
         if last <= 0.0:
             return None
         with self._lock:
@@ -598,33 +730,30 @@ class MarketDataHub:
                 self._prev_closes[sym] = float(prev_close)
 
             bars = self._bars.setdefault(sym, [])
-            same_hour = False
+            tf_sec = TIMEFRAME_SECONDS.get(self.bar_timeframe, 3600)
+            now_bucket = floor_dt_to_timeframe(now_dt, tf_sec)
+            same_bucket = False
             if bars:
                 try:
                     last_dt = datetime.fromisoformat(bars[-1].timestamp.replace("Z", "+00:00"))
-                    same_hour = (
-                        last_dt.year == now_dt.year
-                        and last_dt.month == now_dt.month
-                        and last_dt.day == now_dt.day
-                        and last_dt.hour == now_dt.hour
-                    )
+                    same_bucket = floor_dt_to_timeframe(last_dt, tf_sec) == now_bucket
                 except ValueError:
-                    same_hour = False
+                    same_bucket = False
 
-            if bars and same_hour:
+            if bars and same_bucket:
                 cur = bars[-1]
                 cur.high = round(max(cur.high, last), 4)
                 cur.low = round(min(cur.low, last), 4)
                 cur.close = round(float(last), 4)
                 if volume is not None and volume > 0.0:
                     cur.volume = round(max(cur.volume, float(volume)), 2)
-                cur.timestamp = ts_str
+                cur.timestamp = now_bucket.isoformat()
                 persisted_bar = cur
             else:
                 prev_px = bars[-1].close if bars else float(last)
                 new_bar = Bar(
                     symbol=sym,
-                    timestamp=ts_str,
+                    timestamp=now_bucket.isoformat(),
                     open=round(prev_px, 4),
                     high=round(max(prev_px, last), 4),
                     low=round(min(prev_px, last), 4),
@@ -637,7 +766,7 @@ class MarketDataHub:
                 persisted_bar = new_bar
 
             if self.db is not None:
-                self.db.upsert_market_bars(sym, "1h", [persisted_bar], source=source)
+                self.db.upsert_market_bars(sym, self.bar_timeframe, [persisted_bar], source=source)
 
             quote = self._build_quote(spec, bars)
             self._quotes[sym] = quote

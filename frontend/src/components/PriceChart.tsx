@@ -1,5 +1,6 @@
 import React, { useEffect, useMemo, useRef, useState } from "react";
 import type { Bar, ChartTradeMarker, Order, Position, Timeframe } from "../types/meridian";
+import { computeDynamicTimeTicks, formatCountdown, formatCrosshairTimestamp } from "../utils/timeAxis";
 
 interface PriceChartProps {
   symbol: string;
@@ -9,6 +10,7 @@ interface PriceChartProps {
   tradeMarkers?: ChartTradeMarker[];
   openPosition?: Position | null;
   openOrders?: Order[];
+  barSecondsRemaining?: number;
   height?: number;
   title?: string;
 }
@@ -263,6 +265,7 @@ export const PriceChart: React.FC<PriceChartProps> = ({
   tradeMarkers,
   openPosition,
   openOrders,
+  barSecondsRemaining,
   height = 390,
   title,
 }) => {
@@ -732,6 +735,11 @@ export const PriceChart: React.FC<PriceChartProps> = ({
           <span className="mono muted" style={{ fontSize: 10.5 }}>
             {visCount}/{bars.length} bars
           </span>
+          {barSecondsRemaining != null && (
+            <span className="tag mono" style={{ fontSize: 10, padding: "1px 6px" }} title="Countdown until active forming candle closes">
+              NEXT BAR {formatCountdown(barSecondsRemaining)}
+            </span>
+          )}
           <button type="button" className="btn btn-sm" onClick={() => zoomWindow(0.75)} title="Zoom In">
             +
           </button>
@@ -959,7 +967,7 @@ export const PriceChart: React.FC<PriceChartProps> = ({
 
       {/* Crosshair OHLCV + Active Indicator Readout HUD */}
       <div className="chart-hud">
-        <span>{activeBar.timestamp.slice(0, 16).replace("T", " ")}</span>
+        <span>{formatCrosshairTimestamp(activeBar.timestamp)}</span>
         <span>
           O <strong style={{ color: "var(--text-primary)" }}>{formatPx(activeBar.open)}</strong>
         </span>
@@ -1501,24 +1509,32 @@ export const PriceChart: React.FC<PriceChartProps> = ({
             </g>
           )}
 
-          {/* X-axis sparse timestamps */}
-          {[0, 0.25, 0.5, 0.75, 0.99].map((frac, idx) => {
-            const li = Math.min(visCount - 1, Math.floor(frac * visCount));
-            const b = visibleBars[li];
-            return (
+          {/* Dynamic Zoom & Span-Aware Local X-axis Timestamps */}
+          {computeDynamicTimeTicks(
+            visibleBars.map((b) => b.timestamp),
+            plotW
+          ).map((tk) => (
+            <g key={`xt-${tk.index}`}>
+              <line
+                x1={xForLocal(tk.index)}
+                y1={padT}
+                x2={xForLocal(tk.index)}
+                y2={padT + mainH}
+                stroke={tk.isMajor ? "rgba(148,163,184,0.16)" : "rgba(148,163,184,0.07)"}
+              />
               <text
-                key={`xt-${idx}`}
-                x={xForLocal(li)}
+                x={xForLocal(tk.index)}
                 y={height - 6}
                 textAnchor="middle"
-                fill="#64748b"
+                fill={tk.isMajor ? "#94a3b8" : "#64748b"}
+                fontWeight={tk.isMajor ? 600 : 400}
                 fontSize={9.5}
                 fontFamily="var(--font-mono)"
               >
-                {b.timestamp.slice(5, 16).replace("T", " ")}
+                {tk.label}
               </text>
-            );
-          })}
+            </g>
+          ))}
 
           {/* Interactive Crosshair */}
           {hoverLocalIdx !== null && (
@@ -1531,6 +1547,29 @@ export const PriceChart: React.FC<PriceChartProps> = ({
                 stroke="rgba(148,163,184,0.35)"
                 strokeDasharray="3 3"
               />
+              {activeBar && (
+                <g>
+                  <rect
+                    x={Math.max(padL, Math.min(svgW - padR - 92, xForLocal(hoverLocalIdx) - 46))}
+                    y={height - 17}
+                    width={92}
+                    height={15}
+                    fill="#0a0a0a"
+                    stroke="rgba(56,189,248,0.45)"
+                    rx={2}
+                  />
+                  <text
+                    x={Math.max(padL + 46, Math.min(svgW - padR - 46, xForLocal(hoverLocalIdx)))}
+                    y={height - 6}
+                    textAnchor="middle"
+                    fill="#38bdf8"
+                    fontSize={9}
+                    fontFamily="var(--font-mono)"
+                  >
+                    {formatCrosshairTimestamp(activeBar.timestamp)}
+                  </text>
+                </g>
+              )}
               {hoverY !== null && hoverY >= padT && hoverY <= padT + mainH && (
                 <>
                   <line

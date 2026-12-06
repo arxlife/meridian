@@ -303,3 +303,107 @@ def ols_hedge_ratio(
     alpha = y_mean - beta * x_mean
     spread = ya - (alpha + beta * xa)
     return beta, alpha, spread
+
+
+def supertrend(
+    highs: np.ndarray | list[float],
+    lows: np.ndarray | list[float],
+    closes: np.ndarray | list[float],
+    period: int = 10,
+    multiplier: float = 3.0,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Wilder-ATR SuperTrend indicator returning (supertrend_line, direction: +1 bull / -1 bear)."""
+    h = _to_float_array(highs)
+    l = _to_float_array(lows)
+    c = _to_float_array(closes)
+    n = len(c)
+    if n == 0:
+        return np.array([], dtype=float), np.array([], dtype=float)
+    hl2 = (h + l) / 2.0
+    atr_vals = np.maximum(atr(h, l, c, period), 1e-12)
+    upper_basic = hl2 + float(multiplier) * atr_vals
+    lower_basic = hl2 - float(multiplier) * atr_vals
+
+    upper_final = np.copy(upper_basic)
+    lower_final = np.copy(lower_basic)
+    direction = np.ones(n, dtype=float)
+    st_line = np.empty(n, dtype=float)
+    if c[0] < hl2[0]:
+        direction[0] = -1.0
+    st_line[0] = lower_final[0] if direction[0] > 0 else upper_final[0]
+
+    for i in range(1, n):
+        if upper_basic[i] < upper_final[i - 1] or c[i - 1] > upper_final[i - 1]:
+            upper_final[i] = upper_basic[i]
+        else:
+            upper_final[i] = upper_final[i - 1]
+
+        if lower_basic[i] > lower_final[i - 1] or c[i - 1] < lower_final[i - 1]:
+            lower_final[i] = lower_basic[i]
+        else:
+            lower_final[i] = lower_final[i - 1]
+
+        prev_dir = direction[i - 1]
+        if prev_dir > 0 and c[i] < lower_final[i]:
+            direction[i] = -1.0
+        elif prev_dir < 0 and c[i] > upper_final[i]:
+            direction[i] = 1.0
+        else:
+            direction[i] = prev_dir
+
+        st_line[i] = lower_final[i] if direction[i] > 0 else upper_final[i]
+
+    return st_line, direction
+
+
+def keltner_channels(
+    highs: np.ndarray | list[float],
+    lows: np.ndarray | list[float],
+    closes: np.ndarray | list[float],
+    ema_period: int = 20,
+    atr_period: int = 14,
+    mult: float = 1.5,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Keltner Channels (upper, mid_ema, lower)."""
+    h = _to_float_array(highs)
+    l = _to_float_array(lows)
+    c = _to_float_array(closes)
+    mid = ema(c, ema_period)
+    atr_vals = np.maximum(atr(h, l, c, atr_period), 1e-12)
+    upper = mid + float(mult) * atr_vals
+    lower = mid - float(mult) * atr_vals
+    return upper, mid, lower
+
+
+def chaikin_money_flow(
+    highs: np.ndarray | list[float],
+    lows: np.ndarray | list[float],
+    closes: np.ndarray | list[float],
+    volumes: np.ndarray | list[float],
+    period: int = 20,
+) -> np.ndarray:
+    """Chaikin Money Flow bounded in [-1, 1] measuring volume-weighted accumulation/distribution."""
+    h = _to_float_array(highs)
+    l = _to_float_array(lows)
+    c = _to_float_array(closes)
+    v = np.maximum(_to_float_array(volumes), 0.0)
+    n = len(c)
+    if n == 0:
+        return np.array([], dtype=float)
+    span = np.maximum(h - l, 1e-12)
+    mfm = ((c - l) - (h - c)) / span
+    mfv = mfm * v
+    p = max(1, int(period))
+    out = np.zeros(n, dtype=float)
+    c_mfv = np.cumsum(mfv, dtype=float)
+    c_vol = np.cumsum(v, dtype=float)
+    for i in range(n):
+        start = max(0, i - p + 1)
+        sum_mfv = c_mfv[i] - (c_mfv[start - 1] if start > 0 else 0.0)
+        sum_vol = c_vol[i] - (c_vol[start - 1] if start > 0 else 0.0)
+        if sum_vol > 1e-12:
+            out[i] = float(np.clip(sum_mfv / sum_vol, -1.0, 1.0))
+        else:
+            out[i] = 0.0
+    return out
+

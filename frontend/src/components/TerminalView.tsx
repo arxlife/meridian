@@ -32,6 +32,7 @@ interface TerminalViewProps {
   equityCurve: EquityPoint[];
   adapters: BrokerAdapterInfo[];
   activeBroker: string;
+  barSecondsRemaining?: number;
   onRefresh: () => Promise<void>;
   onNotify: (msg: string, isError?: boolean) => void;
   onOpenTradeTimeline?: (tradeId: string) => void;
@@ -52,6 +53,7 @@ export const TerminalView: React.FC<TerminalViewProps> = ({
   equityCurve,
   adapters,
   activeBroker,
+  barSecondsRemaining,
   onRefresh,
   onNotify,
   onOpenTradeTimeline,
@@ -496,6 +498,7 @@ export const TerminalView: React.FC<TerminalViewProps> = ({
             timeframe={timeframe}
             onTimeframeChange={onTimeframeChange}
             openPosition={openPos}
+            barSecondsRemaining={barSecondsRemaining}
             openOrders={orders.filter(
               (o) => o.symbol === selectedSymbol && (o.status === "new" || o.status === "partially_filled")
             )}

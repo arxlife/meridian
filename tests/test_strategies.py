@@ -34,7 +34,7 @@ def _make_trending_bars(symbol: str = "SPY", count: int = 80, drift: float = 0.0
 def test_all_six_strategies_registered_and_evaluate():
     reg = StrategyRegistry(db=None)
     infos = reg.list_strategies()
-    assert len(infos) == 6
+    assert len(infos) == 10
     ids = {s.strategy_id for s in infos}
     assert ids == {
         "momentum_breakout",
@@ -43,6 +43,10 @@ def test_all_six_strategies_registered_and_evaluate():
         "dual_ema_macd_trend",
         "stat_arb_pairs",
         "options_vol_surface",
+        "supertrend_atr_trend",
+        "keltner_squeeze_breakout",
+        "rsi2_trend_pullback",
+        "ema_ribbon_pullback",
     }
 
     hub = MarketDataHub()

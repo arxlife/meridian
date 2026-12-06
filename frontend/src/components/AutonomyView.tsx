@@ -4,7 +4,10 @@ import type {
   AutonomyConfig,
   AutonomyStatusPayload,
   ComplianceReadiness,
+  ReconciliationStatus,
+  ReviewScheduleState,
   SessionReview,
+  StrategyReviewSnapshot,
   TradeJournalEntry,
 } from "../types/meridian";
 
@@ -19,7 +22,7 @@ export const AutonomyView: React.FC<AutonomyViewProps> = ({ onRefresh, onNotify,
   const [readiness, setReadiness] = useState<ComplianceReadiness | null>(null);
   const [cfg, setCfg] = useState<AutonomyConfig>({
     min_confidence: 0.60,
-    flip_confidence: 0.74,
+    flip_confidence: 0.68,
     min_hold_ticks: 5,
     cooldown_ticks: 6,
     regime_filter_enabled: true,
@@ -31,27 +34,46 @@ export const AutonomyView: React.FC<AutonomyViewProps> = ({ onRefresh, onNotify,
     portfolio_heat_guard: true,
     drawdown_throttle_enabled: true,
     auto_review_on_stop: true,
+    auto_reverse_on_trend_flip: true,
+    trend_reversal_adx: 25.0,
   });
   const [reviews, setReviews] = useState<SessionReview[]>([]);
   const [activeReview, setActiveReview] = useState<SessionReview | null>(null);
   const [journal, setJournal] = useState<TradeJournalEntry[]>([]);
   const [assetFilter, setAssetFilter] = useState("all");
   const [useAiReview, setUseAiReview] = useState(false);
+  const [reconStatus, setReconStatus] = useState<ReconciliationStatus | null>(null);
+  const [strategyLeaderboard, setStrategyLeaderboard] = useState<StrategyReviewSnapshot[]>([]);
+  const [reviewSchedule, setReviewSchedule] = useState<ReviewScheduleState>({
+    enabled: true,
+    interval_hours: 24,
+    auto_apply: false,
+  });
+  const [reviewWindowDays, setReviewWindowDays] = useState(30);
   const [busy, setBusy] = useState(false);
 
   const loadAll = async (ac = assetFilter) => {
     try {
-      const [st, revList, jrnl, comp] = await Promise.all([
+      const [st, revList, jrnl, comp, recon, srev] = await Promise.all([
         api.getAutonomyConfig(),
         api.getSessionReviews(50),
         api.getTradeJournal({ asset_class: ac, limit: 250 }),
         api.getComplianceReadiness(),
+        api.getReconciliationStatus(),
+        api.getStrategyReviews({ limit: 80 }),
       ]);
       setStatus(st);
-      setCfg(st.config);
+      setCfg({
+        ...st.config,
+        auto_reverse_on_trend_flip: st.config.auto_reverse_on_trend_flip ?? true,
+        trend_reversal_adx: st.config.trend_reversal_adx ?? 25.0,
+      });
       setReviews(revList);
       setJournal(jrnl.trades);
       setReadiness(comp);
+      setReconStatus(recon);
+      setStrategyLeaderboard(srev.leaderboard ?? []);
+      if (srev.schedule) setReviewSchedule(srev.schedule);
       if (revList.length > 0 && (!activeReview || !revList.some((r) => r.review_id === activeReview.review_id))) {
         setActiveReview(revList[0]);
       }
@@ -239,6 +261,26 @@ export const AutonomyView: React.FC<AutonomyViewProps> = ({ onRefresh, onNotify,
                 />
                 Auto-Review on Kill-Switch
               </label>
+              <label className="row" style={{ gap: 5, textTransform: "none" }}>
+                <input
+                  type="checkbox"
+                  checked={cfg.auto_reverse_on_trend_flip ?? true}
+                  onChange={(e) => setCfg({ ...cfg, auto_reverse_on_trend_flip: e.target.checked })}
+                />
+                Auto-Reverse on Opposing Trend
+              </label>
+              <div className="row" style={{ gap: 6 }}>
+                <label style={{ margin: 0 }}>Rev ADX</label>
+                <input
+                  type="number"
+                  step={1}
+                  min={15}
+                  max={50}
+                  style={{ width: 62 }}
+                  value={cfg.trend_reversal_adx ?? 25}
+                  onChange={(e) => setCfg({ ...cfg, trend_reversal_adx: Number(e.target.value) })}
+                />
+              </div>
             </div>
 
             <div className="field-row" style={{ marginBottom: 0 }}>
@@ -317,6 +359,249 @@ export const AutonomyView: React.FC<AutonomyViewProps> = ({ onRefresh, onNotify,
           </div>
         </section>
       </div>
+
+      {/* Crash Recovery & Orphan Position Reconciliation */}
+      <section className="panel" style={{ marginBottom: 12 }}>
+        <div className="panel-header">
+          <h2 className="panel-title">Crash Recovery &amp; Orphan Position Reconciliation</h2>
+          <div className="row" style={{ gap: 8 }}>
+            <span className="tag mono">
+              Last Check: {reconStatus?.last_reconciled_at ? new Date(reconStatus.last_reconciled_at).toLocaleString() : "Startup Pending"}
+            </span>
+            <button
+              id="btn-reconcile-now"
+              type="button"
+              className="btn btn-sm btn-primary"
+              disabled={busy}
+              onClick={async () => {
+                setBusy(true);
+                try {
+                  const rep = await api.runReconciliation();
+                  await Promise.all([loadAll(), onRefresh()]);
+                  onNotify(
+                    `Reconciled ${rep.brokers_checked.join(", ")}: ${rep.adopted_count} adopted, ${rep.matched_count} matched, ${rep.closed_offline_count} offline closed`
+                  );
+                } catch (err) {
+                  onNotify(err instanceof Error ? err.message : "Reconciliation failed", true);
+                } finally {
+                  setBusy(false);
+                }
+              }}
+            >
+              Reconcile Brokers Now
+            </button>
+          </div>
+        </div>
+        <div className="panel-body">
+          <div className="kpi-strip" style={{ marginBottom: reconStatus?.last_report?.adopted?.length ? 10 : 0 }}>
+            <div className="kpi-box">
+              <div className="label">Startup Guard</div>
+              <div className="val pos">{reconStatus?.reconcile_on_startup ? "ENABLED" : "MANUAL"}</div>
+            </div>
+            <div className="kpi-box">
+              <div className="label">Adopted Orphans</div>
+              <div className="val warn">{reconStatus?.last_report?.adopted_count ?? reconStatus?.adopted_count ?? 0}</div>
+            </div>
+            <div className="kpi-box">
+              <div className="label">Matched Open</div>
+              <div className="val sky">{reconStatus?.last_report?.matched_count ?? 0}</div>
+            </div>
+            <div className="kpi-box">
+              <div className="label">Offline Closed Ghosts</div>
+              <div className="val">{reconStatus?.last_report?.closed_offline_count ?? 0}</div>
+            </div>
+          </div>
+          {reconStatus?.last_report && reconStatus.last_report.adopted.length > 0 && (
+            <div className="table-wrap scroll-list" style={{ maxHeight: 160 }}>
+              <table>
+                <thead>
+                  <tr>
+                    <th>Broker</th>
+                    <th>Symbol</th>
+                    <th>Side</th>
+                    <th>Qty</th>
+                    <th>Entry</th>
+                    <th>Matched Strategy</th>
+                    <th>Protective SL</th>
+                    <th>Trade Timeline</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {reconStatus.last_report.adopted.map((item) => (
+                    <tr key={`${item.broker}-${item.symbol}-${item.trade_id}`}>
+                      <td className="mono">{item.broker.toUpperCase()}</td>
+                      <td className="mono"><strong>{item.symbol}</strong></td>
+                      <td className="mono">{item.side.toUpperCase()}</td>
+                      <td className="mono">{item.qty}</td>
+                      <td className="mono">${item.entry_price.toFixed(2)}</td>
+                      <td className="mono sky">{item.strategy_id}</td>
+                      <td className="mono">{item.stop_loss != null ? `$${item.stop_loss.toFixed(2)}` : "—"}</td>
+                      <td>
+                        {onOpenTradeTimeline ? (
+                          <button type="button" className="btn btn-sm" onClick={() => onOpenTradeTimeline(item.trade_id)}>
+                            Timeline →
+                          </button>
+                        ) : (
+                          item.trade_id
+                        )}
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          )}
+        </div>
+      </section>
+
+      {/* Scheduled Strategy Performance Reviews Leaderboard */}
+      <section className="panel" style={{ marginBottom: 12 }}>
+        <div className="panel-header" style={{ flexWrap: "wrap", gap: 8 }}>
+          <h2 className="panel-title">Scheduled Strategy Performance Reviews ({strategyLeaderboard.length} Strategies)</h2>
+          <div className="row" style={{ gap: 8, flexWrap: "wrap" }}>
+            <label className="row" style={{ gap: 4, textTransform: "none", fontSize: 11.5 }}>
+              <input
+                type="checkbox"
+                checked={reviewSchedule.enabled}
+                onChange={async (e) => {
+                  const res = await api.updateReviewSchedule({ enabled: e.target.checked });
+                  setReviewSchedule(res);
+                }}
+              />
+              Auto-Schedule
+            </label>
+            <label className="row" style={{ gap: 4, textTransform: "none", fontSize: 11.5 }}>
+              Every
+              <input
+                type="number"
+                min={1}
+                max={720}
+                style={{ width: 52 }}
+                value={reviewSchedule.interval_hours}
+                onChange={(e) => setReviewSchedule({ ...reviewSchedule, interval_hours: Number(e.target.value) || 24 })}
+              />
+              h
+            </label>
+            <label className="row" style={{ gap: 4, textTransform: "none", fontSize: 11.5 }}>
+              <input
+                type="checkbox"
+                checked={reviewSchedule.auto_apply}
+                onChange={async (e) => {
+                  const res = await api.updateReviewSchedule({ auto_apply: e.target.checked });
+                  setReviewSchedule(res);
+                }}
+              />
+              Auto-Pause Losers
+            </label>
+            <button
+              type="button"
+              className="btn btn-sm"
+              disabled={busy}
+              onClick={async () => {
+                const res = await api.updateReviewSchedule({
+                  enabled: reviewSchedule.enabled,
+                  interval_hours: reviewSchedule.interval_hours,
+                  auto_apply: reviewSchedule.auto_apply,
+                });
+                setReviewSchedule(res);
+                onNotify(`Saved review schedule (every ${res.interval_hours}h)`);
+              }}
+            >
+              Save Schedule
+            </button>
+            <select
+              value={reviewWindowDays}
+              onChange={(e) => setReviewWindowDays(Number(e.target.value))}
+              style={{ width: 84, padding: "3px 6px", fontSize: 11 }}
+            >
+              <option value={7}>7 Days</option>
+              <option value={30}>30 Days</option>
+              <option value={90}>90 Days</option>
+              <option value={0}>All Time</option>
+            </select>
+            <button
+              id="btn-run-strategy-review"
+              type="button"
+              className="btn btn-sm btn-primary"
+              disabled={busy}
+              onClick={async () => {
+                setBusy(true);
+                try {
+                  const run = await api.runStrategyReview({ window_days: reviewWindowDays });
+                  setStrategyLeaderboard(run.leaderboard);
+                  await loadAll();
+                  onNotify(`Scored ${run.leaderboard.length} strategies (window: ${reviewWindowDays || "All"}d)`);
+                } catch (err) {
+                  onNotify(err instanceof Error ? err.message : "Strategy review failed", true);
+                } finally {
+                  setBusy(false);
+                }
+              }}
+            >
+              Run Strategy Review Now
+            </button>
+          </div>
+        </div>
+        <div className="table-wrap scroll-list" style={{ maxHeight: 280 }}>
+          <table>
+            <thead>
+              <tr>
+                <th>Strategy</th>
+                <th>Status</th>
+                <th>Trades</th>
+                <th>Win Rate</th>
+                <th>Net PnL</th>
+                <th>Δ PnL</th>
+                <th>PF</th>
+                <th>Avg R</th>
+                <th>Max DD</th>
+                <th>Score</th>
+                <th>Action</th>
+              </tr>
+            </thead>
+            <tbody>
+              {strategyLeaderboard.map((row) => (
+                <tr key={row.snapshot_id}>
+                  <td className="mono"><strong>{row.strategy_id}</strong></td>
+                  <td>
+                    <span className={`tag ${row.enabled ? "tag-emerald" : "tag-muted"}`}>
+                      {row.enabled ? "ACTIVE" : "PAUSED"}
+                    </span>
+                  </td>
+                  <td className="mono">{row.trade_count}</td>
+                  <td className="mono">{(row.win_rate * 100).toFixed(1)}%</td>
+                  <td className={`mono ${row.net_pnl >= 0 ? "pos" : "neg"}`}>
+                    {row.net_pnl >= 0 ? "+" : ""}${row.net_pnl.toFixed(2)}
+                  </td>
+                  <td className={`mono ${row.delta_pnl >= 0 ? "pos" : "neg"}`}>
+                    {row.delta_pnl >= 0 ? "+" : ""}${row.delta_pnl.toFixed(2)}
+                  </td>
+                  <td className="mono">{row.profit_factor.toFixed(2)}</td>
+                  <td className="mono">{row.avg_r.toFixed(2)}R</td>
+                  <td className="mono muted">${row.max_drawdown.toFixed(2)}</td>
+                  <td className="mono">{row.rank_score.toFixed(1)}</td>
+                  <td>
+                    <span
+                      className={`tag ${
+                        row.recommendation === "promote"
+                          ? "tag-emerald"
+                          : row.recommendation === "pause"
+                          ? "tag-crimson"
+                          : row.recommendation === "tune"
+                          ? "tag-amber"
+                          : "tag-sky"
+                      }`}
+                      title={row.notes}
+                    >
+                      {row.recommendation.toUpperCase()}
+                    </span>
+                  </td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+      </section>
 
       {/* All-Time Self-Improvement Session Review */}
       <section className="panel" style={{ marginBottom: 12 }}>

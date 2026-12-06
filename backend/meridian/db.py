@@ -374,6 +374,45 @@ class Database:
             );
             CREATE INDEX IF NOT EXISTS idx_trade_events_trade ON trade_events(trade_id, timestamp ASC);
             CREATE INDEX IF NOT EXISTS idx_trade_events_ts ON trade_events(timestamp DESC);
+
+            CREATE TABLE IF NOT EXISTS strategy_review_snapshots (
+                snapshot_id TEXT PRIMARY KEY,
+                review_id TEXT NOT NULL,
+                created_at TEXT NOT NULL,
+                window_days INTEGER NOT NULL,
+                strategy_id TEXT NOT NULL,
+                enabled INTEGER NOT NULL,
+                trade_count INTEGER NOT NULL,
+                wins INTEGER NOT NULL,
+                losses INTEGER NOT NULL,
+                win_rate REAL NOT NULL,
+                net_pnl REAL NOT NULL,
+                profit_factor REAL NOT NULL,
+                avg_r REAL NOT NULL,
+                expectancy REAL NOT NULL,
+                sharpe_proxy REAL NOT NULL,
+                max_drawdown REAL NOT NULL,
+                rank_score REAL NOT NULL,
+                delta_pnl REAL NOT NULL DEFAULT 0.0,
+                recommendation TEXT NOT NULL,
+                notes TEXT NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_strat_rev_created ON strategy_review_snapshots(created_at DESC);
+            CREATE INDEX IF NOT EXISTS idx_strat_rev_sid ON strategy_review_snapshots(strategy_id, created_at DESC);
+
+            CREATE TABLE IF NOT EXISTS notifications_log (
+                notification_id TEXT PRIMARY KEY,
+                event_type TEXT NOT NULL,
+                severity TEXT NOT NULL,
+                title TEXT NOT NULL,
+                message TEXT NOT NULL,
+                channels_json TEXT NOT NULL,
+                delivered INTEGER NOT NULL DEFAULT 0,
+                error TEXT,
+                metadata_json TEXT NOT NULL DEFAULT '{}',
+                created_at TEXT NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_notif_log_ts ON notifications_log(created_at DESC);
             """
         )
         for stmt in (
@@ -2275,3 +2314,157 @@ class Database:
             self._conn.execute("DELETE FROM positions WHERE broker = 'paper'")
             self._conn.execute("DELETE FROM equity_curve WHERE broker = 'paper'")
             self._conn.commit()
+
+    def save_strategy_review_snapshots(self, rows: list[dict[str, Any]]) -> None:
+        if not rows:
+            return
+        with self._lock:
+            for item in rows:
+                self._conn.execute(
+                    """
+                    INSERT OR REPLACE INTO strategy_review_snapshots
+                    (snapshot_id, review_id, created_at, window_days, strategy_id, enabled,
+                     trade_count, wins, losses, win_rate, net_pnl, profit_factor,
+                     avg_r, expectancy, sharpe_proxy, max_drawdown, rank_score,
+                     delta_pnl, recommendation, notes)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        item["snapshot_id"],
+                        item["review_id"],
+                        item["created_at"],
+                        int(item["window_days"]),
+                        item["strategy_id"],
+                        1 if item.get("enabled", True) else 0,
+                        int(item.get("trade_count", 0)),
+                        int(item.get("wins", 0)),
+                        int(item.get("losses", 0)),
+                        float(item.get("win_rate", 0.0)),
+                        float(item.get("net_pnl", 0.0)),
+                        float(item.get("profit_factor", 0.0)),
+                        float(item.get("avg_r", 0.0)),
+                        float(item.get("expectancy", 0.0)),
+                        float(item.get("sharpe_proxy", 0.0)),
+                        float(item.get("max_drawdown", 0.0)),
+                        float(item.get("rank_score", 0.0)),
+                        float(item.get("delta_pnl", 0.0)),
+                        str(item.get("recommendation", "hold")),
+                        str(item.get("notes", "")),
+                    ),
+                )
+            self._conn.commit()
+
+    def list_strategy_review_snapshots(
+        self,
+        *,
+        strategy_id: Optional[str] = None,
+        review_id: Optional[str] = None,
+        limit: int = 200,
+    ) -> list[dict[str, Any]]:
+        with self._lock:
+            clauses: list[str] = []
+            params: list[Any] = []
+            if strategy_id:
+                clauses.append("strategy_id = ?")
+                params.append(strategy_id)
+            if review_id:
+                clauses.append("review_id = ?")
+                params.append(review_id)
+            where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+            params.append(max(1, min(int(limit), 1000)))
+            rows = self._conn.execute(
+                f"""
+                SELECT * FROM strategy_review_snapshots
+                {where}
+                ORDER BY created_at DESC, rank_score DESC
+                LIMIT ?
+                """,
+                tuple(params),
+            ).fetchall()
+            out: list[dict[str, Any]] = []
+            for r in rows:
+                out.append(
+                    {
+                        "snapshot_id": r["snapshot_id"],
+                        "review_id": r["review_id"],
+                        "created_at": r["created_at"],
+                        "window_days": int(r["window_days"]),
+                        "strategy_id": r["strategy_id"],
+                        "enabled": bool(r["enabled"]),
+                        "trade_count": int(r["trade_count"]),
+                        "wins": int(r["wins"]),
+                        "losses": int(r["losses"]),
+                        "win_rate": float(r["win_rate"]),
+                        "net_pnl": float(r["net_pnl"]),
+                        "profit_factor": float(r["profit_factor"]),
+                        "avg_r": float(r["avg_r"]),
+                        "expectancy": float(r["expectancy"]),
+                        "sharpe_proxy": float(r["sharpe_proxy"]),
+                        "max_drawdown": float(r["max_drawdown"]),
+                        "rank_score": float(r["rank_score"]),
+                        "delta_pnl": float(r["delta_pnl"]),
+                        "recommendation": r["recommendation"],
+                        "notes": r["notes"],
+                    }
+                )
+            return out
+
+    def save_notification_log(self, entry: dict[str, Any]) -> None:
+        with self._lock:
+            self._conn.execute(
+                """
+                INSERT OR REPLACE INTO notifications_log
+                (notification_id, event_type, severity, title, message, channels_json,
+                 delivered, error, metadata_json, created_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    entry["notification_id"],
+                    entry["event_type"],
+                    entry["severity"],
+                    entry["title"],
+                    entry["message"],
+                    json.dumps(entry.get("channels", [])),
+                    1 if entry.get("delivered") else 0,
+                    entry.get("error"),
+                    json.dumps(entry.get("metadata", {})),
+                    entry.get("created_at") or utc_now_iso(),
+                ),
+            )
+            self._conn.commit()
+
+    def list_notification_logs(self, limit: int = 100) -> list[dict[str, Any]]:
+        with self._lock:
+            rows = self._conn.execute(
+                """
+                SELECT * FROM notifications_log
+                ORDER BY created_at DESC
+                LIMIT ?
+                """,
+                (max(1, min(int(limit), 500)),),
+            ).fetchall()
+            out: list[dict[str, Any]] = []
+            for r in rows:
+                try:
+                    channels = json.loads(r["channels_json"] or "[]")
+                except Exception:
+                    channels = []
+                try:
+                    metadata = json.loads(r["metadata_json"] or "{}")
+                except Exception:
+                    metadata = {}
+                out.append(
+                    {
+                        "notification_id": r["notification_id"],
+                        "event_type": r["event_type"],
+                        "severity": r["severity"],
+                        "title": r["title"],
+                        "message": r["message"],
+                        "channels": channels,
+                        "delivered": bool(r["delivered"]),
+                        "error": r["error"],
+                        "metadata": metadata,
+                        "created_at": r["created_at"],
+                    }
+                )
+            return out

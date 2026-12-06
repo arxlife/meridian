@@ -1,6 +1,12 @@
 import React, { useEffect, useState } from "react";
 import { api } from "../api/client";
-import type { SettingCategory, SettingVariable, SettingsPayload } from "../types/meridian";
+import type {
+  NotificationLogEntry,
+  NotificationStatus,
+  SettingCategory,
+  SettingVariable,
+  SettingsPayload,
+} from "../types/meridian";
 
 interface SettingsViewProps {
   onRefresh: () => Promise<void>;
@@ -13,6 +19,7 @@ const CATEGORY_LABELS: Record<"all" | SettingCategory, string> = {
   risk: "Risk Guardrails",
   brokers: "Broker Credentials",
   ai: "AI & CLI Harnesses",
+  notifications: "Notifications & Alerts",
   custom: "Custom Variables",
 };
 
@@ -24,6 +31,9 @@ export const SettingsView: React.FC<SettingsViewProps> = ({ onRefresh, onNotify 
   const [saving, setSaving] = useState(false);
   const [generatedSecret, setGeneratedSecret] = useState<string | null>(null);
   const [probeResults, setProbeResults] = useState<Record<string, string>>({});
+  const [notifStatus, setNotifStatus] = useState<NotificationStatus | null>(null);
+  const [notifHistory, setNotifHistory] = useState<NotificationLogEntry[]>([]);
+  const [testingNotif, setTestingNotif] = useState(false);
 
   // Custom variable creator state
   const [customKey, setCustomKey] = useState("");
@@ -40,10 +50,21 @@ export const SettingsView: React.FC<SettingsViewProps> = ({ onRefresh, onNotify 
     setDrafts(nextDrafts);
   };
 
+  const loadNotifications = async () => {
+    try {
+      const [nst, nhist] = await Promise.all([api.getNotificationStatus(), api.getNotificationHistory(30)]);
+      setNotifStatus(nst);
+      setNotifHistory(nhist);
+    } catch {
+      // ignore if notifications inactive
+    }
+  };
+
   const loadSettings = async () => {
     try {
       const data = await api.getSettings();
       syncFromPayload(data);
+      await loadNotifications();
     } catch (err) {
       onNotify(err instanceof Error ? err.message : "Failed to load Settings Vault", true);
     }
@@ -209,6 +230,105 @@ export const SettingsView: React.FC<SettingsViewProps> = ({ onRefresh, onNotify 
           </button>
         </div>
       )}
+
+      {/* Multi-Channel Critical Alerts & Notifications Control Strip */}
+      <section className="panel" style={{ marginBottom: 12 }}>
+        <div className="panel-header" style={{ flexWrap: "wrap", gap: 8 }}>
+          <h2 className="panel-title">Critical Alerts &amp; Notifications (Telegram / Discord / Slack / ntfy / Webhook)</h2>
+          <div className="row" style={{ gap: 6, flexWrap: "wrap" }}>
+            {(["telegram", "discord", "slack", "ntfy", "webhook"] as const).map((ch) => {
+              const active = notifStatus?.channel_states[ch] ?? false;
+              return (
+                <span key={ch} className={`tag mono ${active ? "tag-emerald" : "tag-muted"}`}>
+                  {ch.toUpperCase()} {active ? "ON" : "OFF"}
+                </span>
+              );
+            })}
+            <button
+              id="btn-test-notification"
+              type="button"
+              className="btn btn-sm btn-primary"
+              disabled={testingNotif}
+              onClick={async () => {
+                setTestingNotif(true);
+                try {
+                  const res = await api.sendTestNotification();
+                  await loadNotifications();
+                  await onRefresh();
+                  onNotify(
+                    res.delivered
+                      ? `Test notification dispatched to: ${res.channels.join(", ")}`
+                      : "Logged local test alert (add Telegram/Discord/Slack/ntfy credentials below for push delivery)"
+                  );
+                } catch (err) {
+                  onNotify(err instanceof Error ? err.message : "Test notification failed", true);
+                } finally {
+                  setTestingNotif(false);
+                }
+              }}
+            >
+              {testingNotif ? "Sending..." : "Send Test Alert"}
+            </button>
+          </div>
+        </div>
+        <div className="panel-body">
+          <div className="row" style={{ justifyContent: "space-between", flexWrap: "wrap", gap: 8, marginBottom: notifHistory.length ? 8 : 0 }}>
+            <span className="muted" style={{ fontSize: 11.5 }}>
+              Configure credentials in the{" "}
+              <button
+                type="button"
+                className="btn btn-sm"
+                onClick={() => setFilterCat("notifications")}
+              >
+                Notifications &amp; Alerts
+              </button>{" "}
+              tab below. Triggers on kill-switch, big wins/losses, drawdown warnings, orphan position re-adoption, strategy changes, and scheduled reviews.
+            </span>
+            {notifStatus && (
+              <span className="mono muted" style={{ fontSize: 11 }}>
+                Win ≥ ${notifStatus.thresholds.notify_big_win_usd} · Loss ≥ ${notifStatus.thresholds.notify_big_loss_usd} · DD Warn{" "}
+                {(notifStatus.thresholds.notify_drawdown_warn_pct * 100).toFixed(1)}%
+              </span>
+            )}
+          </div>
+          {notifHistory.length > 0 && (
+            <div className="table-wrap scroll-list" style={{ maxHeight: 150 }}>
+              <table>
+                <thead>
+                  <tr>
+                    <th>Time</th>
+                    <th>Event</th>
+                    <th>Severity</th>
+                    <th>Title</th>
+                    <th>Channels</th>
+                    <th>Status</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {notifHistory.slice(0, 12).map((n) => (
+                    <tr key={n.notification_id}>
+                      <td className="mono muted">{new Date(n.created_at).toLocaleTimeString()}</td>
+                      <td className="mono">{n.event_type}</td>
+                      <td>
+                        <span className={`tag ${n.severity === "critical" ? "tag-crimson" : n.severity === "warning" ? "tag-amber" : "tag-sky"}`}>
+                          {n.severity.toUpperCase()}
+                        </span>
+                      </td>
+                      <td>{n.title}</td>
+                      <td className="mono muted">{n.channels.length > 0 ? n.channels.join(", ") : "local"}</td>
+                      <td>
+                        <span className={`tag ${n.delivered ? "tag-emerald" : "tag-muted"}`}>
+                          {n.delivered ? "DELIVERED" : n.error ? "ERROR" : "LOGGED"}
+                        </span>
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          )}
+        </div>
+      </section>
 
       <div className="two-col-grid" style={{ gridTemplateColumns: "2fr 1fr" }}>
         {/* Main Variable Editor */}

@@ -12,6 +12,7 @@ import type {
   Timeframe,
 } from "../types/meridian";
 import { PriceChart } from "./PriceChart";
+import { computeDynamicTimeTicks } from "../utils/timeAxis";
 
 interface BacktestViewProps {
   quotes: Quote[];
@@ -65,9 +66,13 @@ function EquityAndDrawdownChart({ result }: { result: BacktestResult }) {
     `L${xFor(pts.length - 1).toFixed(1)},${ddTop}`,
     "Z",
   ].join(" ");
+  const timeTicks = computeDynamicTimeTicks(
+    pts.map((p) => p.timestamp),
+    plotW
+  );
 
   return (
-    <svg viewBox={`0 0 ${w} ${eqH + ddH + 16}`} style={{ width: "100%", height: eqH + ddH + 16, display: "block", background: "#000000" }}>
+    <svg viewBox={`0 0 ${w} ${eqH + ddH + 26}`} style={{ width: "100%", height: eqH + ddH + 26, display: "block", background: "#000000" }}>
       {[0, 0.5, 1].map((frac, idx) => {
         const val = minEq + frac * eqSpan;
         const y = yEq(val);
@@ -88,6 +93,23 @@ function EquityAndDrawdownChart({ result }: { result: BacktestResult }) {
       <text x={padL - 6} y={ddTop + 12} textAnchor="end" fill="#ef4444" fontSize={9.5} fontFamily="var(--font-mono)">
         DD {maxDd.toFixed(1)}%
       </text>
+
+      {timeTicks.map((tk) => (
+        <g key={`eqt-${tk.index}`}>
+          <line x1={xFor(tk.index)} y1={padT} x2={xFor(tk.index)} y2={eqH + ddH} stroke="rgba(148,163,184,0.08)" />
+          <text
+            x={xFor(tk.index)}
+            y={eqH + ddH + 16}
+            textAnchor="middle"
+            fill={tk.isMajor ? "#94a3b8" : "#64748b"}
+            fontWeight={tk.isMajor ? 600 : 400}
+            fontSize={9.5}
+            fontFamily="var(--font-mono)"
+          >
+            {tk.label}
+          </text>
+        </g>
+      ))}
     </svg>
   );
 }
@@ -119,11 +141,11 @@ export const BacktestView: React.FC<BacktestViewProps> = ({ quotes, btProgress, 
     position_size_pct: 0.3,
     commission_bps: 1.0,
     slippage_bps: 3.0,
-    atr_sl_mult: 1.6,
-    atr_tp_mult: 3.2,
+    atr_sl_mult: 2.2,
+    atr_tp_mult: 4.0,
     use_trailing_stop: true,
-    trailing_atr_mult: 1.05,
-    breakeven_trigger_r: 0.75,
+    trailing_atr_mult: 1.65,
+    breakeven_trigger_r: 1.0,
     allow_short: true,
     limit_bars: 500,
   });

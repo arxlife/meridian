@@ -1,6 +1,7 @@
 import React, { useState } from "react";
 import { api } from "../api/client";
 import type { AccountSnapshot, BrokerAdapterInfo, EngineStatus } from "../types/meridian";
+import { formatCountdown } from "../utils/timeAxis";
 
 interface TopBarProps {
   status: EngineStatus | null;
@@ -226,6 +227,64 @@ export const TopBar: React.FC<TopBarProps> = ({
         >
           Sync
         </button>
+
+        {/* Real-Time Bar Timeframe & Sim Processing Speed */}
+        <select
+          id="select-bar-timeframe"
+          aria-label="Engine Bar Timeframe"
+          value={status?.bar_timeframe ?? "1h"}
+          disabled={busy}
+          onChange={async (e) => {
+            setBusy(true);
+            try {
+              await api.updateEngineTiming({ bar_timeframe: e.target.value });
+              await onRefresh();
+              onNotify(`Candle interval set to ${e.target.value}`);
+            } catch (err) {
+              onNotify(err instanceof Error ? err.message : "Failed to update bar timeframe", true);
+            } finally {
+              setBusy(false);
+            }
+          }}
+          style={{ width: 66, padding: "3px 4px", fontSize: 11.5 }}
+          title="Active forming candle timeframe (1m / 5m / 15m / 1h / 4h / 1d)"
+        >
+          {(["1m", "5m", "15m", "1h", "4h", "1d"] as const).map((tf) => (
+            <option key={tf} value={tf}>
+              {tf}
+            </option>
+          ))}
+        </select>
+
+        {feedMode === "simulated" && (
+          <select
+            id="select-sim-speed"
+            aria-label="Sim Time Scale"
+            value={String(status?.sim_time_scale ?? 1)}
+            disabled={busy}
+            onChange={async (e) => {
+              const sc = Number(e.target.value);
+              setBusy(true);
+              try {
+                await api.updateEngineTiming({ sim_time_scale: sc });
+                await onRefresh();
+                onNotify(`Sim speed set to ${sc === 1 ? "1x Real-Time" : `${sc}x`}`);
+              } catch (err) {
+                onNotify(err instanceof Error ? err.message : "Failed to update sim speed", true);
+              } finally {
+                setBusy(false);
+              }
+            }}
+            style={{ width: 88, padding: "3px 4px", fontSize: 11 }}
+            title="Simulated clock multiplier (1x = real-time candles)"
+          >
+            <option value="1">1x RT</option>
+            <option value="5">5x</option>
+            <option value="15">15x</option>
+            <option value="60">60x</option>
+            <option value="300">300x</option>
+          </select>
+        )}
       </div>
 
       <div className="topbar-metrics">
@@ -263,9 +322,16 @@ export const TopBar: React.FC<TopBarProps> = ({
             {portfolioHeatPct.toFixed(1)}%
           </span>
         </div>
-        <div className="metric-chip">
+        <div className="metric-chip" title="Countdown until current candle closes">
+          <span className="metric-label">Next Bar</span>
+          <span className="metric-value mono">{formatCountdown(status?.bar_seconds_remaining)}</span>
+        </div>
+        <div className="metric-chip" title="Configured alert channels & tick counter">
           <span className="metric-label">Tick</span>
-          <span className="metric-value">#{status?.tick_count ?? 0}</span>
+          <span className="metric-value">
+            #{status?.tick_count ?? 0}
+            {(status?.notification_channels_count ?? 0) > 0 ? ` · ${status?.notification_channels_count}ch` : ""}
+          </span>
         </div>
       </div>
 

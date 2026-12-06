@@ -15,8 +15,11 @@ import type {
   DatasetInfo,
   DeskSummary,
   EngineStatus,
+  EngineTimingState,
   InstrumentLookupItem,
   NewsItem,
+  NotificationLogEntry,
+  NotificationStatus,
   OptionChainRow,
   OptionGreeksResult,
   Order,
@@ -28,6 +31,9 @@ import type {
   OptionTradeSelection,
   OverviewAccountsPayload,
   Quote,
+  ReconciliationReport,
+  ReconciliationStatus,
+  ReviewScheduleState,
   SentimentSummary,
   SessionReview,
   SettingsPayload,
@@ -36,6 +42,8 @@ import type {
   SnapshotFrame,
   StrategyAIAssistResponse,
   StrategyInfo,
+  StrategyReviewRunResponse,
+  StrategyReviewsPayload,
   StrategySignal,
   Timeframe,
   TradeJournalPayload,
@@ -447,6 +455,57 @@ export const api = {
   },
   getTradeTimelineDetail: (tradeId: string) =>
     req<TradeTimelineDetail>(`/api/trades/${encodeURIComponent(tradeId)}/timeline`),
+
+  // Engine Real-Time Candle & Tick Timing Controls
+  getEngineTiming: () => req<EngineTimingState>("/api/engine/timing"),
+  updateEngineTiming: (payload: {
+    bar_timeframe?: string;
+    tick_interval?: number;
+    sim_time_scale?: number;
+  }) => req<EngineTimingState>("/api/engine/timing", { method: "PUT", body: JSON.stringify(payload) }),
+
+  // Crash Recovery & Orphan Position Reconciliation
+  getReconciliationStatus: () => req<ReconciliationStatus>("/api/reconciliation/status"),
+  runReconciliation: (brokers?: string[]) =>
+    req<ReconciliationReport>("/api/reconciliation/run", {
+      method: "POST",
+      body: JSON.stringify(brokers ? { brokers } : {}),
+    }),
+
+  // Scheduled Strategy Performance Reviews
+  getStrategyReviews: (params?: { strategy_id?: string; limit?: number }) => {
+    const qs = new URLSearchParams();
+    if (params?.strategy_id) qs.set("strategy_id", params.strategy_id);
+    if (params?.limit) qs.set("limit", String(params.limit));
+    const q = qs.toString();
+    return req<StrategyReviewsPayload>(`/api/autonomy/strategy-reviews${q ? `?${q}` : ""}`);
+  },
+  runStrategyReview: (payload?: { window_days?: number; auto_apply?: boolean }) =>
+    req<StrategyReviewRunResponse>("/api/autonomy/strategy-reviews/run", {
+      method: "POST",
+      body: JSON.stringify(payload ?? {}),
+    }),
+  updateReviewSchedule: (payload: { enabled?: boolean; interval_hours?: number; auto_apply?: boolean }) =>
+    req<ReviewScheduleState>("/api/autonomy/review-schedule", {
+      method: "PUT",
+      body: JSON.stringify(payload),
+    }),
+
+  // Notifications & Alerts
+  getNotificationStatus: () => req<NotificationStatus>("/api/notifications/status"),
+  getNotificationHistory: (limit = 100) => req<NotificationLogEntry[]>(`/api/notifications/history?limit=${limit}`),
+  sendTestNotification: () => req<NotificationLogEntry>("/api/notifications/test", { method: "POST" }),
+  updateNotificationRules: (payload: {
+    enabled?: boolean;
+    notify_big_win_usd?: number;
+    notify_big_loss_usd?: number;
+    notify_drawdown_warn_pct?: number;
+    notify_kill_switch?: boolean;
+    notify_reconciliation?: boolean;
+    notify_strategy_changes?: boolean;
+    notify_scheduled_reviews?: boolean;
+    cooldown_sec?: number;
+  }) => req<NotificationStatus>("/api/notifications/rules", { method: "PUT", body: JSON.stringify(payload) }),
 };
 
 export function createMeridianSocket(

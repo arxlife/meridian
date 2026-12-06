@@ -3,9 +3,10 @@
 from __future__ import annotations
 
 import json
+import math
 import re
 import uuid
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import Any, Callable, Optional
 
 import numpy as np
@@ -27,7 +28,7 @@ class AutonomyConfig(BaseModel):
     """Tunable guardrails preventing churn, whipsaw reversals, and high-volatility oversizing."""
 
     min_confidence: float = Field(default=0.60, ge=0.40, le=0.95)
-    flip_confidence: float = Field(default=0.74, ge=0.50, le=0.98)
+    flip_confidence: float = Field(default=0.68, ge=0.50, le=0.98)
     min_hold_ticks: int = Field(default=5, ge=0, le=200)
     cooldown_ticks: int = Field(default=6, ge=0, le=200)
     regime_filter_enabled: bool = True
@@ -39,10 +40,18 @@ class AutonomyConfig(BaseModel):
     portfolio_heat_guard: bool = True
     drawdown_throttle_enabled: bool = True
     auto_review_on_stop: bool = True
+    auto_reverse_on_trend_flip: bool = True
+    trend_reversal_adx: float = Field(default=25.0, ge=15.0, le=50.0)
 
 
-TREND_STRATEGIES = {"momentum_breakout", "dual_ema_macd_trend"}
-REVERSION_STRATEGIES = {"mean_reversion_zscore", "stat_arb_pairs"}
+TREND_STRATEGIES = {
+    "momentum_breakout",
+    "dual_ema_macd_trend",
+    "supertrend_atr_trend",
+    "keltner_squeeze_breakout",
+    "ema_ribbon_pullback",
+}
+REVERSION_STRATEGIES = {"mean_reversion_zscore", "stat_arb_pairs", "rsi2_trend_pullback"}
 HYBRID_STRATEGIES = {"vwap_microstructure", "options_vol_surface"}
 
 
@@ -516,3 +525,152 @@ class AutonomyAdvisor:
             "applied_changes": applied_notes,
             "autonomy_config": autonomy_cfg.model_dump(),
         }
+
+    def generate_strategy_scorecard_review(
+        self,
+        *,
+        window_days: int = 30,
+        auto_apply: bool = False,
+        review_id: Optional[str] = None,
+    ) -> dict[str, Any]:
+        """Score, rank, and snapshot every registered strategy over time with actionable recommendations."""
+        rid = review_id or f"srev-{uuid.uuid4().hex[:10]}"
+        created_at = _now_iso()
+        cutoff_iso: Optional[str] = None
+        if int(window_days) > 0:
+            cutoff_iso = (datetime.now(timezone.utc) - timedelta(days=int(window_days))).isoformat()
+
+        all_trades = self.db.list_trade_journal(limit=5000)
+        window_trades = [
+            tr
+            for tr in all_trades
+            if cutoff_iso is None or str(tr.get("closed_at") or tr.get("opened_at") or "") >= cutoff_iso
+        ]
+
+        all_strats = self.strategies.list_strategies()
+        enabled_count = sum(1 for st in all_strats if st.enabled)
+        snapshots: list[dict[str, Any]] = []
+        applied_actions: list[dict[str, Any]] = []
+
+        for st in all_strats:
+            sid = st.strategy_id
+            str_trades = [tr for tr in window_trades if tr.get("strategy_id") == sid]
+            # Sort chronological ascending for drawdown and sharpe calculation
+            ordered = sorted(str_trades, key=lambda x: str(x.get("closed_at") or x.get("opened_at") or ""))
+            agg = _aggregate_group(ordered)
+
+            pnls = [float(tr.get("net_pnl", 0.0)) for tr in ordered]
+            cum = 0.0
+            peak = 0.0
+            max_dd = 0.0
+            for pnl in pnls:
+                cum += pnl
+                if cum > peak:
+                    peak = cum
+                dd = peak - cum
+                if dd > max_dd:
+                    max_dd = dd
+
+            if len(pnls) >= 2:
+                std_p = float(np.std(pnls, ddof=1))
+                mean_p = float(np.mean(pnls))
+                sharpe_proxy = (mean_p / std_p) * math.sqrt(len(pnls)) if std_p > 1e-9 else (1.5 if mean_p > 0 else 0.0)
+            elif len(pnls) == 1:
+                sharpe_proxy = 0.5 if pnls[0] > 0 else -0.5
+            else:
+                sharpe_proxy = 0.0
+
+            prev_rows = self.db.list_strategy_review_snapshots(strategy_id=sid, limit=1)
+            prev_pnl = float(prev_rows[0]["net_pnl"]) if prev_rows else 0.0
+            delta_pnl = round(float(agg["net_pnl"]) - prev_pnl, 2)
+
+            tc = int(agg["trade_count"])
+            pf = float(agg["profit_factor"])
+            wr = float(agg["win_rate"])
+            net_pnl = float(agg["net_pnl"])
+            avg_r = float(agg["avg_r"])
+            exp = float(agg["expectancy"])
+
+            if tc == 0:
+                rank_score = 0.0
+                recommendation = "collect_data"
+                notes = "No closed trades recorded in window; keep active in paper/live to gather sample data."
+            else:
+                rank_score = (
+                    net_pnl * 0.40
+                    + exp * 2.0
+                    + (min(pf, 4.0) - 1.0) * 20.0
+                    + (wr - 0.50) * 40.0
+                    + avg_r * 10.0
+                    - max_dd * 0.25
+                )
+                if tc < 3:
+                    recommendation = "collect_data"
+                    notes = f"Small sample ({tc} trades, net {net_pnl:+.2f}); collect >= 3 trades before weighting."
+                elif pf >= 1.35 and net_pnl > 0:
+                    recommendation = "promote"
+                    notes = (
+                        f"Top performer: +{net_pnl:,.2f} across {tc} trades "
+                        f"(WR {wr * 100:.1f}%, PF {pf:.2f}, avg {avg_r:+.2f}R)."
+                    )
+                elif (net_pnl < -50.0 and pf < 0.85) or (tc >= 5 and pf < 0.80):
+                    recommendation = "pause"
+                    notes = (
+                        f"Underperforming: {net_pnl:,.2f} over {tc} trades (PF {pf:.2f}, DD ${max_dd:,.2f}). "
+                        "Recommend pausing or re-optimizing in Walk-Forward Lab."
+                    )
+                elif net_pnl < 0 or pf < 1.05:
+                    recommendation = "tune"
+                    notes = f"Marginal edge ({net_pnl:+.2f}, PF {pf:.2f}); tune ATR SL/TP and entry threshold."
+                else:
+                    recommendation = "hold"
+                    notes = f"Steady expectancy ({net_pnl:+.2f}, WR {wr * 100:.1f}%, PF {pf:.2f})."
+
+            if auto_apply and recommendation == "pause" and st.enabled and enabled_count > 1:
+                try:
+                    self.strategies.toggle(sid, enabled=False)
+                    enabled_count -= 1
+                    st_enabled = False
+                    applied_actions.append({"action": "pause_strategy", "strategy_id": sid, "net_pnl": net_pnl})
+                    notes = f"{notes} [Auto-paused by scheduled review]"
+                except KeyError:
+                    st_enabled = st.enabled
+            else:
+                st_enabled = st.enabled
+
+            snapshots.append(
+                {
+                    "snapshot_id": f"{rid}:{sid}",
+                    "review_id": rid,
+                    "created_at": created_at,
+                    "window_days": int(window_days),
+                    "strategy_id": sid,
+                    "enabled": st_enabled,
+                    "trade_count": tc,
+                    "wins": int(agg["wins"]),
+                    "losses": int(agg["losses"]),
+                    "win_rate": round(wr, 4),
+                    "net_pnl": round(net_pnl, 2),
+                    "profit_factor": round(pf, 3),
+                    "avg_r": round(avg_r, 3),
+                    "expectancy": round(exp, 2),
+                    "sharpe_proxy": round(sharpe_proxy, 3),
+                    "max_drawdown": round(max_dd, 2),
+                    "rank_score": round(rank_score, 3),
+                    "delta_pnl": delta_pnl,
+                    "recommendation": recommendation,
+                    "notes": notes,
+                }
+            )
+
+        snapshots.sort(key=lambda r: (r["rank_score"], r["net_pnl"], r["trade_count"]), reverse=True)
+        self.db.save_strategy_review_snapshots(snapshots)
+        return {
+            "review_id": rid,
+            "created_at": created_at,
+            "window_days": int(window_days),
+            "auto_apply": bool(auto_apply),
+            "applied_actions": applied_actions,
+            "leaderboard": snapshots,
+        }
+

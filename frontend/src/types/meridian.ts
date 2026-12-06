@@ -129,6 +129,9 @@ export interface EngineStatus {
   active_broker: string;
   tick_count: number;
   tick_interval: number;
+  bar_timeframe?: Timeframe | string;
+  sim_time_scale?: number;
+  bar_seconds_remaining?: number;
   started_at: string;
   last_tick_at?: string | null;
   enabled_strategies: string[];
@@ -139,6 +142,10 @@ export interface EngineStatus {
   live_quotes_count?: number;
   account_profile?: string;
   portfolio_heat_pct?: number;
+  reconciled_positions_count?: number;
+  last_reconciled_at?: string | null;
+  next_scheduled_review_at?: string | null;
+  notification_channels_count?: number;
   build_sha?: string;
   build_time?: string | null;
 }
@@ -362,7 +369,7 @@ export interface SnapshotFrame {
   recent_signals?: StrategySignal[];
 }
 
-export type SettingCategory = "core" | "risk" | "brokers" | "ai" | "custom";
+export type SettingCategory = "core" | "risk" | "brokers" | "ai" | "notifications" | "custom";
 
 export interface SettingVariable {
   key: string;
@@ -854,6 +861,8 @@ export interface AutonomyConfig {
   portfolio_heat_guard?: boolean;
   drawdown_throttle_enabled?: boolean;
   auto_review_on_stop: boolean;
+  auto_reverse_on_trend_flip?: boolean;
+  trend_reversal_adx?: number;
 }
 
 export interface AutonomyStatusPayload {
@@ -910,4 +919,128 @@ export interface OverviewAccountsPayload {
   trading_mode: "paper" | "live";
   active_broker: string;
   brokers: Array<BrokerAdapterInfo & { account?: AccountSnapshot | null; error?: string }>;
+}
+
+export interface EngineTimingState {
+  bar_timeframe: Timeframe | string;
+  tick_interval: number;
+  sim_time_scale: number;
+  bar_seconds_remaining: number;
+  market_data_mode: string;
+  status: EngineStatus;
+}
+
+export interface ReconciliationAdoptedItem {
+  broker: string;
+  symbol: string;
+  side: string;
+  qty: number;
+  entry_price: number;
+  strategy_id: string;
+  trade_id: string;
+  stop_loss?: number | null;
+  take_profit?: number | null;
+  broker_stop_order_id?: string | null;
+  matched_signal_id?: string | null;
+}
+
+export interface ReconciliationReport {
+  reconciled_at: string;
+  brokers_checked: string[];
+  adopted_count: number;
+  closed_offline_count: number;
+  matched_count: number;
+  adopted: ReconciliationAdoptedItem[];
+  closed_offline: Array<{ broker: string; symbol: string; trade_id?: string | null; strategy_id?: string | null }>;
+  errors: Array<{ broker: string; error: string }>;
+}
+
+export interface ReconciliationStatus {
+  last_report: ReconciliationReport | null;
+  adopted_count: number;
+  last_reconciled_at?: string | null;
+  reconcile_on_startup: boolean;
+}
+
+export interface StrategyReviewSnapshot {
+  snapshot_id: string;
+  review_id: string;
+  created_at: string;
+  window_days: number;
+  strategy_id: string;
+  enabled: boolean;
+  trade_count: number;
+  wins: number;
+  losses: number;
+  win_rate: number;
+  net_pnl: number;
+  profit_factor: number;
+  avg_r: number;
+  expectancy: number;
+  sharpe_proxy: number;
+  max_drawdown: number;
+  rank_score: number;
+  delta_pnl: number;
+  recommendation: "promote" | "hold" | "tune" | "pause" | "collect_data" | string;
+  notes: string;
+}
+
+export interface ReviewScheduleState {
+  enabled: boolean;
+  interval_hours: number;
+  auto_apply: boolean;
+  last_review_at?: string | null;
+  next_review_at?: string | null;
+}
+
+export interface StrategyReviewsPayload {
+  schedule: ReviewScheduleState;
+  latest_review_id?: string | null;
+  leaderboard: StrategyReviewSnapshot[];
+  snapshots: StrategyReviewSnapshot[];
+}
+
+export interface StrategyReviewRunResponse {
+  review_id: string;
+  created_at: string;
+  window_days: number;
+  auto_apply: boolean;
+  applied_actions: Array<{ action: string; strategy_id: string; net_pnl: number }>;
+  leaderboard: StrategyReviewSnapshot[];
+}
+
+export interface NotificationStatus {
+  enabled: boolean;
+  configured_channels: string[];
+  channels_count: number;
+  channel_states: {
+    telegram: boolean;
+    discord: boolean;
+    slack: boolean;
+    ntfy: boolean;
+    webhook: boolean;
+  };
+  thresholds: {
+    notify_big_win_usd: number;
+    notify_big_loss_usd: number;
+    notify_drawdown_warn_pct: number;
+    notify_kill_switch: boolean;
+    notify_reconciliation: boolean;
+    notify_strategy_changes: boolean;
+    notify_scheduled_reviews: boolean;
+    cooldown_sec: number;
+  };
+}
+
+export interface NotificationLogEntry {
+  notification_id: string;
+  event_type: string;
+  severity: string;
+  title: string;
+  message: string;
+  channels: string[];
+  delivered: boolean;
+  error?: string | null;
+  metadata?: Record<string, unknown>;
+  created_at: string;
 }

@@ -12,8 +12,8 @@ import numpy as np
 from pydantic import BaseModel, Field
 
 from meridian.db import Database
-from meridian.market_data import MarketDataHub
-from meridian.models import Bar, SignalAction
+from meridian.market_data import MarketDataHub, infer_asset_class
+from meridian.models import AssetClass, Bar, SignalAction
 from meridian.quant.indicators import atr, ema
 from meridian.strategies.implementations import StrategyRegistry
 
@@ -29,16 +29,17 @@ class BacktestConfig(BaseModel):
     position_size_pct: float = Field(default=0.30, gt=0.01, le=1.0)
     commission_bps: float = Field(default=1.0, ge=0.0)
     slippage_bps: float = Field(default=3.0, ge=0.0)
-    atr_sl_mult: float = Field(default=1.6, ge=0.0)
-    atr_tp_mult: float = Field(default=3.2, ge=0.0)
-    partial_tp_r: float = Field(default=0.90, ge=0.0)
+    atr_sl_mult: float = Field(default=2.2, ge=0.0)
+    atr_tp_mult: float = Field(default=4.0, ge=0.0)
+    partial_tp_r: float = Field(default=1.15, ge=0.0)
     partial_tp_fraction: float = Field(default=0.60, ge=0.0, le=0.95)
     stale_trade_bars: int = Field(default=20, ge=0)
     dynamic_stops: bool = True
     use_trailing_stop: bool = True
-    trailing_atr_mult: float = Field(default=1.05, gt=0.0)
-    breakeven_trigger_r: float = Field(default=0.75, ge=0.0)
+    trailing_atr_mult: float = Field(default=1.65, gt=0.0)
+    breakeven_trigger_r: float = Field(default=1.0, ge=0.0)
     allow_short: bool = True
+    reverse_on_opposing_signal: bool = True
     limit_bars: int = Field(default=1000, ge=50, le=5000)
     params: dict[str, Any] = Field(default_factory=dict)
 
@@ -190,6 +191,16 @@ class BacktestEngine:
 
         peak_eq = float(cfg.initial_capital)
 
+        asset_cls = infer_asset_class(sym)
+        class_sl_mult = (
+            1.25 if (cfg.dynamic_stops and asset_cls == AssetClass.CRYPTO)
+            else (1.10 if (cfg.dynamic_stops and asset_cls == AssetClass.FUTURES) else 1.0)
+        )
+        class_trail_mult = (
+            1.15 if (cfg.dynamic_stops and asset_cls == AssetClass.CRYPTO)
+            else (1.08 if (cfg.dynamic_stops and asset_cls == AssetClass.FUTURES) else 1.0)
+        )
+
         for t in range(warmup, n):
             bar = bars[t]
             cur_atr = max(float(atr_arr[t]), bar.close * 0.002)
@@ -202,44 +213,57 @@ class BacktestEngine:
                 if want_side == "short" and not cfg.allow_short:
                     if pos_side == "long":
                         _close_trade(bar.open, bar.timestamp, t, "signal_exit")
-                else:
-                    if pos_side is not None and pos_side != want_side:
+                elif pos_side is not None and pos_side != want_side:
+                    if cfg.reverse_on_opposing_signal:
                         _close_trade(bar.open, bar.timestamp, t, "signal_flip")
-                    if pos_side is None and cash > 0:
-                        fill_px = bar.open * (1.0 + slip) if want_side == "long" else bar.open * (1.0 - slip)
-                        notional = cash * cfg.position_size_pct
-                        qty = notional / max(fill_px, 1e-9)
-                        fee = fill_px * qty * comm
-                        cash -= fee
-                        total_fees += fee
-                        pos_side = want_side
-                        pos_qty = qty
-                        entry_price = fill_px
-                        entry_ts = bar.timestamp
-                        entry_bar_idx = t
-                        hwm = fill_px
-                        lwm = fill_px
-                        tp1_done = False
-                        vol_adj = min(1.18, max(0.85, vol_ratio ** 0.30)) if cfg.dynamic_stops else 1.0
-                        init_risk = (cur_atr * cfg.atr_sl_mult * vol_adj) if cfg.atr_sl_mult > 0 else fill_px * 0.015
-                        tp_scale = max(0.92, vol_adj) if cfg.dynamic_stops else 1.0
-                        if want_side == "long":
-                            stop_loss = round(max(0.0001, fill_px - init_risk), 4) if cfg.atr_sl_mult > 0 else None
-                            take_profit = round(fill_px + cur_atr * cfg.atr_tp_mult * tp_scale, 4) if cfg.atr_tp_mult > 0 else None
-                            take_profit_1 = (
-                                round(fill_px + init_risk * cfg.partial_tp_r, 4)
-                                if cfg.partial_tp_r > 0 and (take_profit is None or fill_px + init_risk * cfg.partial_tp_r < take_profit)
-                                else None
-                            )
-                        else:
-                            stop_loss = round(fill_px + init_risk, 4) if cfg.atr_sl_mult > 0 else None
-                            take_profit = round(max(0.0001, fill_px - cur_atr * cfg.atr_tp_mult * tp_scale), 4) if cfg.atr_tp_mult > 0 else None
-                            take_profit_1 = (
-                                round(max(0.0001, fill_px - init_risk * cfg.partial_tp_r), 4)
-                                if cfg.partial_tp_r > 0 and (take_profit is None or fill_px - init_risk * cfg.partial_tp_r > take_profit)
-                                else None
-                            )
-                        be_active = False
+                    else:
+                        _close_trade(bar.open, bar.timestamp, t, "signal_exit")
+                        want_side = ""
+                if want_side and pos_side is None and cash > 0:
+                    fill_px = bar.open * (1.0 + slip) if want_side == "long" else bar.open * (1.0 - slip)
+                    notional = cash * cfg.position_size_pct
+                    qty = notional / max(fill_px, 1e-9)
+                    fee = fill_px * qty * comm
+                    cash -= fee
+                    total_fees += fee
+                    pos_side = want_side
+                    pos_qty = qty
+                    entry_price = fill_px
+                    entry_ts = bar.timestamp
+                    entry_bar_idx = t
+                    hwm = fill_px
+                    lwm = fill_px
+                    tp1_done = False
+                    if cfg.dynamic_stops:
+                        vol_adj = min(1.30, max(0.85, vol_ratio ** 0.35))
+                        atr_pct = cur_atr / max(fill_px, 1e-9)
+                        vol_pct_cushion = 1.20 if atr_pct >= 0.03 else (1.10 if atr_pct >= 0.015 else 1.0)
+                    else:
+                        vol_adj = 1.0
+                        vol_pct_cushion = 1.0
+                    init_risk = (
+                        cur_atr * cfg.atr_sl_mult * vol_adj * vol_pct_cushion * class_sl_mult
+                        if cfg.atr_sl_mult > 0
+                        else fill_px * 0.015
+                    )
+                    tp_scale = (max(0.95, vol_adj) * class_sl_mult) if cfg.dynamic_stops else 1.0
+                    if want_side == "long":
+                        stop_loss = round(max(0.0001, fill_px - init_risk), 4) if cfg.atr_sl_mult > 0 else None
+                        take_profit = round(fill_px + cur_atr * cfg.atr_tp_mult * tp_scale, 4) if cfg.atr_tp_mult > 0 else None
+                        take_profit_1 = (
+                            round(fill_px + init_risk * cfg.partial_tp_r, 4)
+                            if cfg.partial_tp_r > 0 and (take_profit is None or fill_px + init_risk * cfg.partial_tp_r < take_profit)
+                            else None
+                        )
+                    else:
+                        stop_loss = round(fill_px + init_risk, 4) if cfg.atr_sl_mult > 0 else None
+                        take_profit = round(max(0.0001, fill_px - cur_atr * cfg.atr_tp_mult * tp_scale), 4) if cfg.atr_tp_mult > 0 else None
+                        take_profit_1 = (
+                            round(max(0.0001, fill_px - init_risk * cfg.partial_tp_r), 4)
+                            if cfg.partial_tp_r > 0 and (take_profit is None or fill_px - init_risk * cfg.partial_tp_r > take_profit)
+                            else None
+                        )
+                    be_active = False
                 pending_action = None
 
             # 2) Check SL / partial TP1 / TP2 / dynamic Chandelier trail / stale exit
@@ -255,7 +279,7 @@ class BacktestEngine:
                             _record_partial(take_profit_1, p_qty, bar.timestamp, t, "partial_take_profit")
                             tp1_done = True
                             be_active = True
-                            lock_sl = entry_price + init_risk * (0.12 if cfg.dynamic_stops else 0.10)
+                            lock_sl = entry_price + init_risk * (0.22 if cfg.dynamic_stops else 0.15)
                             stop_loss = round(lock_sl if stop_loss is None else max(stop_loss, lock_sl), 4)
                         if take_profit is not None and bar.high >= take_profit and pos_qty > 0:
                             _close_trade(take_profit, bar.timestamp, t, "take_profit")
@@ -265,24 +289,27 @@ class BacktestEngine:
                             hwm = max(hwm, bar.high)
                             mfe_r = (hwm - entry_price) / max(init_risk, 1e-9)
                             if cfg.dynamic_stops and not tp1_done and held_bars >= 8 and mfe_r < 0.40 and init_risk > 0:
-                                decay = min(0.45, (held_bars - 7) * 0.04)
+                                decay = min(0.40, (held_bars - 7) * 0.035)
                                 time_sl = entry_price - init_risk * (1.0 - decay)
                                 if stop_loss is None or time_sl > stop_loss:
                                     stop_loss = round(time_sl, 4)
                             if not be_active and init_risk > 0 and (bar.high - entry_price) >= init_risk * cfg.breakeven_trigger_r:
                                 be_active = True
-                                lock_be = entry_price + init_risk * (0.06 if cfg.dynamic_stops else 0.05)
+                                lock_be = entry_price + init_risk * (0.10 if cfg.dynamic_stops else 0.05)
                                 stop_loss = round(lock_be if stop_loss is None else max(stop_loss, lock_be), 4)
-                            if tp1_done or be_active or mfe_r >= 0.50:
+                            if tp1_done or be_active or mfe_r >= 0.85:
+                                mom_fading = mfe_r >= 1.10 and bar.close < float(ema9_arr[t]) and bar.close < float(opens[t])
                                 if cfg.dynamic_stops:
-                                    sc = cfg.trailing_atr_mult / 1.05
-                                    tm = (0.55 if mfe_r >= 2.2 else (0.72 if mfe_r >= 1.5 else (0.90 if tp1_done else 1.05))) * sc
-                                    tm *= min(1.18, max(0.82, vol_ratio ** 0.25))
-                                    if mfe_r >= 1.10 and bar.close < float(ema9_arr[t]) and bar.close < float(opens[t]):
+                                    sc = cfg.trailing_atr_mult / 1.65
+                                    tm = (1.15 if mfe_r >= 2.2 else (1.35 if mfe_r >= 1.5 else (1.55 if tp1_done else 1.75))) * sc
+                                    tm *= min(1.25, max(0.85, vol_ratio ** 0.25)) * class_trail_mult
+                                    if mom_fading:
                                         tm *= 0.78
                                 else:
                                     tm = cfg.trailing_atr_mult
                                 trail = hwm - cur_atr * tm
+                                if cfg.dynamic_stops and not mom_fading and 0.85 <= mfe_r < 2.2:
+                                    trail = min(trail, entry_price + max(0.0, hwm - entry_price) * 0.68)
                                 if be_active:
                                     trail = max(trail, entry_price)
                                 if stop_loss is None or trail > stop_loss:
@@ -296,7 +323,7 @@ class BacktestEngine:
                             _record_partial(take_profit_1, p_qty, bar.timestamp, t, "partial_take_profit")
                             tp1_done = True
                             be_active = True
-                            lock_sl = entry_price - init_risk * (0.12 if cfg.dynamic_stops else 0.10)
+                            lock_sl = entry_price - init_risk * (0.22 if cfg.dynamic_stops else 0.15)
                             stop_loss = round(lock_sl if stop_loss is None else min(stop_loss, lock_sl), 4)
                         if take_profit is not None and bar.low <= take_profit and pos_qty > 0:
                             _close_trade(take_profit, bar.timestamp, t, "take_profit")
@@ -306,24 +333,27 @@ class BacktestEngine:
                             lwm = min(lwm, bar.low)
                             mfe_r = (entry_price - lwm) / max(init_risk, 1e-9)
                             if cfg.dynamic_stops and not tp1_done and held_bars >= 8 and mfe_r < 0.40 and init_risk > 0:
-                                decay = min(0.45, (held_bars - 7) * 0.04)
+                                decay = min(0.40, (held_bars - 7) * 0.035)
                                 time_sl = entry_price + init_risk * (1.0 - decay)
                                 if stop_loss is None or time_sl < stop_loss:
                                     stop_loss = round(time_sl, 4)
                             if not be_active and init_risk > 0 and (entry_price - bar.low) >= init_risk * cfg.breakeven_trigger_r:
                                 be_active = True
-                                lock_be = entry_price - init_risk * (0.06 if cfg.dynamic_stops else 0.05)
+                                lock_be = entry_price - init_risk * (0.10 if cfg.dynamic_stops else 0.05)
                                 stop_loss = round(lock_be if stop_loss is None else min(stop_loss, lock_be), 4)
-                            if tp1_done or be_active or mfe_r >= 0.50:
+                            if tp1_done or be_active or mfe_r >= 0.85:
+                                mom_fading = mfe_r >= 1.10 and bar.close > float(ema9_arr[t]) and bar.close > float(opens[t])
                                 if cfg.dynamic_stops:
-                                    sc = cfg.trailing_atr_mult / 1.05
-                                    tm = (0.55 if mfe_r >= 2.2 else (0.72 if mfe_r >= 1.5 else (0.90 if tp1_done else 1.05))) * sc
-                                    tm *= min(1.18, max(0.82, vol_ratio ** 0.25))
-                                    if mfe_r >= 1.10 and bar.close > float(ema9_arr[t]) and bar.close > float(opens[t]):
+                                    sc = cfg.trailing_atr_mult / 1.65
+                                    tm = (1.15 if mfe_r >= 2.2 else (1.35 if mfe_r >= 1.5 else (1.55 if tp1_done else 1.75))) * sc
+                                    tm *= min(1.25, max(0.85, vol_ratio ** 0.25)) * class_trail_mult
+                                    if mom_fading:
                                         tm *= 0.78
                                 else:
                                     tm = cfg.trailing_atr_mult
                                 trail = lwm + cur_atr * tm
+                                if cfg.dynamic_stops and not mom_fading and 0.85 <= mfe_r < 2.2:
+                                    trail = max(trail, entry_price - max(0.0, entry_price - lwm) * 0.68)
                                 if be_active:
                                     trail = min(trail, entry_price)
                                 if stop_loss is None or trail < stop_loss:

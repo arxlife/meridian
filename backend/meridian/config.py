@@ -49,6 +49,8 @@ class Settings:
     headless: bool = False
     autonomous: bool = False
     tick_interval: float = 1.5
+    bar_timeframe: str = "1h"  # "1m" | "5m" | "15m" | "1h" | "4h" | "1d"
+    sim_time_scale: float = 1.0  # 1.0 = true real-time candle progression
     default_broker: str = "paper"
     initial_capital: float = 1_000.0
     market_data_mode: str = "live"  # "live" | "simulated"
@@ -56,16 +58,16 @@ class Settings:
     webhook_secret: str = ""
     log_level: str = "INFO"
 
-    # Risk & small-account defaults ($1,000 baseline + dynamic multi-phase stops)
+    # Risk & small-account defaults ($1,000 baseline + volatility-aware looser stops & smarter trailing)
     risk_per_trade_pct: float = 0.015
     kelly_fraction: float = 0.25
     max_kelly_cap: float = 0.10
-    atr_sl_mult: float = 1.6
-    atr_tp_mult: float = 3.2
-    partial_tp_r: float = 0.90
+    atr_sl_mult: float = 2.2
+    atr_tp_mult: float = 4.0
+    partial_tp_r: float = 1.15
     partial_tp_fraction: float = 0.60
-    breakeven_trigger_r: float = 0.75
-    trailing_atr_mult: float = 1.05
+    breakeven_trigger_r: float = 1.0
+    trailing_atr_mult: float = 1.65
     stale_trade_bars: int = 20
     dynamic_stops_enabled: bool = True
     allow_fractional_equities: bool = True
@@ -79,6 +81,16 @@ class Settings:
     sentiment_veto_threshold: float = -0.75
     paper_slippage_bps: float = 3.0
     paper_commission_bps: float = 1.0
+
+    # Crash recovery, scheduled strategy reviews & notifications
+    reconcile_on_startup: bool = True
+    review_schedule_enabled: bool = True
+    review_interval_hours: float = 24.0
+    review_auto_apply: bool = False
+    notifications_enabled: bool = True
+    notify_big_win_usd: float = 20.0
+    notify_big_loss_usd: float = 15.0
+    notify_drawdown_warn_pct: float = 0.025
 
     # US Compliance & Multi-Asset Readiness
     account_type: str = "cash"  # "cash" (T+1, no PDT) | "margin" (PDT < $25k)
@@ -127,6 +139,8 @@ class Settings:
             headless=_env_bool("MERIDIAN_HEADLESS", False, getenv),
             autonomous=_env_bool("MERIDIAN_AUTONOMOUS", False, getenv),
             tick_interval=_env_float("MERIDIAN_TICK_INTERVAL", 1.5, getenv),
+            bar_timeframe=_env_str("MERIDIAN_BAR_TIMEFRAME", "1h", getenv),
+            sim_time_scale=_env_float("MERIDIAN_SIM_TIME_SCALE", 1.0, getenv),
             default_broker=_env_str("MERIDIAN_DEFAULT_BROKER", "paper", getenv),
             initial_capital=_env_float("MERIDIAN_INITIAL_CAPITAL", 1_000.0, getenv),
             market_data_mode=_env_str("MERIDIAN_MARKET_DATA_MODE", "live", getenv),
@@ -136,12 +150,12 @@ class Settings:
             risk_per_trade_pct=_env_float("MERIDIAN_RISK_PER_TRADE_PCT", 0.015, getenv),
             kelly_fraction=_env_float("MERIDIAN_KELLY_FRACTION", 0.25, getenv),
             max_kelly_cap=_env_float("MERIDIAN_MAX_KELLY_CAP", 0.10, getenv),
-            atr_sl_mult=_env_float("MERIDIAN_ATR_SL_MULT", 1.6, getenv),
-            atr_tp_mult=_env_float("MERIDIAN_ATR_TP_MULT", 3.2, getenv),
-            partial_tp_r=_env_float("MERIDIAN_PARTIAL_TP_R", 0.90, getenv),
+            atr_sl_mult=_env_float("MERIDIAN_ATR_SL_MULT", 2.2, getenv),
+            atr_tp_mult=_env_float("MERIDIAN_ATR_TP_MULT", 4.0, getenv),
+            partial_tp_r=_env_float("MERIDIAN_PARTIAL_TP_R", 1.15, getenv),
             partial_tp_fraction=_env_float("MERIDIAN_PARTIAL_TP_FRACTION", 0.60, getenv),
-            breakeven_trigger_r=_env_float("MERIDIAN_BREAKEVEN_TRIGGER_R", 0.75, getenv),
-            trailing_atr_mult=_env_float("MERIDIAN_TRAILING_ATR_MULT", 1.05, getenv),
+            breakeven_trigger_r=_env_float("MERIDIAN_BREAKEVEN_TRIGGER_R", 1.0, getenv),
+            trailing_atr_mult=_env_float("MERIDIAN_TRAILING_ATR_MULT", 1.65, getenv),
             stale_trade_bars=_env_int("MERIDIAN_STALE_TRADE_BARS", 20, getenv),
             dynamic_stops_enabled=_env_bool("MERIDIAN_DYNAMIC_STOPS", True, getenv),
             allow_fractional_equities=_env_bool("MERIDIAN_ALLOW_FRACTIONAL_EQUITIES", True, getenv),
@@ -155,6 +169,14 @@ class Settings:
             sentiment_veto_threshold=_env_float("MERIDIAN_SENTIMENT_VETO_THRESHOLD", -0.75, getenv),
             paper_slippage_bps=_env_float("MERIDIAN_PAPER_SLIPPAGE_BPS", 3.0, getenv),
             paper_commission_bps=_env_float("MERIDIAN_PAPER_COMMISSION_BPS", 1.0, getenv),
+            reconcile_on_startup=_env_bool("MERIDIAN_RECONCILE_ON_STARTUP", True, getenv),
+            review_schedule_enabled=_env_bool("MERIDIAN_REVIEW_SCHEDULE_ENABLED", True, getenv),
+            review_interval_hours=_env_float("MERIDIAN_REVIEW_INTERVAL_HOURS", 24.0, getenv),
+            review_auto_apply=_env_bool("MERIDIAN_REVIEW_AUTO_APPLY", False, getenv),
+            notifications_enabled=_env_bool("MERIDIAN_NOTIFICATIONS_ENABLED", True, getenv),
+            notify_big_win_usd=_env_float("MERIDIAN_NOTIFY_BIG_WIN_USD", 20.0, getenv),
+            notify_big_loss_usd=_env_float("MERIDIAN_NOTIFY_BIG_LOSS_USD", 15.0, getenv),
+            notify_drawdown_warn_pct=_env_float("MERIDIAN_NOTIFY_DRAWDOWN_WARN_PCT", 0.025, getenv),
             account_type=_env_str("MERIDIAN_ACCOUNT_TYPE", "cash", getenv).lower(),
             pdt_guard_enabled=_env_bool("MERIDIAN_PDT_GUARD", True, getenv),
             gfv_guard_enabled=_env_bool("MERIDIAN_GFV_GUARD", True, getenv),

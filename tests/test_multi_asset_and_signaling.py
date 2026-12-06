@@ -422,10 +422,10 @@ def test_futures_margin_sizing_ticks_eod_flatten_single_contract_lock_and_broker
                 take_profit=entry_px + 20.0,
             )
         )
-        # Simulate move past TP1 (slippage-adjusted ~+12.3) during regular open hours (10:00 ET = 15:00 UTC)
-        eng.market_data._quotes["MES"].last = entry_px + 14.0
-        eng.market_data._quotes["MES"].bid = entry_px + 13.75
-        eng.market_data._quotes["MES"].ask = entry_px + 14.25
+        # Simulate move past TP1 (1.15R slippage-adjusted ~+16.75) during regular open hours (10:00 ET = 15:00 UTC)
+        eng.market_data._quotes["MES"].last = entry_px + 18.0
+        eng.market_data._quotes["MES"].bid = entry_px + 17.75
+        eng.market_data._quotes["MES"].ask = entry_px + 18.25
         open_res = await eng._manage_open_positions(now_utc=datetime(2026, 12, 3, 15, 0, tzinfo=timezone.utc))
         pos_after = await eng.adapters.paper.get_positions()
         assert len(pos_after) == 1 and pos_after[0].qty == 1.0  # 1 contract preserved!
@@ -874,12 +874,12 @@ def test_compliance_pdt_cash_gfv_and_universal_live_stop_sync(tmp_path):
         qty=2.0,
         side="long",
         avg_entry_price=entry,
-        market_price=entry + 3.2,
+        market_price=entry + 4.2,
         stop_loss=init_sl,
         take_profit=entry + 12.0,
         take_profit_1=entry + 5.0,
         initial_risk_per_unit=4.0,
-        high_water_mark=entry + 3.2,
+        high_water_mark=entry + 4.2,
         low_water_mark=entry,
         breakeven_activated=False,
         broker_stop_order_id="ml-sl-1",
@@ -891,7 +891,7 @@ def test_compliance_pdt_cash_gfv_and_universal_live_stop_sync(tmp_path):
     mock_broker = _MockLiveBroker(live_pos)
     eng_live.adapters._adapters["mocklive"] = mock_broker
     eng_live.adapters.set_active("mocklive")
-    eng_live.market_data._quotes["SPY"].last = entry + 3.2
+    eng_live.market_data._quotes["SPY"].last = entry + 4.2
     asyncio.run(eng_live._manage_open_positions(now_utc=now))
     assert len(mock_broker.synced) == 1
     assert mock_broker.synced[0][0] == "SPY"

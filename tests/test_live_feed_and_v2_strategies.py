@@ -279,10 +279,10 @@ def test_consecutive_loss_circuit_breaker_and_v2_strategy_upgrades(client: TestC
     assert engine.advisor.strategy_loss_streak("momentum_breakout") == 0
     assert engine.advisor.circuit_breaker_multiplier(0) == 1.0
 
-    # Verify v2 defaults across all 6 strategies
+    # Verify updated looser-stop defaults across all strategies
     for info in engine.strategies.list_strategies():
-        assert float(info.params["atr_sl_mult"]) <= 1.65
-        assert float(info.params["atr_tp_mult"]) >= 2.85
+        assert 2.0 <= float(info.params["atr_sl_mult"]) <= 2.5
+        assert float(info.params["atr_tp_mult"]) >= 3.4
 
     # Verify automatic upgrade of untouched v1 DB strategy rows to v2
     db_up = Database(tmp_path / "upgrade_v2.db")
@@ -299,7 +299,7 @@ def test_consecutive_loss_circuit_breaker_and_v2_strategy_upgrades(client: TestC
         reg_up = StrategyRegistry(db=db_up)
         mom = reg_up.get("momentum_breakout")
         assert mom.version == 2
-        assert mom.params["atr_sl_mult"] == 1.6
+        assert mom.params["atr_sl_mult"] == 2.3
     finally:
         db_up.close()
 

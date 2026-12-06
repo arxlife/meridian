@@ -8,6 +8,7 @@ import type {
   TradeTimelineDetail,
   TradeTimelineSummary,
 } from "../types/meridian";
+import { computeDynamicTimeTicks, formatDynamicTimeLabel } from "../utils/timeAxis";
 
 interface SignalsViewProps {
   recentSignals?: StrategySignal[];
@@ -182,6 +183,15 @@ function TradeReplayChart({ detail }: { detail: TradeTimelineDetail }) {
     });
 
     const yTicks = [pMax, (pMax + pMin) / 2, pMin].map((val) => ({ val, y: toY(val) }));
+    const plotW = W - PAD_L - PAD_R;
+    const rawTimeTicks = computeDynamicTimeTicks(
+      plotBars.map((b) => new Date(b.ts || Date.now()).toISOString()),
+      plotW
+    );
+    const timeTicks = rawTimeTicks.map((tk) => ({
+      ...tk,
+      x: toBarX(tk.index),
+    }));
 
     return {
       W,
@@ -194,8 +204,9 @@ function TradeReplayChart({ detail }: { detail: TradeTimelineDetail }) {
       slPath,
       mappedEvents,
       yTicks,
-      startLabel: plotBars[0].label,
-      endLabel: plotBars[plotBars.length - 1].label,
+      timeTicks,
+      startLabel: formatDynamicTimeLabel(plotBars[0].ts, Math.max(0, lastTs - firstTs), true),
+      endLabel: formatDynamicTimeLabel(plotBars[plotBars.length - 1].ts, Math.max(0, lastTs - firstTs), true),
     };
   }, [bars, events, trade]);
 
@@ -290,12 +301,22 @@ function TradeReplayChart({ detail }: { detail: TradeTimelineDetail }) {
           </g>
         ))}
 
-        <text x={model.PAD_L} y={model.H - 8} fill="#737373" fontSize="9.5" fontFamily="var(--font-mono)">
-          {model.startLabel}
-        </text>
-        <text x={model.W - model.PAD_R} y={model.H - 8} textAnchor="end" fill="#737373" fontSize="9.5" fontFamily="var(--font-mono)">
-          {model.endLabel}
-        </text>
+        {model.timeTicks.map((tk) => (
+          <g key={`st-${tk.index}`}>
+            <line x1={tk.x} y1={18} x2={tk.x} y2={model.H - model.PAD_B} stroke="rgba(255,255,255,0.06)" />
+            <text
+              x={tk.x}
+              y={model.H - 8}
+              textAnchor="middle"
+              fill={tk.isMajor ? "#a3a3a3" : "#737373"}
+              fontWeight={tk.isMajor ? 600 : 400}
+              fontSize="9.5"
+              fontFamily="var(--font-mono)"
+            >
+              {tk.label}
+            </text>
+          </g>
+        ))}
       </svg>
 
       <div className="row" style={{ gap: 12, flexWrap: "wrap", marginTop: 6, fontSize: 10.5 }} aria-label="Chart Legend">

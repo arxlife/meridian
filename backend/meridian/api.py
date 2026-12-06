@@ -232,6 +232,39 @@ class OptionOrderPayload(BaseModel):
     limit_price: Optional[float] = None
 
 
+class EngineTimingPayload(BaseModel):
+    bar_timeframe: Optional[str] = None
+    tick_interval: Optional[float] = Field(default=None, ge=0.25, le=60.0)
+    sim_time_scale: Optional[float] = Field(default=None, ge=0.01, le=3600.0)
+
+
+class ReconcilePayload(BaseModel):
+    brokers: Optional[list[str]] = None
+
+
+class StrategyReviewRunPayload(BaseModel):
+    window_days: int = Field(default=30, ge=0, le=3650)
+    auto_apply: Optional[bool] = None
+
+
+class ReviewSchedulePayload(BaseModel):
+    enabled: Optional[bool] = None
+    interval_hours: Optional[float] = Field(default=None, ge=0.25, le=720.0)
+    auto_apply: Optional[bool] = None
+
+
+class NotificationRulePayload(BaseModel):
+    enabled: Optional[bool] = None
+    notify_big_win_usd: Optional[float] = Field(default=None, ge=0.0)
+    notify_big_loss_usd: Optional[float] = Field(default=None, ge=0.0)
+    notify_drawdown_warn_pct: Optional[float] = Field(default=None, ge=0.001, le=0.50)
+    notify_kill_switch: Optional[bool] = None
+    notify_reconciliation: Optional[bool] = None
+    notify_strategy_changes: Optional[bool] = None
+    notify_scheduled_reviews: Optional[bool] = None
+    cooldown_sec: Optional[float] = Field(default=None, ge=0.0, le=3600.0)
+
+
 
 def _resolve_frontend_dist() -> Optional[Path]:
     candidates = [
@@ -290,11 +323,16 @@ def create_app(
             "kill_switch_active": st.kill_switch_active,
             "active_broker": st.active_broker,
             "tick_count": st.tick_count,
+            "bar_timeframe": st.bar_timeframe,
+            "sim_time_scale": st.sim_time_scale,
+            "bar_seconds_remaining": st.bar_seconds_remaining,
             "market_data_mode": st.market_data_mode,
             "live_quotes_count": st.live_quotes_count,
             "live_data_synced_at": st.live_data_synced_at,
             "account_profile": st.account_profile,
             "portfolio_heat_pct": st.portfolio_heat_pct,
+            "reconciled_positions_count": st.reconciled_positions_count,
+            "notification_channels_count": st.notification_channels_count,
             "build_sha": st.build_sha,
             "build_time": st.build_time,
         }
@@ -302,6 +340,28 @@ def create_app(
     @app.get("/api/status")
     async def get_status() -> dict[str, Any]:
         return engine.status().model_dump()
+
+    @app.get("/api/engine/timing")
+    async def get_engine_timing() -> dict[str, Any]:
+        return {
+            "bar_timeframe": engine.market_data.bar_timeframe,
+            "tick_interval": engine.settings.tick_interval,
+            "sim_time_scale": engine.market_data.sim_time_scale,
+            "bar_seconds_remaining": engine.market_data.bar_seconds_remaining(),
+            "market_data_mode": engine.settings.market_data_mode,
+            "status": engine.status().model_dump(),
+        }
+
+    @app.put("/api/engine/timing")
+    async def update_engine_timing(payload: EngineTimingPayload) -> dict[str, Any]:
+        try:
+            return await engine.set_engine_timing(
+                bar_timeframe=payload.bar_timeframe,
+                tick_interval=payload.tick_interval,
+                sim_time_scale=payload.sim_time_scale,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
 
     @app.post("/api/engine/start")
     async def start_engine() -> dict[str, Any]:
@@ -855,6 +915,15 @@ def create_app(
     async def toggle_strategy(strategy_id: str, payload: Optional[StrategyTogglePayload] = Body(default=None)) -> dict[str, Any]:
         try:
             info = engine.strategies.toggle(strategy_id, enabled=payload.enabled if payload else None)
+            await engine.notifications.notify(
+                event_type="strategy_change",
+                severity="info",
+                title=f"Strategy {'Enabled' if info.enabled else 'Disabled'}: {info.strategy_id}",
+                message=f"{info.name} toggled to {'ENABLED' if info.enabled else 'DISABLED'}",
+                key=f"toggle:{info.strategy_id}",
+                metadata={"strategy_id": info.strategy_id, "enabled": info.enabled},
+                bypass_cooldown=True,
+            )
             return info.model_dump()
         except KeyError as exc:
             raise HTTPException(status_code=404, detail=str(exc))
@@ -1664,13 +1733,149 @@ def create_app(
         except KeyError as exc:
             raise HTTPException(status_code=404, detail=str(exc))
 
+    # --- Crash Recovery & Orphan Position Reconciliation ---
+
+    @app.get("/api/reconciliation/status")
+    async def get_reconciliation_status() -> dict[str, Any]:
+        return {
+            "last_report": engine.reconciler.last_report,
+            "adopted_count": engine.reconciler.adopted_count,
+            "last_reconciled_at": engine.reconciler.last_reconciled_at,
+            "reconcile_on_startup": engine.settings.reconcile_on_startup,
+        }
+
+    @app.post("/api/reconciliation/run")
+    async def run_reconciliation(payload: Optional[ReconcilePayload] = Body(default=None)) -> dict[str, Any]:
+        report = await engine.reconciler.reconcile_all(brokers=payload.brokers if payload else None)
+        await engine.ws_hub.broadcast(await engine.snapshot_payload(extra={"event": "positions_reconciled"}))
+        return report
+
+    # --- Scheduled Strategy Performance Reviews ---
+
+    @app.get("/api/autonomy/strategy-reviews")
+    async def list_strategy_reviews(
+        strategy_id: Optional[str] = Query(default=None),
+        limit: int = Query(default=120, ge=1, le=500),
+    ) -> dict[str, Any]:
+        snapshots = engine.db.list_strategy_review_snapshots(strategy_id=strategy_id, limit=limit)
+        if not snapshots:
+            res = await engine.run_strategy_review(window_days=30, auto_apply=False, notify=False)
+            snapshots = res["leaderboard"]
+            if strategy_id:
+                snapshots = [s for s in snapshots if s["strategy_id"] == strategy_id]
+        latest_rev_id = snapshots[0]["review_id"] if snapshots else None
+        latest_leaderboard = [s for s in snapshots if s["review_id"] == latest_rev_id] if latest_rev_id else []
+        next_rev = engine._next_strategy_review_dt()
+        return {
+            "schedule": {
+                "enabled": engine.settings.review_schedule_enabled,
+                "interval_hours": engine.settings.review_interval_hours,
+                "auto_apply": engine.settings.review_auto_apply,
+                "last_review_at": engine._last_strategy_review_at,
+                "next_review_at": next_rev.isoformat() if next_rev else None,
+            },
+            "latest_review_id": latest_rev_id,
+            "leaderboard": latest_leaderboard,
+            "snapshots": snapshots,
+        }
+
+    @app.post("/api/autonomy/strategy-reviews/run")
+    async def run_strategy_reviews_now(
+        payload: Optional[StrategyReviewRunPayload] = Body(default=None),
+    ) -> dict[str, Any]:
+        win_days = payload.window_days if payload else 30
+        auto_app = payload.auto_apply if payload else None
+        return await engine.run_strategy_review(window_days=win_days, auto_apply=auto_app, notify=True)
+
+    @app.put("/api/autonomy/review-schedule")
+    async def update_review_schedule(payload: ReviewSchedulePayload) -> dict[str, Any]:
+        updates: list[dict[str, Any]] = []
+        if payload.enabled is not None:
+            updates.append(
+                {
+                    "key": "MERIDIAN_REVIEW_SCHEDULE_ENABLED",
+                    "value": "1" if payload.enabled else "0",
+                    "is_secret": False,
+                    "category": "core",
+                }
+            )
+        if payload.interval_hours is not None:
+            updates.append(
+                {
+                    "key": "MERIDIAN_REVIEW_INTERVAL_HOURS",
+                    "value": str(round(float(payload.interval_hours), 2)),
+                    "is_secret": False,
+                    "category": "core",
+                }
+            )
+        if payload.auto_apply is not None:
+            updates.append(
+                {
+                    "key": "MERIDIAN_REVIEW_AUTO_APPLY",
+                    "value": "1" if payload.auto_apply else "0",
+                    "is_secret": False,
+                    "category": "core",
+                }
+            )
+        if updates:
+            engine.vault.set_many(updates)
+            await engine.reload_from_vault(changed_keys={u["key"] for u in updates})
+        next_rev = engine._next_strategy_review_dt()
+        return {
+            "enabled": engine.settings.review_schedule_enabled,
+            "interval_hours": engine.settings.review_interval_hours,
+            "auto_apply": engine.settings.review_auto_apply,
+            "last_review_at": engine._last_strategy_review_at,
+            "next_review_at": next_rev.isoformat() if next_rev else None,
+        }
+
+    # --- Multi-Channel Notifications & Alerts ---
+
+    @app.get("/api/notifications/status")
+    async def get_notifications_status() -> dict[str, Any]:
+        engine.notifications.reload_from_vault()
+        return engine.notifications.status_summary()
+
+    @app.get("/api/notifications/history")
+    async def get_notifications_history(limit: int = Query(default=100, ge=1, le=500)) -> list[dict[str, Any]]:
+        return engine.notifications.history(limit=limit)
+
+    @app.post("/api/notifications/test")
+    async def send_test_notification() -> dict[str, Any]:
+        return await engine.notifications.send_test_ping()
+
+    @app.put("/api/notifications/rules")
+    async def update_notification_rules(payload: NotificationRulePayload) -> dict[str, Any]:
+        updates: list[dict[str, Any]] = []
+        mapping: list[tuple[str, Any]] = [
+            ("MERIDIAN_NOTIFICATIONS_ENABLED", payload.enabled),
+            ("MERIDIAN_NOTIFY_BIG_WIN_USD", payload.notify_big_win_usd),
+            ("MERIDIAN_NOTIFY_BIG_LOSS_USD", payload.notify_big_loss_usd),
+            ("MERIDIAN_NOTIFY_DRAWDOWN_WARN_PCT", payload.notify_drawdown_warn_pct),
+            ("MERIDIAN_NOTIFY_KILL_SWITCH", payload.notify_kill_switch),
+            ("MERIDIAN_NOTIFY_RECONCILIATION", payload.notify_reconciliation),
+            ("MERIDIAN_NOTIFY_STRATEGY_CHANGES", payload.notify_strategy_changes),
+            ("MERIDIAN_NOTIFY_SCHEDULED_REVIEWS", payload.notify_scheduled_reviews),
+        ]
+        for k, val in mapping:
+            if val is None:
+                continue
+            v_str = ("1" if val else "0") if isinstance(val, bool) else str(val)
+            updates.append({"key": k, "value": v_str, "is_secret": False, "category": "notifications"})
+        if payload.cooldown_sec is not None:
+            engine.notifications.config.cooldown_sec = float(payload.cooldown_sec)
+        if updates:
+            engine.vault.set_many(updates)
+            await engine.reload_from_vault(changed_keys={u["key"] for u in updates})
+        return engine.notifications.status_summary()
+
     # --- Encrypted Settings & Credential Vault ---
 
     def _settings_response() -> dict[str, Any]:
         vars_list = engine.vault.list_masked()
         return {
             "variables": vars_list,
-            "categories": ["core", "risk", "brokers", "ai", "custom"],
+            "categories": ["core", "risk", "brokers", "ai", "notifications", "custom"],
             "vault_encrypted": True,
             "key_file": str(engine.vault.key_file),
             "custom_count": sum(1 for v in vars_list if v.get("is_custom")),

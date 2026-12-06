@@ -21,7 +21,7 @@ _MASK_PREFIX = "••••"
 class VariableSpec:
     key: str
     label: str
-    category: str  # "core" | "risk" | "brokers" | "ai" | "custom"
+    category: str  # "core" | "risk" | "brokers" | "ai" | "notifications" | "custom"
     is_secret: bool = False
     default: str = ""
     input_type: str = "text"  # "text" | "password" | "number" | "boolean" | "select"
@@ -34,23 +34,42 @@ KNOWN_VARIABLES: tuple[VariableSpec, ...] = (
     VariableSpec("MERIDIAN_DEFAULT_BROKER", "Active Default Broker", "core", False, "paper", "select", ("paper", "alpaca", "kraken", "ibkr", "tradovate", "ninjatrader", "tastytrade"), "Default execution broker adapter on startup."),
     VariableSpec("MERIDIAN_AUTONOMOUS", "Autonomous Mode on Boot", "core", False, "0", "boolean", ("0", "1"), "Start autonomous trading loop automatically."),
     VariableSpec("MERIDIAN_TICK_INTERVAL", "Engine Tick Interval (sec)", "core", False, "1.5", "number", (), "Background market/risk step interval in seconds."),
+    VariableSpec("MERIDIAN_BAR_TIMEFRAME", "Live/Sim Forming Bar Timeframe", "core", False, "1h", "select", ("1m", "5m", "15m", "1h", "4h", "1d"), "Candle interval mutated in real time before opening a new bar."),
+    VariableSpec("MERIDIAN_SIM_TIME_SCALE", "Simulated Clock Speed Multiplier", "core", False, "1.0", "number", (), "1.0 = real-time candles; higher values speed up simulated candle rollovers (e.g. 60 = 1m bar/sec)."),
     VariableSpec("MERIDIAN_INITIAL_CAPITAL", "Initial Paper Capital ($)", "core", False, "1000.0", "number", (), "Starting equity for fresh paper accounts ($1,000 small-account default)."),
     VariableSpec("MERIDIAN_MARKET_DATA_MODE", "Paper Market Data Feed", "core", False, "live", "select", ("live", "simulated"), "Use live real-world quotes (Yahoo/Kraken/Alpaca) or offline synthetic simulation."),
     VariableSpec("MERIDIAN_LIVE_POLL_INTERVAL", "Live Quote Refresh Interval (sec)", "core", False, "12.0", "number", (), "Minimum seconds between real-time quote refreshes across equities, futures, FX, and crypto."),
+    VariableSpec("MERIDIAN_RECONCILE_ON_STARTUP", "Re-Adopt Orphan Positions on Startup", "core", False, "1", "boolean", ("0", "1"), "Automatically reconcile broker positions/stops against SQLite & prior signals at boot."),
+    VariableSpec("MERIDIAN_REVIEW_SCHEDULE_ENABLED", "Scheduled Strategy Reviews Enabled", "core", False, "1", "boolean", ("0", "1"), "Periodically snapshot and rank all strategies based on rolling trade performance."),
+    VariableSpec("MERIDIAN_REVIEW_INTERVAL_HOURS", "Strategy Review Cadence (hours)", "core", False, "24", "select", ("6", "24", "72", "168"), "Hours between automated multi-strategy performance scorecards."),
+    VariableSpec("MERIDIAN_REVIEW_AUTO_APPLY", "Auto-Pause Underperforming Strategies", "core", False, "0", "boolean", ("0", "1"), "Allow scheduled reviews to automatically pause chronic negative-expectancy strategies."),
     VariableSpec("MERIDIAN_WEBHOOK_SECRET", "TradingView Webhook Secret", "core", True, "", "password", (), "HMAC-SHA256 / passphrase secret protecting /api/webhooks/tradingview."),
-    VariableSpec("MERIDIAN_ALERT_WEBHOOK_URL", "Out-of-Band Alert Webhook URL", "core", True, "", "password", (), "Discord, Slack, or ntfy webhook URL for kill-switch and fill alerts."),
     VariableSpec("MERIDIAN_AI_HARNESS", "Default AI / CLI Harness", "core", False, "openrouter", "select", ("openrouter", "vercel_ai_gateway", "lm_studio", "claude", "codex", "agy", "hermes"), "Primary AI model or CLI harness."),
+
+    # --- Notifications & Out-of-Band Alerts ---
+    VariableSpec("MERIDIAN_NOTIFICATIONS_ENABLED", "Enable Critical Alert Notifications", "notifications", False, "1", "boolean", ("0", "1"), "Dispatch kill-switch, big win/loss, drawdown, orphan adoption, and review alerts."),
+    VariableSpec("TELEGRAM_BOT_TOKEN", "Telegram Bot Token", "notifications", True, "", "password", (), "Telegram BotFather token (e.g. 123456:ABC-DEF...)."),
+    VariableSpec("TELEGRAM_CHAT_ID", "Telegram Chat / Channel ID", "notifications", False, "", "text", (), "Target Telegram chat_id or channel ID receiving Meridian alerts."),
+    VariableSpec("DISCORD_WEBHOOK_URL", "Discord Webhook URL", "notifications", True, "", "password", (), "Discord channel webhook URL for formatted alert embeds."),
+    VariableSpec("SLACK_WEBHOOK_URL", "Slack Incoming Webhook URL", "notifications", True, "", "password", (), "Slack incoming webhook URL for Meridian notifications."),
+    VariableSpec("NTFY_TOPIC_URL", "ntfy Topic URL", "notifications", False, "", "text", (), "Self-hosted or ntfy.sh topic endpoint (e.g. https://ntfy.sh/meridian-alerts)."),
+    VariableSpec("NTFY_TOKEN", "ntfy Bearer Token (Optional)", "notifications", True, "", "password", (), "Optional ntfy auth token for protected topics."),
+    VariableSpec("MERIDIAN_ALERT_WEBHOOK_URL", "Custom JSON Alert Webhook URL", "notifications", True, "", "password", (), "Custom HTTP endpoint receiving signed JSON event webhooks."),
+    VariableSpec("MERIDIAN_ALERT_WEBHOOK_SECRET", "Custom Alert Webhook HMAC Secret", "notifications", True, "", "password", (), "Optional HMAC-SHA256 signing secret sent via X-Meridian-Signature."),
+    VariableSpec("MERIDIAN_NOTIFY_BIG_WIN_USD", "Big Win Alert Threshold ($)", "notifications", False, "20.0", "number", (), "Send notification when realized net PnL reaches or exceeds this USD amount."),
+    VariableSpec("MERIDIAN_NOTIFY_BIG_LOSS_USD", "Big Loss Alert Threshold ($)", "notifications", False, "15.0", "number", (), "Send notification when realized net loss reaches or exceeds this USD amount."),
+    VariableSpec("MERIDIAN_NOTIFY_DRAWDOWN_WARN_PCT", "Drawdown Warning Threshold (fraction)", "notifications", False, "0.025", "number", (), "Alert when account drawdown crosses this fraction (0.025 = 2.5%)."),
 
     # --- Risk Management ---
     VariableSpec("MERIDIAN_RISK_PER_TRADE_PCT", "Risk Per Trade (fraction)", "risk", False, "0.015", "number", (), "Fraction of equity risked per trade stop distance (0.015 = $15 on $1,000)."),
     VariableSpec("MERIDIAN_KELLY_FRACTION", "Kelly Multiplier", "risk", False, "0.25", "number", (), "Fractional Kelly scaling factor (0.25 = quarter Kelly)."),
     VariableSpec("MERIDIAN_MAX_KELLY_CAP", "Max Kelly Allocation Cap", "risk", False, "0.10", "number", (), "Hard cap on fractional Kelly notional allocation per trade."),
-    VariableSpec("MERIDIAN_ATR_SL_MULT", "Initial Stop-Loss ATR Multiplier", "risk", False, "1.6", "number", (), "ATR multiple for initial stop-loss placement."),
-    VariableSpec("MERIDIAN_ATR_TP_MULT", "Take-Profit ATR Multiplier", "risk", False, "3.2", "number", (), "ATR multiple for runner take-profit target."),
-    VariableSpec("MERIDIAN_PARTIAL_TP_R", "Partial Take-Profit Trigger (R-multiple)", "risk", False, "0.90", "number", (), "R-multiple at which partial scale-out triggers and stop locks at profit."),
+    VariableSpec("MERIDIAN_ATR_SL_MULT", "Initial Stop-Loss ATR Multiplier", "risk", False, "2.2", "number", (), "Base ATR multiple for volatility-aware initial stop-loss placement."),
+    VariableSpec("MERIDIAN_ATR_TP_MULT", "Take-Profit ATR Multiplier", "risk", False, "4.0", "number", (), "Base ATR multiple for runner take-profit target."),
+    VariableSpec("MERIDIAN_PARTIAL_TP_R", "Partial Take-Profit Trigger (R-multiple)", "risk", False, "1.15", "number", (), "R-multiple at which partial scale-out triggers and stop locks at profit."),
     VariableSpec("MERIDIAN_PARTIAL_TP_FRACTION", "Partial Take-Profit Scale-Out Fraction", "risk", False, "0.60", "number", (), "Fraction of position closed at TP1 (e.g. 0.60 = 60%)."),
-    VariableSpec("MERIDIAN_BREAKEVEN_TRIGGER_R", "Breakeven Trigger (R-multiple)", "risk", False, "0.75", "number", (), "Move SL to entry+fee buffer once unrealized profit reaches this R multiple."),
-    VariableSpec("MERIDIAN_TRAILING_ATR_MULT", "Trailing Stop ATR Multiplier", "risk", False, "1.05", "number", (), "Base ATR distance for dynamic volatility/profit-tiered trailing stop ratchet."),
+    VariableSpec("MERIDIAN_BREAKEVEN_TRIGGER_R", "Breakeven Trigger (R-multiple)", "risk", False, "1.0", "number", (), "Move SL to entry+fee buffer once unrealized profit reaches this R multiple."),
+    VariableSpec("MERIDIAN_TRAILING_ATR_MULT", "Trailing Stop ATR Multiplier", "risk", False, "1.65", "number", (), "Base ATR distance for profit-zone Chandelier trailing stop with retracement cushion."),
     VariableSpec("MERIDIAN_STALE_TRADE_BARS", "Stale Trade Time-Stop Bars", "risk", False, "20", "number", (), "Close non-advancing trades (<0.25R) after this many bars without TP1."),
     VariableSpec("MERIDIAN_DYNAMIC_STOPS", "Dynamic Multi-Phase Trailing Stops", "risk", False, "1", "boolean", ("0", "1"), "Adapt initial & trailing stops to volatility expansion, time-decay, profit tiers, and momentum exhaustion."),
     VariableSpec("MERIDIAN_ALLOW_FRACTIONAL_EQUITIES", "Fractional Equity Share Sizing", "risk", False, "1", "boolean", ("0", "1"), "Allow sub-1 share sizing on equities/ETFs so small accounts can size SPY/NVDA/AAPL with fixed dollar risk."),

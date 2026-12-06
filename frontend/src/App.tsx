@@ -189,7 +189,7 @@ export const App: React.FC = () => {
         activeTab={activeTab}
         onSelect={setActiveTab}
         openPositionsCount={positions.length}
-        enabledStrategiesCount={status?.enabled_strategies.length ?? 6}
+        enabledStrategiesCount={status?.enabled_strategies.length ?? 10}
         buildSha={status?.build_sha}
       />
 
@@ -225,6 +225,7 @@ export const App: React.FC = () => {
             equityCurve={equityCurve}
             adapters={adapters}
             activeBroker={status?.active_broker ?? "paper"}
+            barSecondsRemaining={status?.bar_seconds_remaining}
             onRefresh={refreshState}
             onNotify={notify}
             onOpenTradeTimeline={handleOpenTradeTimeline}

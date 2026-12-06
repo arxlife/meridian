@@ -1,4 +1,4 @@
-"""Six production quantitative strategies and StrategyRegistry."""
+"""Ten production quantitative strategies and StrategyRegistry."""
 
 from __future__ import annotations
 
@@ -15,13 +15,16 @@ from meridian.quant.indicators import (
     adx_proxy,
     atr,
     bollinger_bands,
+    chaikin_money_flow,
     donchian_channels,
     ema,
+    keltner_channels,
     macd,
     ols_hedge_ratio,
     realized_volatility,
     rolling_vwap,
     rsi,
+    supertrend,
     zscore,
 )
 from meridian.strategies.base import Strategy
@@ -88,8 +91,8 @@ class MomentumBreakoutStrategy(Strategy):
         "min_adx": 20.0,
         "vol_mult": 1.05,
         "max_ext_fast_atr": 2.6,
-        "atr_sl_mult": 1.6,
-        "atr_tp_mult": 3.5,
+        "atr_sl_mult": 2.3,
+        "atr_tp_mult": 4.2,
     }
     param_grid = {
         "donchian_period": [12, 16, 20],
@@ -199,8 +202,8 @@ class MeanReversionZScoreStrategy(Strategy):
         "rsi2_low": 22.0,
         "rsi2_high": 78.0,
         "max_adx": 22.0,
-        "atr_sl_mult": 1.5,
-        "atr_tp_mult": 2.9,
+        "atr_sl_mult": 2.0,
+        "atr_tp_mult": 3.4,
     }
     param_grid = {
         "lookback": [14, 20, 28],
@@ -328,8 +331,8 @@ class VWAPMicrostructureStrategy(Strategy):
         "band_atr_mult": 0.40,
         "vol_surge_mult": 1.20,
         "min_adx": 20.0,
-        "atr_sl_mult": 1.5,
-        "atr_tp_mult": 3.15,
+        "atr_sl_mult": 2.1,
+        "atr_tp_mult": 3.8,
     }
     param_grid = {
         "vwap_period": [14, 20, 30],
@@ -452,8 +455,8 @@ class DualEMAMACDTrendStrategy(Strategy):
         "min_sep_atr": 0.10,
         "min_adx": 18.0,
         "max_ext_fast_atr": 2.6,
-        "atr_sl_mult": 1.6,
-        "atr_tp_mult": 3.5,
+        "atr_sl_mult": 2.3,
+        "atr_tp_mult": 4.2,
     }
     param_grid = {
         "fast_ema": [8, 9, 12],
@@ -558,8 +561,8 @@ class StatArbPairsStrategy(Strategy):
         "z_entry": 1.35,
         "min_corr": 0.45,
         "ema_macro": 50,
-        "atr_sl_mult": 1.55,
-        "atr_tp_mult": 3.1,
+        "atr_sl_mult": 2.1,
+        "atr_tp_mult": 3.8,
     }
     param_grid = {
         "lookback": [30, 40, 60],
@@ -674,8 +677,8 @@ class OptionsVolSurfaceStrategy(Strategy):
         "vrp_calm": 1.05,
         "vrp_spike": 0.88,
         "momentum_period": 10,
-        "atr_sl_mult": 1.6,
-        "atr_tp_mult": 3.3,
+        "atr_sl_mult": 2.4,
+        "atr_tp_mult": 4.2,
     }
     param_grid = {
         "rv_period": [14, 20, 30],
@@ -776,6 +779,378 @@ class OptionsVolSurfaceStrategy(Strategy):
         )
 
 
+class SuperTrendATRTrendStrategy(Strategy):
+    strategy_id = "supertrend_atr_trend"
+    name = "SuperTrend ATR + ADX Trend"
+    category = "Trend / Momentum"
+    description = "Follows Wilder ATR SuperTrend regime flips and EMA(21) trend pullbacks filtered by macro EMA(50) and ADX momentum."
+    supported_assets = [AssetClass.EQUITY, AssetClass.CRYPTO, AssetClass.FUTURES, AssetClass.FOREX]
+    default_params = {
+        "st_period": 10,
+        "st_mult": 2.8,
+        "ema_fast": 21,
+        "ema_macro": 50,
+        "min_adx": 20.0,
+        "atr_period": 14,
+        "atr_sl_mult": 2.3,
+        "atr_tp_mult": 4.2,
+    }
+    param_grid = {
+        "st_period": [8, 10, 14],
+        "st_mult": [2.4, 2.8, 3.2],
+    }
+
+    def evaluate(
+        self,
+        symbol: str,
+        bars: list[Bar],
+        params: Optional[dict[str, Any]] = None,
+        context: Optional[dict[str, Any]] = None,
+    ) -> StrategySignal:
+        cfg = {**self.params, **(params or {})}
+        ts = bars[-1].timestamp if bars else datetime.now(timezone.utc).isoformat()
+        if len(bars) < 35:
+            price = bars[-1].close if bars else 0.0
+            return _make_signal(self.strategy_id, symbol, SignalAction.HOLD, 0.0, price, price * 0.01, 2.3, 4.2, "Insufficient bars", ts)
+
+        opens, highs, lows, closes, _ = _extract_arrays(bars)
+        price = float(closes[-1])
+        cur_atr = float(atr(highs, lows, closes, int(cfg["atr_period"]))[-1])
+        st_line, st_dir = supertrend(highs, lows, closes, int(cfg["st_period"]), float(cfg["st_mult"]))
+        e21 = ema(closes, int(cfg["ema_fast"]))
+        e50 = ema(closes, int(cfg["ema_macro"]))
+        adx = adx_proxy(highs, lows, closes, 14)
+
+        cur_dir = float(st_dir[-1])
+        prev_dir = float(st_dir[-2])
+        cur_st = float(st_line[-1])
+        cur_adx = float(adx[-1])
+        cur_e21 = float(e21[-1])
+        prev_e21 = float(e21[-2])
+        cur_e50 = float(e50[-1])
+
+        action = SignalAction.HOLD
+        conf = 0.0
+        reason = "SuperTrend neutral"
+
+        bull_flip = prev_dir < 0 and cur_dir > 0 and cur_adx >= float(cfg["min_adx"]) * 0.8
+        bull_reclaim = (
+            cur_dir > 0
+            and price > cur_e50
+            and closes[-2] <= prev_e21
+            and price > cur_e21
+            and price > opens[-1]
+            and cur_adx >= float(cfg["min_adx"])
+        )
+        bear_flip = prev_dir > 0 and cur_dir < 0 and cur_adx >= float(cfg["min_adx"]) * 0.8
+        bear_reclaim = (
+            cur_dir < 0
+            and price < cur_e50
+            and closes[-2] >= prev_e21
+            and price < cur_e21
+            and price < opens[-1]
+            and cur_adx >= float(cfg["min_adx"])
+        )
+
+        if bull_flip or bull_reclaim:
+            action = SignalAction.BUY
+            conf = min(0.92, (0.76 if bull_flip else 0.68) + max(0.0, (cur_adx - 18.0) / 80.0))
+            reason = (
+                f"SuperTrend flipped bullish above {cur_st:.2f} (ADX {cur_adx:.1f})"
+                if bull_flip
+                else f"SuperTrend uptrend EMA(21) reclaim above {cur_st:.2f} (ADX {cur_adx:.1f})"
+            )
+        elif bear_flip or bear_reclaim:
+            action = SignalAction.SELL
+            conf = min(0.92, (0.76 if bear_flip else 0.68) + max(0.0, (cur_adx - 18.0) / 80.0))
+            reason = (
+                f"SuperTrend flipped bearish below {cur_st:.2f} (ADX {cur_adx:.1f})"
+                if bear_flip
+                else f"SuperTrend downtrend EMA(21) breakdown below {cur_st:.2f} (ADX {cur_adx:.1f})"
+            )
+
+        return _make_signal(
+            self.strategy_id,
+            symbol,
+            action,
+            conf,
+            price,
+            cur_atr,
+            float(cfg["atr_sl_mult"]),
+            float(cfg["atr_tp_mult"]),
+            reason,
+            ts,
+            {
+                "supertrend": round(cur_st, 4),
+                "supertrend_dir": int(cur_dir),
+                "adx": round(cur_adx, 2),
+                "ema_macro": round(cur_e50, 4),
+            },
+        )
+
+
+class KeltnerSqueezeBreakoutStrategy(Strategy):
+    strategy_id = "keltner_squeeze_breakout"
+    name = "Keltner Squeeze Momentum Breakout"
+    category = "Volatility / Breakout"
+    description = "Detects Bollinger-inside-Keltner volatility compression and enters directional breakouts confirmed by CMF flow and volume expansion."
+    supported_assets = [AssetClass.EQUITY, AssetClass.CRYPTO, AssetClass.FUTURES, AssetClass.FOREX]
+    default_params = {
+        "bb_period": 20,
+        "bb_std": 2.0,
+        "kc_ema": 20,
+        "kc_atr": 14,
+        "kc_mult": 1.5,
+        "squeeze_lookback": 10,
+        "vol_mult": 1.05,
+        "atr_sl_mult": 2.2,
+        "atr_tp_mult": 4.4,
+    }
+    param_grid = {
+        "kc_mult": [1.3, 1.5, 1.8],
+        "bb_std": [1.8, 2.0, 2.2],
+    }
+
+    def evaluate(
+        self,
+        symbol: str,
+        bars: list[Bar],
+        params: Optional[dict[str, Any]] = None,
+        context: Optional[dict[str, Any]] = None,
+    ) -> StrategySignal:
+        cfg = {**self.params, **(params or {})}
+        ts = bars[-1].timestamp if bars else datetime.now(timezone.utc).isoformat()
+        if len(bars) < 35:
+            price = bars[-1].close if bars else 0.0
+            return _make_signal(self.strategy_id, symbol, SignalAction.HOLD, 0.0, price, price * 0.01, 2.2, 4.4, "Insufficient bars", ts)
+
+        _, highs, lows, closes, volumes = _extract_arrays(bars)
+        price = float(closes[-1])
+        cur_atr = float(atr(highs, lows, closes, int(cfg["kc_atr"]))[-1])
+        bb_up, bb_mid, bb_lo, _, _ = bollinger_bands(closes, int(cfg["bb_period"]), float(cfg["bb_std"]))
+        kc_up, _, kc_lo = keltner_channels(highs, lows, closes, int(cfg["kc_ema"]), int(cfg["kc_atr"]), float(cfg["kc_mult"]))
+        cmf = chaikin_money_flow(highs, lows, closes, volumes, 20)
+
+        lb = max(3, min(len(closes) - 1, int(cfg["squeeze_lookback"])))
+        squeeze_hist = [
+            float(bb_up[i]) <= float(kc_up[i]) and float(bb_lo[i]) >= float(kc_lo[i])
+            for i in range(len(closes) - lb, len(closes))
+        ]
+        squeezed_recently = any(squeeze_hist[:-1]) or (
+            float(bb_up[-2] - bb_lo[-2]) <= float(kc_up[-2] - kc_lo[-2]) * 1.15
+        )
+        avg_vol = float(np.mean(volumes[-21:-1])) if len(volumes) > 20 else float(np.mean(volumes))
+        vol_ratio = float(volumes[-1]) / max(avg_vol, 1.0)
+        cur_cmf = float(cmf[-1])
+
+        action = SignalAction.HOLD
+        conf = 0.0
+        reason = "No Keltner squeeze release"
+
+        bull_break = price > float(kc_up[-1]) and price > float(bb_mid[-1]) and closes[-1] > closes[-2]
+        bear_break = price < float(kc_lo[-1]) and price < float(bb_mid[-1]) and closes[-1] < closes[-2]
+
+        if bull_break and (squeezed_recently or vol_ratio >= float(cfg["vol_mult"])) and cur_cmf >= -0.08:
+            action = SignalAction.BUY
+            conf = min(0.92, 0.66 + (0.10 if squeezed_recently else 0.0) + max(0.0, cur_cmf * 0.25) + min(0.10, max(0.0, vol_ratio - 1.0) * 0.12))
+            reason = f"Keltner squeeze upside release > {kc_up[-1]:.2f} (CMF {cur_cmf:+.2f}, vol {vol_ratio:.2f}x)"
+        elif bear_break and (squeezed_recently or vol_ratio >= float(cfg["vol_mult"])) and cur_cmf <= 0.08:
+            action = SignalAction.SELL
+            conf = min(0.92, 0.66 + (0.10 if squeezed_recently else 0.0) + max(0.0, -cur_cmf * 0.25) + min(0.10, max(0.0, vol_ratio - 1.0) * 0.12))
+            reason = f"Keltner squeeze downside release < {kc_lo[-1]:.2f} (CMF {cur_cmf:+.2f}, vol {vol_ratio:.2f}x)"
+
+        return _make_signal(
+            self.strategy_id,
+            symbol,
+            action,
+            conf,
+            price,
+            cur_atr,
+            float(cfg["atr_sl_mult"]),
+            float(cfg["atr_tp_mult"]),
+            reason,
+            ts,
+            {
+                "squeezed_recently": squeezed_recently,
+                "kc_upper": round(float(kc_up[-1]), 4),
+                "kc_lower": round(float(kc_lo[-1]), 4),
+                "cmf": round(cur_cmf, 4),
+                "vol_ratio": round(vol_ratio, 3),
+            },
+        )
+
+
+class RSI2TrendPullbackStrategy(Strategy):
+    strategy_id = "rsi2_trend_pullback"
+    name = "Connors RSI(2) Macro-Trend Pullback"
+    category = "Mean Reversion"
+    description = "Buys extreme short-term RSI(2) washouts inside macro EMA(50) uptrends (and fades overbought bounces in downtrends) once candle hook confirms."
+    supported_assets = [AssetClass.EQUITY, AssetClass.CRYPTO, AssetClass.FUTURES, AssetClass.FOREX]
+    default_params = {
+        "rsi_period": 2,
+        "ema_fast": 5,
+        "ema_macro": 50,
+        "rsi_buy": 20.0,
+        "rsi_sell": 80.0,
+        "atr_sl_mult": 2.0,
+        "atr_tp_mult": 3.4,
+    }
+    param_grid = {
+        "rsi_buy": [12.0, 20.0, 25.0],
+        "rsi_sell": [75.0, 80.0, 88.0],
+    }
+
+    def evaluate(
+        self,
+        symbol: str,
+        bars: list[Bar],
+        params: Optional[dict[str, Any]] = None,
+        context: Optional[dict[str, Any]] = None,
+    ) -> StrategySignal:
+        cfg = {**self.params, **(params or {})}
+        ts = bars[-1].timestamp if bars else datetime.now(timezone.utc).isoformat()
+        if len(bars) < 35:
+            price = bars[-1].close if bars else 0.0
+            return _make_signal(self.strategy_id, symbol, SignalAction.HOLD, 0.0, price, price * 0.01, 2.0, 3.4, "Insufficient bars", ts)
+
+        opens, highs, lows, closes, volumes = _extract_arrays(bars)
+        price = float(closes[-1])
+        cur_atr = float(atr(highs, lows, closes, 14)[-1])
+        rsi2 = rsi(closes, int(cfg["rsi_period"]))
+        e5 = ema(closes, int(cfg["ema_fast"]))
+        e50 = ema(closes, int(cfg["ema_macro"]))
+        cmf = chaikin_money_flow(highs, lows, closes, volumes, 20)
+
+        recent_rsi_min = float(np.min(rsi2[-3:]))
+        recent_rsi_max = float(np.max(rsi2[-3:]))
+        cur_rsi2 = float(rsi2[-1])
+        prev_rsi2 = float(rsi2[-2])
+        cur_e50 = float(e50[-1])
+        cur_cmf = float(cmf[-1])
+        macro_slope_up = cur_e50 >= float(e50[-5])
+        macro_slope_dn = cur_e50 <= float(e50[-5])
+
+        action = SignalAction.HOLD
+        conf = 0.0
+        reason = "No RSI(2) trend pullback setup"
+
+        if (price > cur_e50 or macro_slope_up) and recent_rsi_min <= float(cfg["rsi_buy"]) and (cur_rsi2 > prev_rsi2 or price > opens[-1]) and cur_cmf >= -0.25:
+            action = SignalAction.BUY
+            depth = max(0.0, float(cfg["rsi_buy"]) - recent_rsi_min)
+            conf = min(0.90, 0.65 + depth / 50.0 + (0.06 if price > float(e5[-1]) else 0.0))
+            reason = f"Connors RSI(2) oversold hook ({recent_rsi_min:.1f} -> {cur_rsi2:.1f}) inside macro uptrend"
+        elif (price < cur_e50 or macro_slope_dn) and recent_rsi_max >= float(cfg["rsi_sell"]) and (cur_rsi2 < prev_rsi2 or price < opens[-1]) and cur_cmf <= 0.25:
+            action = SignalAction.SELL
+            depth = max(0.0, recent_rsi_max - float(cfg["rsi_sell"]))
+            conf = min(0.90, 0.65 + depth / 50.0 + (0.06 if price < float(e5[-1]) else 0.0))
+            reason = f"Connors RSI(2) overbought rejection ({recent_rsi_max:.1f} -> {cur_rsi2:.1f}) inside macro downtrend"
+
+        return _make_signal(
+            self.strategy_id,
+            symbol,
+            action,
+            conf,
+            price,
+            cur_atr,
+            float(cfg["atr_sl_mult"]),
+            float(cfg["atr_tp_mult"]),
+            reason,
+            ts,
+            {
+                "rsi2": round(cur_rsi2, 2),
+                "recent_rsi2_min": round(recent_rsi_min, 2),
+                "recent_rsi2_max": round(recent_rsi_max, 2),
+                "ema_macro": round(cur_e50, 4),
+                "cmf": round(cur_cmf, 4),
+            },
+        )
+
+
+class EMARibbonPullbackStrategy(Strategy):
+    strategy_id = "ema_ribbon_pullback"
+    name = "EMA Ribbon Pullback + CMF Volume"
+    category = "Trend / Pullback"
+    description = "Trades healthy pullbacks into an ordered EMA(8/21/55) trend ribbon upon fast-EMA reclaim backed by Chaikin Money Flow and ADX."
+    supported_assets = [AssetClass.EQUITY, AssetClass.CRYPTO, AssetClass.FUTURES, AssetClass.FOREX]
+    default_params = {
+        "ema8": 8,
+        "ema21": 21,
+        "ema55": 55,
+        "cmf_period": 20,
+        "min_adx": 18.0,
+        "atr_sl_mult": 2.2,
+        "atr_tp_mult": 4.0,
+    }
+    param_grid = {
+        "ema8": [8, 10],
+        "ema21": [21, 26],
+        "min_adx": [16.0, 20.0],
+    }
+
+    def evaluate(
+        self,
+        symbol: str,
+        bars: list[Bar],
+        params: Optional[dict[str, Any]] = None,
+        context: Optional[dict[str, Any]] = None,
+    ) -> StrategySignal:
+        cfg = {**self.params, **(params or {})}
+        ts = bars[-1].timestamp if bars else datetime.now(timezone.utc).isoformat()
+        if len(bars) < 35:
+            price = bars[-1].close if bars else 0.0
+            return _make_signal(self.strategy_id, symbol, SignalAction.HOLD, 0.0, price, price * 0.01, 2.2, 4.0, "Insufficient bars", ts)
+
+        opens, highs, lows, closes, volumes = _extract_arrays(bars)
+        price = float(closes[-1])
+        cur_atr = float(atr(highs, lows, closes, 14)[-1])
+        e8 = ema(closes, int(cfg["ema8"]))
+        e21 = ema(closes, int(cfg["ema21"]))
+        e55 = ema(closes, int(cfg["ema55"]))
+        cmf = chaikin_money_flow(highs, lows, closes, volumes, int(cfg["cmf_period"]))
+        adx = adx_proxy(highs, lows, closes, 14)
+
+        cur_adx = float(adx[-1])
+        cur_cmf = float(cmf[-1])
+        bull_ribbon = float(e8[-1]) > float(e21[-1]) > float(e55[-1])
+        bear_ribbon = float(e8[-1]) < float(e21[-1]) < float(e55[-1])
+
+        touched_zone_bull = min(float(lows[-1]), float(lows[-2])) <= float(e21[-1]) + cur_atr * 0.65 or float(closes[-2]) <= float(e8[-2])
+        touched_zone_bear = max(float(highs[-1]), float(highs[-2])) >= float(e21[-1]) - cur_atr * 0.65 or float(closes[-2]) >= float(e8[-2])
+
+        action = SignalAction.HOLD
+        conf = 0.0
+        reason = "EMA ribbon awaiting pullback"
+
+        if bull_ribbon and touched_zone_bull and price > float(e8[-1]) and price > float(opens[-1]) and cur_cmf >= -0.02 and cur_adx >= float(cfg["min_adx"]) * 0.8:
+            action = SignalAction.BUY
+            conf = min(0.90, 0.65 + max(0.0, cur_cmf * 0.30) + max(0.0, (cur_adx - 16.0) / 80.0))
+            reason = f"Bullish EMA(8/21/55) ribbon pullback reclaim (CMF {cur_cmf:+.2f}, ADX {cur_adx:.1f})"
+        elif bear_ribbon and touched_zone_bear and price < float(e8[-1]) and price < float(opens[-1]) and cur_cmf <= 0.02 and cur_adx >= float(cfg["min_adx"]) * 0.8:
+            action = SignalAction.SELL
+            conf = min(0.90, 0.65 + max(0.0, -cur_cmf * 0.30) + max(0.0, (cur_adx - 16.0) / 80.0))
+            reason = f"Bearish EMA(8/21/55) ribbon rally rejection (CMF {cur_cmf:+.2f}, ADX {cur_adx:.1f})"
+
+        return _make_signal(
+            self.strategy_id,
+            symbol,
+            action,
+            conf,
+            price,
+            cur_atr,
+            float(cfg["atr_sl_mult"]),
+            float(cfg["atr_tp_mult"]),
+            reason,
+            ts,
+            {
+                "ema8": round(float(e8[-1]), 4),
+                "ema21": round(float(e21[-1]), 4),
+                "ema55": round(float(e55[-1]), 4),
+                "cmf": round(cur_cmf, 4),
+                "adx": round(cur_adx, 2),
+            },
+        )
+
+
 STRATEGY_CLASSES: tuple[type[Strategy], ...] = (
     MomentumBreakoutStrategy,
     MeanReversionZScoreStrategy,
@@ -783,11 +1158,15 @@ STRATEGY_CLASSES: tuple[type[Strategy], ...] = (
     DualEMAMACDTrendStrategy,
     StatArbPairsStrategy,
     OptionsVolSurfaceStrategy,
+    SuperTrendATRTrendStrategy,
+    KeltnerSqueezeBreakoutStrategy,
+    RSI2TrendPullbackStrategy,
+    EMARibbonPullbackStrategy,
 )
 
 
 class StrategyRegistry:
-    """Manages the 6 built-in strategies plus user/AI custom strategies, versioning, and rollback."""
+    """Manages the 10 built-in strategies plus user/AI custom strategies, versioning, and rollback."""
 
     def __init__(self, db: Optional[Database] = None) -> None:
         self.db = db

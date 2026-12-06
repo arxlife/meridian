@@ -8,7 +8,7 @@ import os
 import time
 import uuid
 from dataclasses import replace
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import Any, Callable, Optional
 
 import numpy as np
@@ -28,11 +28,12 @@ from meridian.config import Settings
 from meridian.data_service import fetch_live_quotes_batch, sync_live_universe
 from meridian.db import Database
 from meridian.lab.walk_forward import WalkForwardLab
-from meridian.market_data import MarketDataHub
+from meridian.market_data import MarketDataHub, SUPPORTED_TIMEFRAMES
 from meridian.models import (
     AIRequest,
     AccountSnapshot,
     AssetClass,
+    Bar,
     EngineStatus,
     OrderRequest,
     OrderSide,
@@ -42,8 +43,10 @@ from meridian.models import (
     SignalAction,
     StrategySignal,
 )
+from meridian.notifications import NotificationManager
 from meridian.options_service import fetch_live_option_chain, select_option_trade
-from meridian.quant.indicators import atr as calc_atr, ema as calc_ema
+from meridian.quant.indicators import adx_proxy as calc_adx, atr as calc_atr, ema as calc_ema, supertrend as calc_supertrend
+from meridian.reconciliation import PositionReconciler
 from meridian.risk.asset_rules import (
     cme_session_status,
     get_futures_spec,
@@ -68,11 +71,11 @@ ACCOUNT_PROFILES: dict[str, dict[str, Any]] = {
             "MERIDIAN_INITIAL_CAPITAL": "1000.0",
             "MERIDIAN_ACCOUNT_TYPE": "cash",
             "MERIDIAN_RISK_PER_TRADE_PCT": "0.015",
-            "MERIDIAN_ATR_SL_MULT": "1.6",
-            "MERIDIAN_ATR_TP_MULT": "3.2",
-            "MERIDIAN_PARTIAL_TP_R": "0.90",
-            "MERIDIAN_BREAKEVEN_TRIGGER_R": "0.75",
-            "MERIDIAN_TRAILING_ATR_MULT": "1.05",
+            "MERIDIAN_ATR_SL_MULT": "2.2",
+            "MERIDIAN_ATR_TP_MULT": "4.0",
+            "MERIDIAN_PARTIAL_TP_R": "1.15",
+            "MERIDIAN_BREAKEVEN_TRIGGER_R": "1.0",
+            "MERIDIAN_TRAILING_ATR_MULT": "1.65",
             "MERIDIAN_DYNAMIC_STOPS": "1",
             "MERIDIAN_ALLOW_FRACTIONAL_EQUITIES": "1",
             "MERIDIAN_MAX_DAILY_DRAWDOWN_PCT": "0.04",
@@ -91,11 +94,11 @@ ACCOUNT_PROFILES: dict[str, dict[str, Any]] = {
             "MERIDIAN_INITIAL_CAPITAL": "5000.0",
             "MERIDIAN_ACCOUNT_TYPE": "cash",
             "MERIDIAN_RISK_PER_TRADE_PCT": "0.0125",
-            "MERIDIAN_ATR_SL_MULT": "1.6",
-            "MERIDIAN_ATR_TP_MULT": "3.2",
-            "MERIDIAN_PARTIAL_TP_R": "0.90",
-            "MERIDIAN_BREAKEVEN_TRIGGER_R": "0.75",
-            "MERIDIAN_TRAILING_ATR_MULT": "1.05",
+            "MERIDIAN_ATR_SL_MULT": "2.2",
+            "MERIDIAN_ATR_TP_MULT": "4.0",
+            "MERIDIAN_PARTIAL_TP_R": "1.15",
+            "MERIDIAN_BREAKEVEN_TRIGGER_R": "1.0",
+            "MERIDIAN_TRAILING_ATR_MULT": "1.65",
             "MERIDIAN_DYNAMIC_STOPS": "1",
             "MERIDIAN_ALLOW_FRACTIONAL_EQUITIES": "1",
             "MERIDIAN_MAX_DAILY_DRAWDOWN_PCT": "0.045",
@@ -114,11 +117,11 @@ ACCOUNT_PROFILES: dict[str, dict[str, Any]] = {
             "MERIDIAN_INITIAL_CAPITAL": "25000.0",
             "MERIDIAN_ACCOUNT_TYPE": "margin",
             "MERIDIAN_RISK_PER_TRADE_PCT": "0.01",
-            "MERIDIAN_ATR_SL_MULT": "1.6",
-            "MERIDIAN_ATR_TP_MULT": "3.2",
-            "MERIDIAN_PARTIAL_TP_R": "0.90",
-            "MERIDIAN_BREAKEVEN_TRIGGER_R": "0.75",
-            "MERIDIAN_TRAILING_ATR_MULT": "1.05",
+            "MERIDIAN_ATR_SL_MULT": "2.2",
+            "MERIDIAN_ATR_TP_MULT": "4.0",
+            "MERIDIAN_PARTIAL_TP_R": "1.15",
+            "MERIDIAN_BREAKEVEN_TRIGGER_R": "1.0",
+            "MERIDIAN_TRAILING_ATR_MULT": "1.65",
             "MERIDIAN_DYNAMIC_STOPS": "1",
             "MERIDIAN_ALLOW_FRACTIONAL_EQUITIES": "1",
             "MERIDIAN_MAX_DAILY_DRAWDOWN_PCT": "0.05",
@@ -137,11 +140,11 @@ ACCOUNT_PROFILES: dict[str, dict[str, Any]] = {
             "MERIDIAN_INITIAL_CAPITAL": "100000.0",
             "MERIDIAN_ACCOUNT_TYPE": "margin",
             "MERIDIAN_RISK_PER_TRADE_PCT": "0.01",
-            "MERIDIAN_ATR_SL_MULT": "1.6",
-            "MERIDIAN_ATR_TP_MULT": "3.2",
-            "MERIDIAN_PARTIAL_TP_R": "0.90",
-            "MERIDIAN_BREAKEVEN_TRIGGER_R": "0.75",
-            "MERIDIAN_TRAILING_ATR_MULT": "1.05",
+            "MERIDIAN_ATR_SL_MULT": "2.2",
+            "MERIDIAN_ATR_TP_MULT": "4.0",
+            "MERIDIAN_PARTIAL_TP_R": "1.15",
+            "MERIDIAN_BREAKEVEN_TRIGGER_R": "1.0",
+            "MERIDIAN_TRAILING_ATR_MULT": "1.65",
             "MERIDIAN_DYNAMIC_STOPS": "1",
             "MERIDIAN_ALLOW_FRACTIONAL_EQUITIES": "1",
             "MERIDIAN_MAX_DAILY_DRAWDOWN_PCT": "0.05",
@@ -158,6 +161,8 @@ ACCOUNT_PROFILES: dict[str, dict[str, Any]] = {
 _VAULT_SETTINGS_MAP: dict[str, tuple[str, Callable[[str], Any]]] = {
     "MERIDIAN_AUTONOMOUS": ("autonomous", lambda v: v.strip().lower() in {"1", "true", "yes", "on"}),
     "MERIDIAN_TICK_INTERVAL": ("tick_interval", lambda v: float(v.strip())),
+    "MERIDIAN_BAR_TIMEFRAME": ("bar_timeframe", lambda v: v.strip().lower()),
+    "MERIDIAN_SIM_TIME_SCALE": ("sim_time_scale", lambda v: float(v.strip())),
     "MERIDIAN_DEFAULT_BROKER": ("default_broker", lambda v: v.strip().lower()),
     "MERIDIAN_INITIAL_CAPITAL": ("initial_capital", lambda v: float(v.strip())),
     "MERIDIAN_MARKET_DATA_MODE": ("market_data_mode", lambda v: v.strip().lower()),
@@ -183,6 +188,14 @@ _VAULT_SETTINGS_MAP: dict[str, tuple[str, Callable[[str], Any]]] = {
     "MERIDIAN_MAX_CORRELATED_POSITIONS": ("max_correlated_positions", lambda v: int(float(v.strip()))),
     "MERIDIAN_MIN_ORDER_NOTIONAL": ("min_order_notional", lambda v: float(v.strip())),
     "MERIDIAN_SENTIMENT_VETO_THRESHOLD": ("sentiment_veto_threshold", lambda v: float(v.strip())),
+    "MERIDIAN_RECONCILE_ON_STARTUP": ("reconcile_on_startup", lambda v: v.strip().lower() in {"1", "true", "yes", "on"}),
+    "MERIDIAN_REVIEW_SCHEDULE_ENABLED": ("review_schedule_enabled", lambda v: v.strip().lower() in {"1", "true", "yes", "on"}),
+    "MERIDIAN_REVIEW_INTERVAL_HOURS": ("review_interval_hours", lambda v: float(v.strip())),
+    "MERIDIAN_REVIEW_AUTO_APPLY": ("review_auto_apply", lambda v: v.strip().lower() in {"1", "true", "yes", "on"}),
+    "MERIDIAN_NOTIFICATIONS_ENABLED": ("notifications_enabled", lambda v: v.strip().lower() in {"1", "true", "yes", "on"}),
+    "MERIDIAN_NOTIFY_BIG_WIN_USD": ("notify_big_win_usd", lambda v: float(v.strip())),
+    "MERIDIAN_NOTIFY_BIG_LOSS_USD": ("notify_big_loss_usd", lambda v: float(v.strip())),
+    "MERIDIAN_NOTIFY_DRAWDOWN_WARN_PCT": ("notify_drawdown_warn_pct", lambda v: float(v.strip())),
     "MERIDIAN_ACCOUNT_TYPE": ("account_type", lambda v: v.strip().lower()),
     "MERIDIAN_PDT_GUARD": ("pdt_guard_enabled", lambda v: v.strip().lower() in {"1", "true", "yes", "on"}),
     "MERIDIAN_GFV_GUARD": ("gfv_guard_enabled", lambda v: v.strip().lower() in {"1", "true", "yes", "on"}),
@@ -248,7 +261,12 @@ class MeridianEngine:
         self._drawdown_baselines: dict[str, float] = {str(k): float(v) for k, v in raw_baselines.items()}
         self.build_sha = (os.getenv("MERIDIAN_GIT_SHA") or "dev").strip()[:7] or "dev"
         self.build_time = (os.getenv("MERIDIAN_BUILD_TIME") or "").strip() or None
-        self.market_data = MarketDataHub(db=self.db, mode=self.settings.market_data_mode)
+        self.market_data = MarketDataHub(
+            db=self.db,
+            mode=self.settings.market_data_mode,
+            bar_timeframe=self.settings.bar_timeframe,
+            sim_time_scale=self.settings.sim_time_scale,
+        )
         self.risk = RiskManager(self.settings)
         self.compliance = ComplianceGuard(self.settings, self.db)
         self.strategies = StrategyRegistry(db=self.db)
@@ -277,6 +295,16 @@ class MeridianEngine:
         self.ws_hub = WebSocketHub()
         self.backtester = BacktestEngine(self.strategies, self.market_data, self.db, self.ws_hub)
         self.advisor = AutonomyAdvisor(self.db, self.strategies, self.settings, self.ai)
+        self.notifications = NotificationManager(self.settings, self.vault, self.db)
+        self.reconciler = PositionReconciler(
+            adapters=self.adapters,
+            db=self.db,
+            market_data=self.market_data,
+            risk=self.risk,
+            settings=self.settings,
+            notifications=self.notifications,
+            record_trade_event=self._record_trade_event_safe,
+        )
 
         self.session_id = f"sess-{uuid.uuid4().hex[:8]}"
         saved_mode = self.db.get_state("trading_mode")
@@ -302,6 +330,8 @@ class MeridianEngine:
         self._last_live_poll_ts: float = 0.0
         self._live_sync_lock = asyncio.Lock()
         self._live_sync_task: Optional[asyncio.Task[Any]] = None
+        self._drawdown_warned_session = False
+        self._last_strategy_review_at: Optional[str] = self.db.get_state("last_strategy_review_at")
         self.adapters.paper.on_trade_closed = self._on_paper_trade_closed
 
         self._loop_task: Optional[asyncio.Task[None]] = None
@@ -326,6 +356,32 @@ class MeridianEngine:
                 drawdown_pct=0.0,
             )
 
+    def _schedule_notify(self, coro: Any) -> None:
+        try:
+            loop = asyncio.get_running_loop()
+            loop.create_task(coro)
+        except RuntimeError:
+            try:
+                coro.close()
+            except Exception:
+                pass
+
+    def _next_strategy_review_dt(self) -> Optional[datetime]:
+        if not self.settings.review_schedule_enabled:
+            return None
+        interval_h = max(0.25, float(self.settings.review_interval_hours))
+        if self._last_strategy_review_at:
+            try:
+                base = datetime.fromisoformat(str(self._last_strategy_review_at).replace("Z", "+00:00"))
+                return base + timedelta(hours=interval_h)
+            except ValueError:
+                pass
+        try:
+            base = datetime.fromisoformat(self.started_at.replace("Z", "+00:00"))
+        except ValueError:
+            base = datetime.now(timezone.utc)
+        return base + timedelta(hours=interval_h)
+
     def _current_portfolio_heat_pct(self) -> float:
         try:
             if self.adapters.active_broker == "paper":
@@ -340,6 +396,7 @@ class MeridianEngine:
             return 0.0
 
     def status(self) -> EngineStatus:
+        next_rev = self._next_strategy_review_dt()
         return EngineStatus(
             running=self._running,
             autonomous_enabled=self.autonomous_enabled,
@@ -349,6 +406,9 @@ class MeridianEngine:
             active_broker=self.adapters.active_broker,
             tick_count=self.tick_count,
             tick_interval=self.settings.tick_interval,
+            bar_timeframe=self.market_data.bar_timeframe,
+            sim_time_scale=self.market_data.sim_time_scale,
+            bar_seconds_remaining=self.market_data.bar_seconds_remaining(),
             started_at=self.started_at,
             last_tick_at=self.last_tick_at,
             enabled_strategies=self.strategies.enabled_ids(),
@@ -359,6 +419,10 @@ class MeridianEngine:
             live_quotes_count=self.market_data.live_quotes_count(),
             account_profile=self.account_profile,
             portfolio_heat_pct=self._current_portfolio_heat_pct(),
+            reconciled_positions_count=self.reconciler.adopted_count,
+            last_reconciled_at=self.reconciler.last_reconciled_at,
+            next_scheduled_review_at=next_rev.isoformat() if next_rev else None,
+            notification_channels_count=len(self.notifications.configured_channels()),
             build_sha=self.build_sha,
             build_time=self.build_time,
         )
@@ -367,6 +431,11 @@ class MeridianEngine:
         if self._running:
             return
         self._running = True
+        if self.settings.reconcile_on_startup:
+            try:
+                await self.reconciler.reconcile_all()
+            except Exception as exc:
+                logger.warning("Startup reconciliation failed (continuing): %s", exc)
         if self.settings.market_data_mode == "live" and (self._live_sync_task is None or self._live_sync_task.done()):
             self._live_sync_task = asyncio.create_task(
                 self.sync_live_market_data(full_bars=True),
@@ -413,14 +482,28 @@ class MeridianEngine:
         return account
 
     def activate_kill_switch(self, reason: str = "Manual emergency kill switch") -> EngineStatus:
+        was_active = self.kill_switch_active
         self.kill_switch_active = True
         self.kill_switch_reason = reason
         self.autonomous_enabled = False
+        if not was_active:
+            self._schedule_notify(
+                self.notifications.notify(
+                    event_type="kill_switch",
+                    severity="critical",
+                    title="Kill Switch Activated",
+                    message=f"{reason} (broker: {self.adapters.active_broker}, mode: {self.trading_mode})",
+                    key="kill_switch",
+                    metadata={"reason": reason, "broker": self.adapters.active_broker},
+                    bypass_cooldown=True,
+                )
+            )
         return self.status()
 
     def reset_kill_switch(self) -> EngineStatus:
         self.kill_switch_active = False
         self.kill_switch_reason = None
+        self._drawdown_warned_session = False
         snap = self.adapters.paper.reset_drawdown_baseline()
         self._drawdown_baselines["paper"] = float(max(0.0, snap.equity))
         self.db.set_state("drawdown_baselines", self._drawdown_baselines)
@@ -431,6 +514,7 @@ class MeridianEngine:
         async with self._step_lock:
             self.kill_switch_active = False
             self.kill_switch_reason = None
+            self._drawdown_warned_session = False
             paper_snap = self.adapters.paper.reset_drawdown_baseline()
             self._drawdown_baselines["paper"] = float(max(0.0, paper_snap.equity))
             if self.adapters.active_broker != "paper":
@@ -440,8 +524,103 @@ class MeridianEngine:
                 except Exception:
                     pass
             self.db.set_state("drawdown_baselines", self._drawdown_baselines)
+        await self.notifications.notify(
+            event_type="kill_switch_reset",
+            severity="info",
+            title="Kill Switch Reset",
+            message=f"Drawdown baseline rebased (${paper_snap.equity:,.2f}); engine ready to resume.",
+            key="kill_switch_reset",
+            bypass_cooldown=True,
+        )
         await self.ws_hub.broadcast(await self.snapshot_payload(extra={"event": "kill_switch_reset"}))
         return self.status()
+
+    async def set_engine_timing(
+        self,
+        *,
+        bar_timeframe: Optional[str] = None,
+        tick_interval: Optional[float] = None,
+        sim_time_scale: Optional[float] = None,
+    ) -> dict[str, Any]:
+        updates: list[dict[str, Any]] = []
+        if bar_timeframe is not None:
+            tf = bar_timeframe.strip().lower()
+            if tf not in SUPPORTED_TIMEFRAMES:
+                raise ValueError(f"Unsupported bar_timeframe '{bar_timeframe}'")
+            updates.append({"key": "MERIDIAN_BAR_TIMEFRAME", "value": tf, "is_secret": False, "category": "core"})
+        if tick_interval is not None:
+            ti = float(tick_interval)
+            if ti < 0.25 or ti > 60.0:
+                raise ValueError("tick_interval must be between 0.25 and 60.0 seconds")
+            updates.append({"key": "MERIDIAN_TICK_INTERVAL", "value": str(round(ti, 3)), "is_secret": False, "category": "core"})
+        if sim_time_scale is not None:
+            sc = float(sim_time_scale)
+            if sc < 0.01 or sc > 3600.0:
+                raise ValueError("sim_time_scale must be between 0.01 and 3600.0")
+            updates.append({"key": "MERIDIAN_SIM_TIME_SCALE", "value": str(round(sc, 3)), "is_secret": False, "category": "core"})
+
+        if updates:
+            self.vault.set_many(updates)
+            await self.reload_from_vault(changed_keys={u["key"] for u in updates})
+        return {
+            "bar_timeframe": self.market_data.bar_timeframe,
+            "tick_interval": self.settings.tick_interval,
+            "sim_time_scale": self.market_data.sim_time_scale,
+            "bar_seconds_remaining": self.market_data.bar_seconds_remaining(),
+            "market_data_mode": self.settings.market_data_mode,
+            "status": self.status().model_dump(),
+        }
+
+    def _detect_opposing_trend(self, bars: list[Bar], pos_side: str) -> tuple[bool, str]:
+        """Detect clear SuperTrend + EMA(9/21) + ADX trend reversal against an open position."""
+        if len(bars) < 25:
+            return False, ""
+        highs = np.array([b.high for b in bars], dtype=float)
+        lows = np.array([b.low for b in bars], dtype=float)
+        closes = np.array([b.close for b in bars], dtype=float)
+        _, st_dir = calc_supertrend(highs, lows, closes, 10, 2.8)
+        e9 = calc_ema(closes, 9)
+        e21 = calc_ema(closes, 21)
+        adx = calc_adx(highs, lows, closes, 14)
+
+        cur_adx = float(adx[-1]) if len(adx) else 0.0
+        if cur_adx < float(self.autonomy_cfg.trend_reversal_adx):
+            return False, ""
+
+        cur_dir = float(st_dir[-1])
+        cur_close = float(closes[-1])
+        if pos_side == "long":
+            if cur_dir < 0 and float(e9[-1]) < float(e21[-1]) and cur_close < float(e21[-1]):
+                return True, f"Bearish reversal confirmed (SuperTrend=-1, EMA9<EMA21, close<EMA21, ADX {cur_adx:.1f})"
+        elif pos_side == "short":
+            if cur_dir > 0 and float(e9[-1]) > float(e21[-1]) and cur_close > float(e21[-1]):
+                return True, f"Bullish reversal confirmed (SuperTrend=+1, EMA9>EMA21, close>EMA21, ADX {cur_adx:.1f})"
+        return False, ""
+
+    async def run_strategy_review(
+        self,
+        *,
+        window_days: int = 30,
+        auto_apply: Optional[bool] = None,
+        notify: bool = True,
+    ) -> dict[str, Any]:
+        use_auto = self.settings.review_auto_apply if auto_apply is None else bool(auto_apply)
+        res = self.advisor.generate_strategy_scorecard_review(window_days=window_days, auto_apply=use_auto)
+        self._last_strategy_review_at = str(res["created_at"])
+        self.db.set_state("last_strategy_review_at", self._last_strategy_review_at)
+        if notify:
+            top = next((r for r in res["leaderboard"] if r["trade_count"] > 0), None)
+            top_txt = f"Top: {top['strategy_id']} (${top['net_pnl']:+,.2f}, PF {top['profit_factor']:.2f})" if top else "Awaiting closed trades"
+            await self.notifications.notify(
+                event_type="scheduled_review",
+                severity="info",
+                title="Strategy Performance Review Completed",
+                message=f"Window {window_days}d | {len(res['leaderboard'])} strategies scored | {top_txt}",
+                key="strategy_review",
+                metadata={"review_id": res["review_id"], "applied_count": len(res.get("applied_actions", []))},
+                bypass_cooldown=True,
+            )
+        return res
 
     async def sync_live_market_data(self, full_bars: bool = True) -> dict[str, Any]:
         """Synchronize live real-market bars & quotes into MarketDataHub for paper trading."""
@@ -710,15 +889,12 @@ class MeridianEngine:
                     continue
 
             bar_inc = 0
+            sym_bars = self.market_data.get_bars(pos.symbol, limit=60)
             if advance_bar:
-                if self.settings.market_data_mode == "live":
-                    sym_bars = self.market_data.get_bars(pos.symbol, limit=2)
-                    latest_ts = sym_bars[-1].timestamp if sym_bars else q_ts
-                    if self._pos_last_bar_ts.get(pos.symbol) != latest_ts:
-                        bar_inc = 1
-                        self._pos_last_bar_ts[pos.symbol] = latest_ts
-                else:
+                latest_ts = sym_bars[-1].timestamp if sym_bars else q_ts
+                if self._pos_last_bar_ts.get(pos.symbol) != latest_ts:
                     bar_inc = 1
+                    self._pos_last_bar_ts[pos.symbol] = latest_ts
             next_bars_held = int(pos.bars_held) + bar_inc
 
             prev_sl = pos.stop_loss
@@ -734,6 +910,49 @@ class MeridianEngine:
                 swing_stop_ref=swing_ref,
                 dynamic_stops=self.autonomy_cfg.dynamic_stops_enabled,
             )
+
+            init_r_chk = float(pos.initial_risk_per_unit or max(abs(pos.avg_entry_price - (prev_sl or pos.avg_entry_price)), 1e-6))
+            cur_r_chk = ((mark_px - pos.avg_entry_price) if pos.side == "long" else (pos.avg_entry_price - mark_px)) / max(init_r_chk, 1e-9)
+            if (
+                upd.trigger is None
+                and self.autonomy_cfg.auto_reverse_on_trend_flip
+                and next_bars_held >= 2
+                and not pos.partial_tp_taken
+                and cur_r_chk <= -0.35
+                and len(sym_bars) >= 25
+            ):
+                opp_trend, opp_desc = self._detect_opposing_trend(sym_bars, pos.side)
+                if opp_trend:
+                    close_ord = await adapter.close_position(pos.symbol, reason="risk:opposing_trend_exit")
+                    if close_ord:
+                        closed_events.append(
+                            {
+                                "symbol": pos.symbol,
+                                "trigger": "opposing_trend_exit",
+                                "price": mark_px,
+                                "order_id": close_ord.order_id,
+                            }
+                        )
+                        if not is_paper:
+                            self.db.delete_position(pos.symbol, adapter.adapter_id)
+                        if pos.trade_id:
+                            self._record_trade_event_safe(
+                                trade_id=pos.trade_id,
+                                symbol=pos.symbol,
+                                asset_class=pos.asset_class.value,
+                                broker=adapter.adapter_id,
+                                strategy_id=pos.strategy_id,
+                                event_type="trend_reversal_exit",
+                                title="Proactive Opposing-Trend Exit",
+                                detail=opp_desc,
+                                price=mark_px,
+                                qty=pos.qty,
+                                stop_loss=upd.stop_loss,
+                                stop_mode="trend_reversal",
+                                r_multiple=round(cur_r_chk, 3),
+                                order_id=close_ord.order_id,
+                            )
+                    continue
 
             stop_changed = (
                 upd.stop_loss is not None
@@ -945,7 +1164,26 @@ class MeridianEngine:
                 account = self.apply_drawdown_baseline(await adapter.get_account())
                 positions = await adapter.get_positions()
 
-            # 3) Check drawdown kill switch
+            # 3) Check drawdown warning & auto kill switch
+            if (
+                account.drawdown_pct >= self.settings.notify_drawdown_warn_pct
+                and account.drawdown_pct < self.settings.max_daily_drawdown_pct
+                and not self._drawdown_warned_session
+                and not self.kill_switch_active
+            ):
+                self._drawdown_warned_session = True
+                await self.notifications.notify(
+                    event_type="drawdown_warning",
+                    severity="warning",
+                    title="Drawdown Warning Threshold Reached",
+                    message=(
+                        f"Account drawdown {account.drawdown_pct:.2%} reached warning threshold "
+                        f"{self.settings.notify_drawdown_warn_pct:.2%} (kill switch at {self.settings.max_daily_drawdown_pct:.2%})"
+                    ),
+                    key="drawdown_warning",
+                    metadata={"drawdown_pct": account.drawdown_pct, "equity": account.equity},
+                )
+
             if account.drawdown_pct >= self.settings.max_daily_drawdown_pct and not self.kill_switch_active:
                 self.activate_kill_switch(
                     f"Auto kill-switch: daily drawdown {account.drawdown_pct:.2%} >= {self.settings.max_daily_drawdown_pct:.2%}"
@@ -1103,6 +1341,7 @@ class MeridianEngine:
 
                     existing = pos_map.get(sym)
                     desired_side = OrderSide.BUY if best_signal.action == SignalAction.BUY else OrderSide.SELL
+                    did_flip = False
                     if existing is not None:
                         same_dir = (existing.side == "long" and desired_side == OrderSide.BUY) or (
                             existing.side == "short" and desired_side == OrderSide.SELL
@@ -1116,7 +1355,14 @@ class MeridianEngine:
                         if sym not in self._position_entry_tick:
                             self._position_entry_tick[sym] = self.tick_count
                         ticks_held = self.tick_count - self._position_entry_tick[sym]
-                        if ticks_held < self.autonomy_cfg.min_hold_ticks:
+                        opposing_trend, opp_desc = (
+                            self._detect_opposing_trend(bars, existing.side)
+                            if self.autonomy_cfg.auto_reverse_on_trend_flip
+                            else (False, "")
+                        )
+                        if ticks_held < self.autonomy_cfg.min_hold_ticks and not (
+                            opposing_trend and best_eff_conf >= self.autonomy_cfg.flip_confidence
+                        ):
                             reason = f"Min hold {ticks_held}/{self.autonomy_cfg.min_hold_ticks} ticks before flip"
                             for s, _, g in win_sigs:
                                 g.append({"gate": "existing_position", "passed": False, "detail": reason})
@@ -1129,29 +1375,49 @@ class MeridianEngine:
                                 self._update_signal_audit(s, g, "blocked", reason, confluence_votes=n_votes)
                             continue
 
-                        close_ord = await adapter.close_position(sym, reason=f"signal_flip:{best_signal.strategy_id}")
+                        flip_prefix = "trend_reversal_exit" if opposing_trend else "signal_flip"
+                        close_ord = await adapter.close_position(sym, reason=f"{flip_prefix}:{best_signal.strategy_id}")
                         if close_ord:
+                            did_flip = True
                             executed_orders.append(close_ord.model_dump())
                             positions = await adapter.get_positions()
                             pos_map = {p.symbol: p for p in positions}
                             account = self.apply_drawdown_baseline(await adapter.get_account())
                             self._position_entry_tick.pop(sym, None)
+                            self._symbol_cooldown_until.pop(sym, None)
+                            flip_detail = f"Closed opposing {existing.side} ({opp_desc or 'signal flip'})"
                             for s, _, g in win_sigs:
-                                g.append({"gate": "existing_position", "passed": True, "detail": f"Flipped {existing.side} position"})
+                                g.append({"gate": "existing_position", "passed": True, "detail": flip_detail})
                                 self._update_signal_audit(
                                     s,
                                     g,
                                     "flipped_exit",
-                                    f"Closed opposing {existing.side} position via signal flip",
+                                    flip_detail,
                                     executed=True,
                                     executed_at=now_iso,
                                     order_id=close_ord.order_id,
                                     trade_id=existing.trade_id,
                                     confluence_votes=n_votes,
                                 )
-                        continue
+                            if existing.trade_id:
+                                self._record_trade_event_safe(
+                                    trade_id=existing.trade_id,
+                                    symbol=sym,
+                                    asset_class=quote.asset_class.value,
+                                    broker=adapter.adapter_id,
+                                    strategy_id=best_signal.strategy_id,
+                                    event_type="trend_reversal_exit",
+                                    title="Opposing Trend Flip Exit",
+                                    detail=flip_detail,
+                                    price=quote.last,
+                                    qty=existing.qty,
+                                    order_id=close_ord.order_id,
+                                    signal_id=best_signal.signal_id,
+                                )
+                        if not self.autonomy_cfg.auto_reverse_on_trend_flip:
+                            continue
 
-                    if self.tick_count < self._symbol_cooldown_until.get(sym, 0):
+                    if not did_flip and self.tick_count < self._symbol_cooldown_until.get(sym, 0):
                         rem = self._symbol_cooldown_until[sym] - self.tick_count
                         reason = f"Post-loss cooldown active ({rem} ticks remaining)"
                         for s, _, g in win_sigs:
@@ -1159,7 +1425,7 @@ class MeridianEngine:
                             self._update_signal_audit(s, g, "blocked", reason, confluence_votes=n_votes)
                         continue
 
-                    if self.settings.market_data_mode == "live" and self._last_entry_bar_ts.get(sym) == bars[-1].timestamp:
+                    if not did_flip and self.settings.market_data_mode == "live" and self._last_entry_bar_ts.get(sym) == bars[-1].timestamp:
                         reason = f"Already entered on current live bar ({bars[-1].timestamp})"
                         for s, _, g in win_sigs:
                             g.append({"gate": "same_bar_dedup", "passed": False, "detail": reason})
@@ -1314,8 +1580,16 @@ class MeridianEngine:
                     for _, _, g in win_sigs:
                         g.append({"gate": "compliance_pdt_gfv", "passed": True, "detail": comp.reason})
 
-                    stop_px = round_price_for_asset(sym, quote.asset_class, best_signal.stop_loss or sizing.stop_loss)
-                    tp_px = round_price_for_asset(sym, quote.asset_class, best_signal.take_profit or sizing.take_profit)
+                    raw_sl = sizing.stop_loss
+                    if best_signal.stop_loss is not None:
+                        raw_sl = (
+                            min(float(best_signal.stop_loss), float(sizing.stop_loss))
+                            if desired_side == OrderSide.BUY
+                            else max(float(best_signal.stop_loss), float(sizing.stop_loss))
+                        ) if self.settings.dynamic_stops_enabled else float(best_signal.stop_loss)
+                    raw_tp = best_signal.take_profit or sizing.take_profit
+                    stop_px = round_price_for_asset(sym, quote.asset_class, raw_sl)
+                    tp_px = round_price_for_asset(sym, quote.asset_class, raw_tp)
                     unit_risk = abs(quote.last - stop_px)
                     trade_heat = unit_risk * qty * mult
                     if self.autonomy_cfg.portfolio_heat_guard and account.equity > 0:
@@ -1615,7 +1889,7 @@ class MeridianEngine:
                         signal_id=best_signal.signal_id,
                     )
 
-            # 5) Persist equity point & broadcast snapshot
+            # 5) Persist equity point & check scheduled strategy review
             account = self.apply_drawdown_baseline(await adapter.get_account())
             positions = await adapter.get_positions()
             self.db.append_equity_point(
@@ -1627,6 +1901,21 @@ class MeridianEngine:
                 realized_pnl=account.realized_pnl,
                 drawdown_pct=account.drawdown_pct,
             )
+
+            next_rev = self._next_strategy_review_dt()
+            if (
+                next_rev is not None
+                and self.settings.review_schedule_enabled
+                and datetime.now(timezone.utc) >= next_rev
+            ):
+                try:
+                    await self.run_strategy_review(
+                        window_days=30,
+                        auto_apply=self.settings.review_auto_apply,
+                        notify=True,
+                    )
+                except Exception as exc:
+                    logger.warning("Scheduled strategy review failed: %s", exc)
 
             frame = await self.snapshot_payload(
                 extra={
@@ -1832,9 +2121,22 @@ class MeridianEngine:
     async def reload_from_vault(self, changed_keys: Optional[set[str]] = None) -> None:
         self._apply_vault_to_settings()
         self.market_data.mode = self.settings.market_data_mode
+        if (
+            self.settings.bar_timeframe != self.market_data.bar_timeframe
+            or abs(self.settings.sim_time_scale - self.market_data.sim_time_scale) > 1e-6
+        ):
+            try:
+                self.market_data.set_timing(
+                    bar_timeframe=self.settings.bar_timeframe,
+                    sim_time_scale=self.settings.sim_time_scale,
+                )
+            except ValueError:
+                pass
         self.risk.settings = self.settings
         self.compliance.settings = self.settings
         self.webhooks.settings = self.settings
+        self.notifications.settings = self.settings
+        self.notifications.reload_from_vault()
         self.adapters.reload(self.settings, getenv=self.vault.get_str)
         if changed_keys and "MERIDIAN_DEFAULT_BROKER" in changed_keys:
             if self.settings.default_broker in {a["adapter_id"] for a in self.adapters.list_adapters()}:
@@ -1844,6 +2146,27 @@ class MeridianEngine:
             getenv=self.vault.get_str,
             env_provider=self.vault.resolved_env_map,
         )
+        notifiable_keys = {
+            "MERIDIAN_BAR_TIMEFRAME",
+            "MERIDIAN_TICK_INTERVAL",
+            "MERIDIAN_SIM_TIME_SCALE",
+            "MERIDIAN_RISK_PER_TRADE_PCT",
+            "MERIDIAN_ATR_SL_MULT",
+            "MERIDIAN_MAX_DAILY_DRAWDOWN_PCT",
+            "MERIDIAN_MARKET_DATA_MODE",
+        }
+        if changed_keys and (changed_keys & notifiable_keys):
+            try:
+                await self.notifications.notify(
+                    event_type="config_change",
+                    severity="info",
+                    title="Configuration / Timing Updated",
+                    message=f"Updated settings: {', '.join(sorted(changed_keys & notifiable_keys))}",
+                    key="config_change",
+                    metadata={"keys": sorted(changed_keys & notifiable_keys)},
+                )
+            except Exception:
+                pass
         try:
             snap = await self.snapshot_payload(extra={"event": "settings_reloaded"})
             await self.ws_hub.broadcast(snap)
@@ -1862,6 +2185,8 @@ class MeridianEngine:
         parent_tid = str(enriched.get("parent_trade_id") or enriched["trade_id"])
         is_partial = "partial_take_profit" in str(enriched.get("exit_reason") or "")
         is_exp = "expiration_exit" in str(enriched.get("exit_reason") or "")
+        net_pnl = float(enriched.get("net_pnl", 0.0))
+        r_mult = float(enriched.get("r_multiple", 0.0))
         self._record_trade_event_safe(
             trade_id=parent_tid,
             symbol=sym,
@@ -1872,16 +2197,47 @@ class MeridianEngine:
             title="TP1 Partial Scale-Out" if is_partial else ("Option Expiration Auto-Exit" if is_exp else f"Position Closed ({enriched.get('exit_reason', 'close')})"),
             detail=(
                 f"{enriched.get('qty')} {sym} closed @ {enriched.get('exit_price')} | "
-                f"Net ${float(enriched.get('net_pnl', 0.0)):+.2f} ({float(enriched.get('r_multiple', 0.0)):+.2f}R)"
+                f"Net ${net_pnl:+.2f} ({r_mult:+.2f}R)"
             ),
             price=float(enriched.get("exit_price", 0.0)),
             qty=float(enriched.get("qty", 0.0)),
-            r_multiple=float(enriched.get("r_multiple", 0.0)),
-            pnl=float(enriched.get("net_pnl", 0.0)),
+            r_multiple=r_mult,
+            pnl=net_pnl,
             timestamp=enriched.get("closed_at"),
         )
-        if float(enriched.get("net_pnl", 0.0)) < 0.0:
+        if net_pnl < 0.0:
             self._symbol_cooldown_until[sym] = self.tick_count + self.autonomy_cfg.cooldown_ticks
+
+        if net_pnl >= self.settings.notify_big_win_usd:
+            self._schedule_notify(
+                self.notifications.notify(
+                    event_type="big_win",
+                    severity="info",
+                    title=f"Big Win Closed: {sym} (+${net_pnl:,.2f})",
+                    message=(
+                        f"{enriched.get('strategy_id') or 'manual'} closed {sym} @ {enriched.get('exit_price')} | "
+                        f"Net +${net_pnl:,.2f} ({r_mult:+.2f}R)"
+                    ),
+                    key=f"big_win:{parent_tid}",
+                    metadata={"symbol": sym, "net_pnl": net_pnl, "r_multiple": r_mult},
+                    bypass_cooldown=True,
+                )
+            )
+        elif net_pnl <= -self.settings.notify_big_loss_usd:
+            self._schedule_notify(
+                self.notifications.notify(
+                    event_type="big_loss",
+                    severity="warning",
+                    title=f"Big Loss Closed: {sym} (-${abs(net_pnl):,.2f})",
+                    message=(
+                        f"{enriched.get('strategy_id') or 'manual'} stopped out on {sym} @ {enriched.get('exit_price')} | "
+                        f"Net -${abs(net_pnl):,.2f} ({r_mult:+.2f}R, {enriched.get('exit_reason')})"
+                    ),
+                    key=f"big_loss:{parent_tid}",
+                    metadata={"symbol": sym, "net_pnl": net_pnl, "r_multiple": r_mult},
+                    bypass_cooldown=True,
+                )
+            )
 
     def autonomy_status(self) -> dict[str, Any]:
         active_cooldowns = {
@@ -1952,6 +2308,7 @@ class MeridianEngine:
             self.db.set_state("drawdown_baselines", self._drawdown_baselines)
             self.kill_switch_active = False
             self.kill_switch_reason = None
+            self._drawdown_warned_session = False
             self.session_id = f"sess-{uuid.uuid4().hex[:8]}"
             self._position_entry_tick.clear()
             self._symbol_cooldown_until.clear()
