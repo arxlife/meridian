@@ -5,22 +5,28 @@ from __future__ import annotations
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any, Optional
+import uuid
 
 from fastapi import Body, FastAPI, Header, HTTPException, Query, Request, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse, JSONResponse
+from fastapi.responses import FileResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
+from meridian import data_service
 from meridian.adapters.tradingview import (
     WebhookAuthError,
     WebhookDuplicateError,
     WebhookRiskError,
 )
+from meridian.backtest.engine import BacktestConfig
 from meridian.config import Settings
 from meridian.engine import MeridianEngine
+from meridian.market_data import SymbolSpec
 from meridian.models import (
     AIRequest,
+    AssetClass,
+    Bar,
     ImpliedVolRequest,
     OptionPriceRequest,
     OptionType,
@@ -34,6 +40,7 @@ from meridian.quant.black_scholes import (
     implied_volatility,
     price_and_greeks,
 )
+from meridian.strategies.builder import assist_strategy_design
 
 
 class KillSwitchPayload(BaseModel):
@@ -87,6 +94,80 @@ class SettingUpdateItem(BaseModel):
 
 class SettingsUpdatePayload(BaseModel):
     updates: list[SettingUpdateItem]
+
+
+class InstrumentCreatePayload(BaseModel):
+    symbol: str
+    name: Optional[str] = None
+    asset_class: str = "equity"
+    exchange: str = "CUSTOM"
+    contract_multiplier: float = 1.0
+    spread_bps: float = 2.5
+    base_price: float = 100.0
+    annual_vol: float = 0.25
+    pair_benchmark: Optional[str] = None
+    watchlist_id: Optional[str] = None
+    fetch_real: bool = False
+
+
+class WatchlistCreatePayload(BaseModel):
+    watchlist_id: Optional[str] = None
+    name: str
+    category: str = "custom"  # "custom" | "paper" | "live"
+    description: str = ""
+    symbols: list[str] = Field(default_factory=list)
+
+
+class WatchlistSymbolPayload(BaseModel):
+    symbol: str
+
+
+class DataFetchPayload(BaseModel):
+    symbol: str
+    timeframe: str = "1h"
+    limit: int = Field(default=300, ge=10, le=5000)
+    source: str = "auto"
+
+
+class DataImportPayload(BaseModel):
+    symbol: str
+    timeframe: str = "1h"
+    csv_text: Optional[str] = None
+    bars: Optional[list[dict[str, Any]]] = None
+
+
+class AITestPayload(BaseModel):
+    live_prompt: bool = False
+
+
+class CustomStrategyCreatePayload(BaseModel):
+    name: str
+    rules: dict[str, Any]
+    params: dict[str, Any] = Field(default_factory=dict)
+    category: str = "Custom Rule"
+    description: str = ""
+    timeframe: str = "1h"
+    supported_assets: Optional[list[str]] = None
+    source: str = "manual"
+    note: str = "Initial custom strategy"
+
+
+class CustomStrategyUpdatePayload(BaseModel):
+    rules: Optional[dict[str, Any]] = None
+    params: Optional[dict[str, Any]] = None
+    name: Optional[str] = None
+    category: Optional[str] = None
+    description: Optional[str] = None
+    timeframe: Optional[str] = None
+    source: str = "manual"
+    note: str = "Manual strategy revision"
+
+
+class StrategyAIAssistPayload(BaseModel):
+    prompt: str
+    strategy_id: Optional[str] = None
+    harness_id: Optional[str] = None
+    backtest_summary: Optional[dict[str, Any]] = None
 
 
 
@@ -184,11 +265,247 @@ def create_app(
         return [q.model_dump() for q in engine.market_data.list_quotes()]
 
     @app.get("/api/market/bars/{symbol}")
-    async def get_bars(symbol: str, limit: int = Query(default=180, ge=10, le=1000)) -> list[dict[str, Any]]:
-        bars = engine.market_data.get_bars(symbol, limit=limit)
+    async def get_bars(
+        symbol: str,
+        limit: int = Query(default=240, ge=10, le=5000),
+        timeframe: str = Query(default="1h"),
+    ) -> list[dict[str, Any]]:
+        bars = engine.market_data.get_bars(symbol, limit=limit, timeframe=timeframe)
         if not bars:
             raise HTTPException(status_code=404, detail=f"Symbol '{symbol}' not found")
         return [b.model_dump() for b in bars]
+
+    # --- Dynamic Instruments & Categorized Watchlists ---
+
+    @app.get("/api/instruments/lookup")
+    async def lookup_instruments(
+        query: str = Query(default=""),
+        broker: str = Query(default="auto"),
+    ) -> list[dict[str, Any]]:
+        return await data_service.lookup_instruments(
+            query=query,
+            broker=broker,
+            adapters=engine.adapters,
+            market_data=engine.market_data,
+        )
+
+    @app.get("/api/instruments")
+    async def list_instruments() -> list[dict[str, Any]]:
+        return engine.db.list_instruments()
+
+    @app.post("/api/instruments")
+    async def add_instrument(payload: InstrumentCreatePayload) -> dict[str, Any]:
+        sym = payload.symbol.strip().upper().replace("/", "-")
+        if not sym:
+            raise HTTPException(status_code=400, detail="Symbol cannot be empty")
+        try:
+            ac = AssetClass(payload.asset_class.lower())
+        except ValueError:
+            raise HTTPException(status_code=400, detail=f"Invalid asset_class '{payload.asset_class}'")
+
+        spec = SymbolSpec(
+            symbol=sym,
+            asset_class=ac,
+            contract_multiplier=payload.contract_multiplier,
+            spread_bps=payload.spread_bps,
+            base_price=payload.base_price,
+            annual_vol=payload.annual_vol,
+            pair_benchmark=payload.pair_benchmark,
+        )
+        quote = engine.market_data.add_symbol(spec, persist=True, name=payload.name or sym, exchange=payload.exchange)
+        if payload.watchlist_id:
+            engine.db.add_watchlist_symbol(payload.watchlist_id, sym)
+        fetch_info = None
+        if payload.fetch_real:
+            fetch_info = await data_service.fetch_historical_bars(
+                symbol=sym,
+                timeframe="1h",
+                limit=300,
+                source="auto",
+                db=engine.db,
+                market_data=engine.market_data,
+                adapters=engine.adapters,
+            )
+        return {
+            "quote": quote.model_dump(),
+            "fetch": fetch_info,
+            "watchlists": engine.db.list_watchlists(),
+        }
+
+    @app.delete("/api/instruments/{symbol}")
+    async def delete_instrument(symbol: str) -> dict[str, Any]:
+        sym = symbol.strip().upper()
+        removed = engine.market_data.remove_symbol(sym)
+        if not removed:
+            raise HTTPException(status_code=404, detail=f"Instrument '{sym}' not found")
+        return {
+            "removed": sym,
+            "quotes": [q.model_dump() for q in engine.market_data.list_quotes()],
+            "watchlists": engine.db.list_watchlists(),
+        }
+
+    @app.get("/api/watchlists")
+    async def list_watchlists(category: Optional[str] = None) -> list[dict[str, Any]]:
+        return engine.db.list_watchlists(category=category)
+
+    @app.post("/api/watchlists")
+    async def create_or_update_watchlist(payload: WatchlistCreatePayload) -> dict[str, Any]:
+        cat = payload.category.strip().lower()
+        if cat not in {"custom", "paper", "live"}:
+            raise HTTPException(status_code=400, detail="category must be 'custom', 'paper', or 'live'")
+        wl_id = (payload.watchlist_id or f"wl-{cat}-{uuid.uuid4().hex[:6]}").strip()
+        symbols = [s.strip().upper().replace("/", "-") for s in payload.symbols if s.strip()]
+        engine.db.upsert_watchlist(
+            watchlist_id=wl_id,
+            name=payload.name.strip() or wl_id,
+            category=cat,
+            description=payload.description,
+        )
+        for sym in symbols:
+            if engine.market_data.get_quote(sym) is None:
+                inferred_ac = data_service._infer_asset_class(sym)
+                engine.market_data.add_symbol(
+                    SymbolSpec(
+                        symbol=sym,
+                        asset_class=AssetClass(inferred_ac),
+                        contract_multiplier=1.0,
+                        spread_bps=4.0,
+                        base_price=100.0,
+                        annual_vol=0.35,
+                    ),
+                    persist=True,
+                    name=sym,
+                    exchange="AUTO",
+                )
+            engine.db.add_watchlist_symbol(wl_id, sym)
+        return engine.db.get_watchlist(wl_id) or {}
+
+    @app.delete("/api/watchlists/{watchlist_id}")
+    async def delete_watchlist(watchlist_id: str) -> dict[str, Any]:
+        ok = engine.db.delete_watchlist(watchlist_id)
+        if not ok:
+            raise HTTPException(status_code=404, detail=f"Watchlist '{watchlist_id}' not found")
+        return {"deleted": watchlist_id, "watchlists": engine.db.list_watchlists()}
+
+    @app.post("/api/watchlists/{watchlist_id}/symbols")
+    async def add_symbol_to_watchlist(watchlist_id: str, payload: WatchlistSymbolPayload) -> dict[str, Any]:
+        if engine.db.get_watchlist(watchlist_id) is None:
+            raise HTTPException(status_code=404, detail=f"Watchlist '{watchlist_id}' not found")
+        sym = payload.symbol.strip().upper().replace("/", "-")
+        if not sym:
+            raise HTTPException(status_code=400, detail="Symbol cannot be empty")
+        if engine.market_data.get_quote(sym) is None:
+            inferred_ac = data_service._infer_asset_class(sym)
+            engine.market_data.add_symbol(
+                SymbolSpec(
+                    symbol=sym,
+                    asset_class=AssetClass(inferred_ac),
+                    contract_multiplier=1.0,
+                    spread_bps=4.0,
+                    base_price=100.0,
+                    annual_vol=0.35,
+                ),
+                persist=True,
+                name=sym,
+                exchange="AUTO",
+            )
+        engine.db.add_watchlist_symbol(watchlist_id, sym)
+        return engine.db.get_watchlist(watchlist_id) or {}
+
+    @app.delete("/api/watchlists/{watchlist_id}/symbols/{symbol}")
+    async def remove_symbol_from_watchlist(watchlist_id: str, symbol: str) -> dict[str, Any]:
+        if engine.db.get_watchlist(watchlist_id) is None:
+            raise HTTPException(status_code=404, detail=f"Watchlist '{watchlist_id}' not found")
+        engine.db.remove_watchlist_symbol(watchlist_id, symbol.strip().upper())
+        return engine.db.get_watchlist(watchlist_id) or {}
+
+    # --- Recorded / Real Market Data Vault & Download ---
+
+    @app.get("/api/data/datasets")
+    async def list_data_datasets() -> list[dict[str, Any]]:
+        return engine.db.list_datasets()
+
+    @app.post("/api/data/fetch")
+    async def fetch_market_data(payload: DataFetchPayload) -> dict[str, Any]:
+        sym = payload.symbol.strip().upper().replace("/", "-")
+        if not sym:
+            raise HTTPException(status_code=400, detail="Symbol cannot be empty")
+        if engine.market_data.get_quote(sym) is None:
+            inferred_ac = data_service._infer_asset_class(sym)
+            engine.market_data.add_symbol(
+                SymbolSpec(
+                    symbol=sym,
+                    asset_class=AssetClass(inferred_ac),
+                    contract_multiplier=1.0,
+                    spread_bps=4.0,
+                    base_price=100.0,
+                    annual_vol=0.35,
+                ),
+                persist=True,
+                name=sym,
+                exchange="DATA",
+            )
+        try:
+            summary = await data_service.fetch_historical_bars(
+                symbol=sym,
+                timeframe=payload.timeframe,
+                limit=payload.limit,
+                source=payload.source,
+                db=engine.db,
+                market_data=engine.market_data,
+                adapters=engine.adapters,
+            )
+            return summary
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
+
+    @app.post("/api/data/import")
+    async def import_market_data(payload: DataImportPayload) -> dict[str, Any]:
+        sym = payload.symbol.strip().upper().replace("/", "-")
+        tf = payload.timeframe.strip().lower()
+        if payload.csv_text:
+            try:
+                bars = data_service.parse_ohlcv_csv(payload.csv_text, sym)
+            except ValueError as exc:
+                raise HTTPException(status_code=400, detail=str(exc))
+        elif payload.bars:
+            bars = [Bar(symbol=sym, **b) for b in payload.bars]
+        else:
+            raise HTTPException(status_code=400, detail="Provide csv_text or bars")
+        count = engine.db.upsert_market_bars(sym, tf, bars, source="import")
+        return {
+            "symbol": sym,
+            "timeframe": tf,
+            "imported": count,
+            "start_ts": bars[0].timestamp,
+            "end_ts": bars[-1].timestamp,
+        }
+
+    @app.get("/api/data/download/{symbol}")
+    async def download_market_data(
+        symbol: str,
+        timeframe: str = Query(default="1h"),
+        format: str = Query(default="csv"),
+        limit: int = Query(default=2000, ge=10, le=5000),
+    ) -> Response:
+        sym = symbol.strip().upper()
+        tf = timeframe.strip().lower()
+        bars = engine.db.list_market_bars(sym, tf, limit=limit)
+        if not bars:
+            bars = engine.market_data.get_bars(sym, limit=limit, timeframe=tf)
+        if not bars:
+            raise HTTPException(status_code=404, detail=f"No bars available for '{sym}' ({tf})")
+        if format.strip().lower() == "json":
+            return JSONResponse(
+                content=[b.model_dump() for b in bars],
+                headers={"Content-Disposition": f'attachment; filename="{sym}_{tf}.json"'},
+            )
+        csv_body = data_service.export_bars_csv(bars)
+        return Response(
+            content=csv_body,
+            media_type="text/csv",
+            headers={"Content-Disposition": f'attachment; filename="{sym}_{tf}.csv"'},
+        )
 
     # --- Portfolio & Order Execution ---
 
@@ -372,6 +689,106 @@ def create_app(
             return info.model_dump()
         except (KeyError, ValueError) as exc:
             raise HTTPException(status_code=404, detail=str(exc))
+
+    @app.post("/api/strategies/custom")
+    async def create_custom_strategy(payload: CustomStrategyCreatePayload) -> dict[str, Any]:
+        try:
+            assets = (
+                [AssetClass(a.strip().lower()) for a in payload.supported_assets]
+                if payload.supported_assets
+                else None
+            )
+            info = engine.strategies.create_custom_strategy(
+                name=payload.name,
+                rules=payload.rules,
+                params=payload.params,
+                category=payload.category,
+                description=payload.description,
+                timeframe=payload.timeframe,
+                supported_assets=assets,
+                source=payload.source,
+                note=payload.note,
+            )
+            return info.model_dump()
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
+
+    @app.put("/api/strategies/custom/{strategy_id}")
+    async def revise_custom_strategy(strategy_id: str, payload: CustomStrategyUpdatePayload) -> dict[str, Any]:
+        try:
+            info = engine.strategies.revise_custom_strategy(
+                strategy_id=strategy_id,
+                rules=payload.rules,
+                params=payload.params,
+                name=payload.name,
+                category=payload.category,
+                description=payload.description,
+                timeframe=payload.timeframe,
+                source=payload.source,
+                note=payload.note,
+            )
+            return info.model_dump()
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc))
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
+
+    @app.delete("/api/strategies/custom/{strategy_id}")
+    async def delete_custom_strategy(strategy_id: str) -> dict[str, Any]:
+        ok = engine.strategies.delete_custom_strategy(strategy_id)
+        if not ok:
+            raise HTTPException(status_code=404, detail=f"Custom strategy '{strategy_id}' not found")
+        return {"deleted": strategy_id}
+
+    @app.post("/api/strategies/ai-assist")
+    async def ai_assist_strategy(payload: StrategyAIAssistPayload) -> dict[str, Any]:
+        current_info = None
+        if payload.strategy_id:
+            try:
+                current_info = engine.strategies.get(payload.strategy_id).to_info()
+            except KeyError as exc:
+                raise HTTPException(status_code=404, detail=str(exc))
+        return await assist_strategy_design(
+            prompt=payload.prompt,
+            router=engine.ai,
+            current_strategy=current_info,
+            harness_id=payload.harness_id,
+            backtest_summary=payload.backtest_summary,
+        )
+
+    # --- Backtesting Engine & Run History ---
+
+    @app.post("/api/backtest/run")
+    async def run_backtest(cfg: BacktestConfig, sync: bool = Query(default=False)) -> dict[str, Any]:
+        try:
+            engine.strategies.get(cfg.strategy_id)
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc))
+
+        try:
+            if sync:
+                return engine.backtester.run_sync(cfg)
+            return await engine.backtester.start_job(cfg)
+        except (KeyError, ValueError) as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
+
+    @app.get("/api/backtest/jobs/{job_id}")
+    async def get_backtest_job(job_id: str) -> dict[str, Any]:
+        job = engine.backtester.get_job(job_id)
+        if job is None:
+            raise HTTPException(status_code=404, detail=f"Backtest job '{job_id}' not found")
+        return job
+
+    @app.get("/api/backtest/runs")
+    async def list_backtest_runs(limit: int = Query(default=30, ge=1, le=200)) -> list[dict[str, Any]]:
+        return engine.db.list_backtest_runs(limit=limit)
+
+    @app.get("/api/backtest/runs/{run_id}")
+    async def get_backtest_run(run_id: str) -> dict[str, Any]:
+        run = engine.db.get_backtest_run(run_id)
+        if run is None:
+            raise HTTPException(status_code=404, detail=f"Backtest run '{run_id}' not found")
+        return run
 
     @app.get("/api/lab/runs")
     async def list_lab_runs(limit: int = 30) -> list[dict[str, Any]]:
@@ -569,6 +986,19 @@ def create_app(
     @app.get("/api/ai/history")
     async def list_ai_history(limit: int = 30) -> list[dict[str, Any]]:
         return engine.ai.history(limit=limit)
+
+    @app.post("/api/ai/harnesses/test-all")
+    async def test_all_ai_harnesses(payload: Optional[AITestPayload] = Body(default=None)) -> list[dict[str, Any]]:
+        live = payload.live_prompt if payload else False
+        return await engine.ai.test_all(live_prompt=live)
+
+    @app.post("/api/ai/harnesses/{harness_id}/test")
+    async def test_ai_harness(harness_id: str, payload: Optional[AITestPayload] = Body(default=None)) -> dict[str, Any]:
+        live = payload.live_prompt if payload else False
+        try:
+            return await engine.ai.test_harness(harness_id, live_prompt=live)
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc))
 
     # --- Encrypted Settings & Credential Vault ---
 

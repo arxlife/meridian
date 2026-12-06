@@ -187,6 +187,9 @@ class StrategyInfo(BaseModel):
     default_params: dict[str, Any]
     param_grid: dict[str, list[Any]]
     supported_assets: list[AssetClass]
+    is_custom: bool = False
+    timeframe: str = "1h"
+    rules: Optional[dict[str, Any]] = None
 
 
 class WalkForwardRequest(BaseModel):

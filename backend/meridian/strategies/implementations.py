@@ -575,7 +575,7 @@ STRATEGY_CLASSES: tuple[type[Strategy], ...] = (
 
 
 class StrategyRegistry:
-    """Manages the 6 Meridian strategies, DB persistence, versioning, and rollback."""
+    """Manages the 6 built-in strategies plus user/AI custom strategies, versioning, and rollback."""
 
     def __init__(self, db: Optional[Database] = None) -> None:
         self.db = db
@@ -600,6 +600,31 @@ class StrategyRegistry:
                     )
             self._strategies[strat.strategy_id] = strat
 
+        if self.db:
+            self._load_custom_strategies()
+
+    def _load_custom_strategies(self) -> None:
+        assert self.db is not None
+        from meridian.strategies.builder import CustomRuleStrategy
+
+        for row in self.db.list_custom_strategies():
+            try:
+                strat = CustomRuleStrategy(
+                    strategy_id=row["strategy_id"],
+                    name=row["name"],
+                    category=row["category"],
+                    description=row["description"],
+                    rules=row["rules"],
+                    params=row["params"],
+                    timeframe=row["timeframe"],
+                    supported_assets=[AssetClass(a) for a in row["supported_assets"]],
+                    enabled=row["enabled"],
+                    version=row["version"],
+                )
+                self._strategies[strat.strategy_id] = strat
+            except Exception:
+                continue
+
     def list_strategies(self) -> list[StrategyInfo]:
         return [s.to_info() for s in self._strategies.values()]
 
@@ -615,13 +640,30 @@ class StrategyRegistry:
         strat = self.get(strategy_id)
         strat.enabled = (not strat.enabled) if enabled is None else bool(enabled)
         if self.db:
-            self.db.save_strategy_config(
-                strat.strategy_id,
-                enabled=strat.enabled,
-                version=strat.version,
-                params=strat.params,
-                record_version=False,
-            )
+            from meridian.strategies.builder import CustomRuleStrategy
+
+            if isinstance(strat, CustomRuleStrategy):
+                self.db.save_custom_strategy(
+                    strategy_id=strat.strategy_id,
+                    name=strat.name,
+                    category=strat.category,
+                    description=strat.description,
+                    timeframe=strat.timeframe,
+                    supported_assets=[a.value for a in strat.supported_assets],
+                    enabled=strat.enabled,
+                    version=strat.version,
+                    rules=strat.rules,
+                    params=strat.params,
+                    record_revision=False,
+                )
+            else:
+                self.db.save_strategy_config(
+                    strat.strategy_id,
+                    enabled=strat.enabled,
+                    version=strat.version,
+                    params=strat.params,
+                    record_version=False,
+                )
         return strat.to_info()
 
     def update_params(
@@ -635,24 +677,180 @@ class StrategyRegistry:
         strat.update_params(params)
         strat.version += 1
         if self.db:
-            self.db.save_strategy_config(
-                strat.strategy_id,
+            from meridian.strategies.builder import CustomRuleStrategy
+
+            if isinstance(strat, CustomRuleStrategy):
+                self.db.save_custom_strategy(
+                    strategy_id=strat.strategy_id,
+                    name=strat.name,
+                    category=strat.category,
+                    description=strat.description,
+                    timeframe=strat.timeframe,
+                    supported_assets=[a.value for a in strat.supported_assets],
+                    enabled=strat.enabled,
+                    version=strat.version,
+                    rules=strat.rules,
+                    params=strat.params,
+                    source=source,
+                    note=note,
+                    record_revision=True,
+                )
+            else:
+                self.db.save_strategy_config(
+                    strat.strategy_id,
+                    enabled=strat.enabled,
+                    version=strat.version,
+                    params=strat.params,
+                    source=source,
+                    note=note,
+                    record_version=True,
+                )
+        return strat.to_info()
+
+    def create_custom_strategy(
+        self,
+        name: str,
+        rules: dict[str, Any],
+        params: Optional[dict[str, Any]] = None,
+        category: str = "Custom Quantitative",
+        description: str = "",
+        timeframe: str = "15m",
+        supported_assets: Optional[list[AssetClass]] = None,
+        source: str = "manual",
+        note: str = "Initial strategy creation",
+        strategy_id: Optional[str] = None,
+    ) -> StrategyInfo:
+        from meridian.strategies.builder import CustomRuleStrategy
+
+        sid = strategy_id or f"custom_{uuid.uuid4().hex[:8]}"
+        if sid in self._strategies:
+            raise ValueError(f"Strategy '{sid}' already exists")
+
+        strat = CustomRuleStrategy(
+            strategy_id=sid,
+            name=name,
+            category=category,
+            description=description or f"Custom declarative strategy ({timeframe})",
+            rules=rules,
+            params=params,
+            timeframe=timeframe,
+            supported_assets=supported_assets,
+            enabled=True,
+            version=1,
+        )
+        self._strategies[sid] = strat
+        if self.db:
+            self.db.save_custom_strategy(
+                strategy_id=sid,
+                name=strat.name,
+                category=strat.category,
+                description=strat.description,
+                timeframe=strat.timeframe,
+                supported_assets=[a.value for a in strat.supported_assets],
                 enabled=strat.enabled,
-                version=strat.version,
+                version=1,
+                rules=strat.rules,
                 params=strat.params,
                 source=source,
                 note=note,
-                record_version=True,
+                record_revision=True,
             )
         return strat.to_info()
+
+    def revise_custom_strategy(
+        self,
+        strategy_id: str,
+        rules: Optional[dict[str, Any]] = None,
+        params: Optional[dict[str, Any]] = None,
+        name: Optional[str] = None,
+        category: Optional[str] = None,
+        description: Optional[str] = None,
+        timeframe: Optional[str] = None,
+        source: str = "manual",
+        note: str = "Strategy revision",
+    ) -> StrategyInfo:
+        from meridian.strategies.builder import CustomRuleStrategy, validate_strategy_rules
+
+        strat = self.get(strategy_id)
+        if not isinstance(strat, CustomRuleStrategy):
+            raise ValueError(f"Strategy '{strategy_id}' is built-in; update params or create a custom copy")
+
+        if rules is not None:
+            strat.rules = validate_strategy_rules(rules)
+        if params is not None:
+            strat.update_params(params)
+        if name is not None:
+            strat.name = name
+        if category is not None:
+            strat.category = category
+        if description is not None:
+            strat.description = description
+        if timeframe is not None:
+            strat.timeframe = timeframe
+        strat.version += 1
+
+        if self.db:
+            self.db.save_custom_strategy(
+                strategy_id=strat.strategy_id,
+                name=strat.name,
+                category=strat.category,
+                description=strat.description,
+                timeframe=strat.timeframe,
+                supported_assets=[a.value for a in strat.supported_assets],
+                enabled=strat.enabled,
+                version=strat.version,
+                rules=strat.rules,
+                params=strat.params,
+                source=source,
+                note=note,
+                record_revision=True,
+            )
+        return strat.to_info()
+
+    def delete_custom_strategy(self, strategy_id: str) -> bool:
+        from meridian.strategies.builder import CustomRuleStrategy
+
+        strat = self.get(strategy_id)
+        if not isinstance(strat, CustomRuleStrategy):
+            raise ValueError(f"Cannot delete built-in strategy '{strategy_id}'")
+        self._strategies.pop(strategy_id, None)
+        if self.db:
+            return self.db.delete_custom_strategy(strategy_id)
+        return True
 
     def rollback(self, strategy_id: str, target_version: int) -> StrategyInfo:
         if not self.db:
             raise RuntimeError("Database required for strategy rollback")
+        from meridian.strategies.builder import CustomRuleStrategy
+
+        strat = self.get(strategy_id)
+        if isinstance(strat, CustomRuleStrategy):
+            rev = self.db.get_custom_strategy_revision(strategy_id, target_version)
+            if not rev:
+                raise ValueError(f"Revision v{target_version} not found for {strategy_id}")
+            strat.rules = rev["rules"]
+            strat.params = {**strat.default_params, **rev["params"]}
+            strat.version += 1
+            self.db.save_custom_strategy(
+                strategy_id=strat.strategy_id,
+                name=strat.name,
+                category=strat.category,
+                description=strat.description,
+                timeframe=strat.timeframe,
+                supported_assets=[a.value for a in strat.supported_assets],
+                enabled=strat.enabled,
+                version=strat.version,
+                rules=strat.rules,
+                params=strat.params,
+                source="rollback",
+                note=f"Rolled back to v{target_version}",
+                record_revision=True,
+            )
+            return strat.to_info()
+
         ver = self.db.get_strategy_version(strategy_id, target_version)
         if not ver:
             raise ValueError(f"Version {target_version} not found for {strategy_id}")
-        strat = self.get(strategy_id)
         strat.params = {**strat.default_params, **ver["params"]}
         strat.version += 1
         self.db.save_strategy_config(
@@ -667,7 +865,11 @@ class StrategyRegistry:
         return strat.to_info()
 
     def list_versions(self, strategy_id: str) -> list[dict[str, Any]]:
-        self.get(strategy_id)
+        strat = self.get(strategy_id)
+        from meridian.strategies.builder import CustomRuleStrategy
+
         if not self.db:
-            return [{"strategy_id": strategy_id, "version": 1, "params": self.get(strategy_id).params, "source": "default", "note": "in-memory"}]
+            return [{"strategy_id": strategy_id, "version": strat.version, "params": strat.params, "source": "default", "note": "in-memory"}]
+        if isinstance(strat, CustomRuleStrategy):
+            return self.db.list_custom_strategy_revisions(strategy_id)
         return self.db.list_strategy_versions(strategy_id)

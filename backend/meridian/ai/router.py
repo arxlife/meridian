@@ -153,3 +153,16 @@ class AIHarnessRouter:
         if self.db:
             return self.db.list_ai_invocations(limit=limit)
         return self._memory_history[:limit]
+
+    async def test_harness(self, harness_id: str, live_prompt: bool = False) -> dict[str, Any]:
+        harness = self.get(harness_id)
+        return await harness.test_connection(live_prompt=live_prompt)
+
+    async def test_all(self, live_prompt: bool = False) -> list[dict[str, Any]]:
+        import asyncio
+
+        results = await asyncio.gather(
+            *(h.test_connection(live_prompt=live_prompt) for h in self._harnesses.values())
+        )
+        return list(results)
+

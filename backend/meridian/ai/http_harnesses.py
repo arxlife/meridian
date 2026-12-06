@@ -128,6 +128,74 @@ class _OpenAICompatHarness(AIHarness):
                 created_at=now,
             )
 
+    async def test_connection(self, live_prompt: bool = False) -> dict[str, Any]:
+        started = time.perf_counter()
+        if self.require_api_key and not self.api_key:
+            return {
+                "harness_id": self.harness_id,
+                "display_name": self.display_name,
+                "kind": self.kind,
+                "ok": False,
+                "status": "missing_api_key",
+                "endpoint": self.base_url,
+                "latency_ms": 0.0,
+                "detail": f"Configure API key for {self.display_name} in Settings & Vault",
+            }
+
+        headers = {"Content-Type": "application/json", **self.extra_headers}
+        if self.api_key:
+            headers["Authorization"] = f"Bearer {self.api_key}"
+
+        try:
+            async with httpx.AsyncClient(timeout=6.0) as client:
+                r = await client.get(f"{self.base_url}/models", headers=headers)
+            elapsed = round((time.perf_counter() - started) * 1000.0, 2)
+            if r.status_code >= 400:
+                return {
+                    "harness_id": self.harness_id,
+                    "display_name": self.display_name,
+                    "kind": self.kind,
+                    "ok": False,
+                    "status": f"http_{r.status_code}",
+                    "endpoint": self.base_url,
+                    "latency_ms": elapsed,
+                    "detail": r.text[:200],
+                }
+            data = r.json()
+            models = data.get("data", []) if isinstance(data, dict) else []
+            out: dict[str, Any] = {
+                "harness_id": self.harness_id,
+                "display_name": self.display_name,
+                "kind": self.kind,
+                "ok": True,
+                "status": "connected",
+                "endpoint": self.base_url,
+                "model_count": len(models),
+                "latency_ms": elapsed,
+                "detail": f"Models endpoint reachable ({len(models)} models)",
+            }
+            if live_prompt:
+                resp = await self.complete("Reply with OK.", max_tokens=16, temperature=0.0)
+                out["ok"] = resp.ok
+                out["latency_ms"] = resp.latency_ms
+                out["reply_preview"] = resp.content[:120]
+                if not resp.ok:
+                    out["status"] = "prompt_failed"
+                    out["detail"] = resp.error or "Completion error"
+            return out
+        except Exception as exc:
+            elapsed = round((time.perf_counter() - started) * 1000.0, 2)
+            return {
+                "harness_id": self.harness_id,
+                "display_name": self.display_name,
+                "kind": self.kind,
+                "ok": False,
+                "status": "unreachable",
+                "endpoint": self.base_url,
+                "latency_ms": elapsed,
+                "detail": str(exc),
+            }
+
 
 class OpenRouterHarness(_OpenAICompatHarness):
     def __init__(self, getenv: Callable[[str, str], str] = os.getenv) -> None:

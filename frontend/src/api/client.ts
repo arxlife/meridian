@@ -1,9 +1,18 @@
 import type {
   AIHarnessInfo,
+  AIHarnessTestResult,
   AIResponse,
+  BacktestConfig,
+  BacktestJob,
+  BacktestProgressEvent,
+  BacktestResult,
+  BacktestRunSummary,
   Bar,
   BrokerAdapterInfo,
+  CustomStrategyRules,
+  DatasetInfo,
   EngineStatus,
+  InstrumentLookupItem,
   NewsItem,
   OptionChainRow,
   OptionGreeksResult,
@@ -14,9 +23,12 @@ import type {
   SentimentSummary,
   SettingsPayload,
   SnapshotFrame,
+  StrategyAIAssistResponse,
   StrategyInfo,
   StrategySignal,
+  Timeframe,
   WalkForwardResult,
+  WatchlistInfo,
   WebhookEvent,
 } from "../types/meridian";
 
@@ -61,7 +73,8 @@ export const api = {
     }),
 
   getQuotes: () => req<Quote[]>("/api/market/quotes"),
-  getBars: (symbol: string, limit = 160) => req<Bar[]>(`/api/market/bars/${encodeURIComponent(symbol)}?limit=${limit}`),
+  getBars: (symbol: string, limit = 240, timeframe: Timeframe = "1h") =>
+    req<Bar[]>(`/api/market/bars/${encodeURIComponent(symbol)}?limit=${limit}&timeframe=${timeframe}`),
 
   getPortfolio: () => req<SnapshotFrame>("/api/portfolio"),
   previewRiskSize: (symbol: string, side: OrderSide) =>
@@ -190,11 +203,135 @@ export const api = {
     req<SettingsPayload>(`/api/settings/${encodeURIComponent(key)}`, { method: "DELETE" }),
   generateWebhookSecret: () =>
     req<SettingsPayload>("/api/settings/generate-webhook-secret", { method: "POST" }),
+
+  // Dynamic Instruments & Categorized Watchlists
+  lookupInstruments: (query: string, broker = "auto") =>
+    req<InstrumentLookupItem[]>(
+      `/api/instruments/lookup?query=${encodeURIComponent(query)}&broker=${encodeURIComponent(broker)}`
+    ),
+  addInstrument: (payload: {
+    symbol: string;
+    name?: string;
+    asset_class?: string;
+    exchange?: string;
+    contract_multiplier?: number;
+    spread_bps?: number;
+    base_price?: number;
+    annual_vol?: number;
+    pair_benchmark?: string | null;
+    watchlist_id?: string | null;
+    fetch_real?: boolean;
+  }) => req<{ quote: Quote; watchlists: WatchlistInfo[] }>("/api/instruments", { method: "POST", body: JSON.stringify(payload) }),
+  deleteInstrument: (symbol: string) =>
+    req<{ removed: string; quotes: Quote[]; watchlists: WatchlistInfo[] }>(
+      `/api/instruments/${encodeURIComponent(symbol)}`,
+      { method: "DELETE" }
+    ),
+
+  getWatchlists: (category?: string) =>
+    req<WatchlistInfo[]>(category ? `/api/watchlists?category=${encodeURIComponent(category)}` : "/api/watchlists"),
+  createWatchlist: (payload: {
+    watchlist_id?: string;
+    name: string;
+    category: "custom" | "paper" | "live";
+    description?: string;
+    symbols?: string[];
+  }) => req<WatchlistInfo>("/api/watchlists", { method: "POST", body: JSON.stringify(payload) }),
+  deleteWatchlist: (watchlistId: string) =>
+    req<{ deleted: string; watchlists: WatchlistInfo[] }>(`/api/watchlists/${encodeURIComponent(watchlistId)}`, {
+      method: "DELETE",
+    }),
+  addWatchlistSymbol: (watchlistId: string, symbol: string) =>
+    req<WatchlistInfo>(`/api/watchlists/${encodeURIComponent(watchlistId)}/symbols`, {
+      method: "POST",
+      body: JSON.stringify({ symbol }),
+    }),
+  removeWatchlistSymbol: (watchlistId: string, symbol: string) =>
+    req<WatchlistInfo>(
+      `/api/watchlists/${encodeURIComponent(watchlistId)}/symbols/${encodeURIComponent(symbol)}`,
+      { method: "DELETE" }
+    ),
+
+  // Market Data Vault & Download
+  getDatasets: () => req<DatasetInfo[]>("/api/data/datasets"),
+  fetchMarketData: (payload: { symbol: string; timeframe: Timeframe; limit: number; source: string }) =>
+    req<{ symbol: string; timeframe: string; source: string; bar_count: number; start_ts?: string; end_ts?: string }>(
+      "/api/data/fetch",
+      { method: "POST", body: JSON.stringify(payload) }
+    ),
+  importMarketData: (payload: { symbol: string; timeframe: Timeframe; csv_text?: string; bars?: Bar[] }) =>
+    req<{ symbol: string; timeframe: string; imported: number }>("/api/data/import", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
+  downloadDataUrl: (symbol: string, timeframe: string, format: "csv" | "json" = "csv") =>
+    `/api/data/download/${encodeURIComponent(symbol)}?timeframe=${encodeURIComponent(timeframe)}&format=${format}&limit=2000`,
+
+  // AI / CLI Harness Diagnostics
+  testAIHarness: (harnessId: string, livePrompt = false) =>
+    req<AIHarnessTestResult>(`/api/ai/harnesses/${encodeURIComponent(harnessId)}/test`, {
+      method: "POST",
+      body: JSON.stringify({ live_prompt: livePrompt }),
+    }),
+  testAllAIHarnesses: (livePrompt = false) =>
+    req<AIHarnessTestResult[]>("/api/ai/harnesses/test-all", {
+      method: "POST",
+      body: JSON.stringify({ live_prompt: livePrompt }),
+    }),
+
+  // Custom Strategy Builder & AI Assistance
+  createCustomStrategy: (payload: {
+    name: string;
+    rules: CustomStrategyRules;
+    params?: Record<string, number | string>;
+    category?: string;
+    description?: string;
+    timeframe?: string;
+    supported_assets?: string[];
+    source?: string;
+    note?: string;
+  }) => req<StrategyInfo>("/api/strategies/custom", { method: "POST", body: JSON.stringify(payload) }),
+  reviseCustomStrategy: (
+    strategyId: string,
+    payload: {
+      rules?: CustomStrategyRules;
+      params?: Record<string, number | string>;
+      name?: string;
+      category?: string;
+      description?: string;
+      timeframe?: string;
+      source?: string;
+      note?: string;
+    }
+  ) =>
+    req<StrategyInfo>(`/api/strategies/custom/${encodeURIComponent(strategyId)}`, {
+      method: "PUT",
+      body: JSON.stringify(payload),
+    }),
+  deleteCustomStrategy: (strategyId: string) =>
+    req<{ deleted: string }>(`/api/strategies/custom/${encodeURIComponent(strategyId)}`, { method: "DELETE" }),
+  aiAssistStrategy: (payload: {
+    prompt: string;
+    strategy_id?: string | null;
+    harness_id?: string | null;
+    backtest_summary?: Record<string, unknown> | null;
+  }) => req<StrategyAIAssistResponse>("/api/strategies/ai-assist", { method: "POST", body: JSON.stringify(payload) }),
+
+  // Backtesting Engine
+  runBacktest: (cfg: BacktestConfig, sync = false) =>
+    req<BacktestJob | BacktestResult>(`/api/backtest/run?sync=${sync ? "true" : "false"}`, {
+      method: "POST",
+      body: JSON.stringify(cfg),
+    }),
+  getBacktestJob: (jobId: string) => req<BacktestJob>(`/api/backtest/jobs/${encodeURIComponent(jobId)}`),
+  getBacktestRuns: (limit = 30) => req<BacktestRunSummary[]>(`/api/backtest/runs?limit=${limit}`),
+  getBacktestRun: (runId: string) => req<BacktestRunSummary & { result?: BacktestResult | null }>(`/api/backtest/runs/${encodeURIComponent(runId)}`),
 };
 
 export function createMeridianSocket(
   onFrame: (frame: SnapshotFrame) => void,
-  onStatusChange: (connected: boolean) => void
+  onStatusChange: (connected: boolean) => void,
+  onProgress?: (msg: BacktestProgressEvent) => void
 ): () => void {
   let closedByCaller = false;
   let ws: WebSocket | null = null;
@@ -221,6 +358,8 @@ export function createMeridianSocket(
         const data = JSON.parse(ev.data);
         if (data && data.type === "snapshot") {
           onFrame(data as SnapshotFrame);
+        } else if (data && data.type === "backtest_progress" && onProgress) {
+          onProgress(data as BacktestProgressEvent);
         }
       } catch {
         // ignore heartbeat/non-snapshot frames

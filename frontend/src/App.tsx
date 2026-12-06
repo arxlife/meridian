@@ -6,11 +6,13 @@ import { NewsView } from "./components/NewsView";
 import { OptionsView } from "./components/OptionsView";
 import { SettingsView } from "./components/SettingsView";
 import { Sidebar, type NavTab } from "./components/Sidebar";
+import { BacktestView } from "./components/BacktestView";
 import { StrategiesLabView } from "./components/StrategiesLabView";
 import { TerminalView } from "./components/TerminalView";
 import { TopBar } from "./components/TopBar";
 import type {
   AccountSnapshot,
+  BacktestProgressEvent,
   Bar,
   BrokerAdapterInfo,
   EngineStatus,
@@ -19,6 +21,8 @@ import type {
   Order,
   Position,
   Quote,
+  Timeframe,
+  WatchlistInfo,
 } from "./types/meridian";
 
 export const App: React.FC = () => {
@@ -28,7 +32,10 @@ export const App: React.FC = () => {
   const [account, setAccount] = useState<AccountSnapshot | null>(null);
   const [quotes, setQuotes] = useState<Quote[]>([]);
   const [selectedSymbol, setSelectedSymbol] = useState("SPY");
+  const [timeframe, setTimeframe] = useState<Timeframe>("1h");
+  const [watchlists, setWatchlists] = useState<WatchlistInfo[]>([]);
   const [bars, setBars] = useState<Bar[]>([]);
+  const [btProgress, setBtProgress] = useState<BacktestProgressEvent | null>(null);
   const [positions, setPositions] = useState<Position[]>([]);
   const [orders, setOrders] = useState<Order[]>([]);
   const [fills, setFills] = useState<Fill[]>([]);
@@ -61,22 +68,32 @@ export const App: React.FC = () => {
     }
   }, [notify]);
 
-  const refreshBars = useCallback(async (sym: string) => {
+  const refreshBars = useCallback(async (sym: string, tf: Timeframe = "1h") => {
     try {
-      const data = await api.getBars(sym, 160);
+      const data = await api.getBars(sym, 240, tf);
       setBars(data);
     } catch {
       // ignore missing symbol while switching
     }
   }, []);
 
-  useEffect(() => {
-    void refreshState();
-  }, [refreshState]);
+  const refreshWatchlists = useCallback(async () => {
+    try {
+      const wls = await api.getWatchlists();
+      setWatchlists(wls);
+    } catch {
+      // ignore initial boot race
+    }
+  }, []);
 
   useEffect(() => {
-    void refreshBars(selectedSymbol);
-  }, [selectedSymbol, status?.tick_count, refreshBars]);
+    void refreshState();
+    void refreshWatchlists();
+  }, [refreshState, refreshWatchlists]);
+
+  useEffect(() => {
+    void refreshBars(selectedSymbol, timeframe);
+  }, [selectedSymbol, timeframe, status?.tick_count, refreshBars]);
 
   useEffect(() => {
     const disconnect = createMeridianSocket(
@@ -89,7 +106,8 @@ export const App: React.FC = () => {
         setFills(frame.fills);
         setEquityCurve(frame.equity_curve);
       },
-      (connected) => setWsConnected(connected)
+      (connected) => setWsConnected(connected),
+      (prog) => setBtProgress(prog)
     );
     return disconnect;
   }, []);
@@ -173,6 +191,10 @@ export const App: React.FC = () => {
             selectedSymbol={selectedSymbol}
             onSelectSymbol={setSelectedSymbol}
             bars={bars}
+            timeframe={timeframe}
+            onTimeframeChange={setTimeframe}
+            watchlists={watchlists}
+            onWatchlistsChange={refreshWatchlists}
             positions={positions}
             orders={orders}
             fills={fills}
@@ -185,6 +207,7 @@ export const App: React.FC = () => {
         )}
 
         {activeTab === "strategies" && <StrategiesLabView quotes={quotes} onNotify={notify} />}
+        {activeTab === "backtest" && <BacktestView quotes={quotes} btProgress={btProgress} onNotify={notify} />}
 
         {activeTab === "options" && <OptionsView selectedSymbol={selectedSymbol} quotes={quotes} onNotify={notify} />}
 

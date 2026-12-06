@@ -30,3 +30,7 @@ class AIHarness(ABC):
         max_tokens: int = 800,
     ) -> AIResponse:
         """Execute completion and return structured AIResponse."""
+
+    @abstractmethod
+    async def test_connection(self, live_prompt: bool = False) -> dict[str, Any]:
+        """Verify harness reachability, auth/binary availability, and optional live prompt roundtrip."""

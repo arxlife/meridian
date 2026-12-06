@@ -15,6 +15,7 @@ from meridian.adapters.tradingview import TradingViewWebhookHandler
 from meridian.ai.router import AIHarnessRouter
 from meridian.config import Settings
 from meridian.db import Database
+from meridian.backtest.engine import BacktestEngine
 from meridian.lab.walk_forward import WalkForwardLab
 from meridian.market_data import MarketDataHub
 from meridian.models import (
@@ -95,7 +96,7 @@ class MeridianEngine:
         self.db = Database(self.settings.resolved_db_path)
         self.vault = SettingsVault(self.db, self.settings.resolved_data_dir)
         self._apply_vault_to_settings()
-        self.market_data = MarketDataHub()
+        self.market_data = MarketDataHub(db=self.db)
         self.risk = RiskManager(self.settings)
         self.strategies = StrategyRegistry(db=self.db)
         self.lab = WalkForwardLab(registry=self.strategies, db=self.db)
@@ -121,6 +122,7 @@ class MeridianEngine:
             env_provider=self.vault.resolved_env_map,
         )
         self.ws_hub = WebSocketHub()
+        self.backtester = BacktestEngine(self.strategies, self.market_data, self.db, self.ws_hub)
 
         self._loop_task: Optional[asyncio.Task[None]] = None
         self._running = False
@@ -256,7 +258,14 @@ class MeridianEngine:
             executed_orders: list[dict[str, Any]] = []
 
             if self.autonomous_enabled and not self.kill_switch_active:
-                active_symbols = ["SPY", "QQQ", "NVDA", "BTC-USD", "ETH-USD", "ES", "GC"]
+                target_cat = "paper" if self.adapters.active_broker == "paper" else "live"
+                wls = self.db.list_watchlists(category=target_cat)
+                wl_symbols: list[str] = []
+                for wl in wls:
+                    for sym in wl.get("symbols", []):
+                        if sym not in wl_symbols:
+                            wl_symbols.append(sym)
+                active_symbols = wl_symbols or ["SPY", "QQQ", "NVDA", "BTC-USD", "ETH-USD", "ES", "GC"]
                 pos_map = {p.symbol: p for p in positions}
 
                 for sym in active_symbols:

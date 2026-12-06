@@ -1,6 +1,6 @@
 import React, { useEffect, useState } from "react";
 import { api } from "../api/client";
-import type { AIHarnessInfo, AIResponse, Quote } from "../types/meridian";
+import type { AIHarnessInfo, AIHarnessTestResult, AIResponse, Quote } from "../types/meridian";
 
 interface AIViewProps {
   selectedSymbol: string;
@@ -17,6 +17,9 @@ export const AIView: React.FC<AIViewProps> = ({ selectedSymbol, quotes, onNotify
   const [prompt, setPrompt] = useState("Assess current volatility regime, key support/resistance, and optimal strategy posture.");
   const [running, setRunning] = useState(false);
   const [lastResp, setLastResp] = useState<AIResponse | null>(null);
+  const [livePromptTest, setLivePromptTest] = useState(false);
+  const [testingId, setTestingId] = useState<string | null>(null);
+  const [testResults, setTestResults] = useState<Record<string, AIHarnessTestResult>>({});
 
   const loadData = async () => {
     try {
@@ -31,6 +34,38 @@ export const AIView: React.FC<AIViewProps> = ({ selectedSymbol, quotes, onNotify
   useEffect(() => {
     void loadData();
   }, []);
+
+  const handleTestOne = async (harnessId: string) => {
+    setTestingId(harnessId);
+    try {
+      const res = await api.testAIHarness(harnessId, livePromptTest);
+      setTestResults((prev) => ({ ...prev, [harnessId]: res }));
+      onNotify(`${harnessId}: ${res.ok ? "PASS" : "FAIL"} (${res.latency_ms}ms) — ${res.detail}`, !res.ok);
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : "Harness test failed", true);
+    } finally {
+      setTestingId(null);
+    }
+  };
+
+  const handleTestAll = async () => {
+    setTestingId("all");
+    try {
+      const all = await api.testAllAIHarnesses(livePromptTest);
+      const map: Record<string, AIHarnessTestResult> = {};
+      let passed = 0;
+      for (const r of all) {
+        map[r.harness_id] = r;
+        if (r.ok) passed += 1;
+      }
+      setTestResults(map);
+      onNotify(`Tested ${all.length} harnesses: ${passed} passed, ${all.length - passed} failed/unconfigured`);
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : "Batch harness test failed", true);
+    } finally {
+      setTestingId(null);
+    }
+  };
 
   const handleRunPrompt = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -61,35 +96,78 @@ export const AIView: React.FC<AIViewProps> = ({ selectedSymbol, quotes, onNotify
       <section className="panel" style={{ marginBottom: 12 }}>
         <div className="panel-header">
           <h2 className="panel-title">7 AI & Local CLI Harnesses</h2>
-          <button className="btn btn-sm" onClick={loadData}>
-            Refresh Status
-          </button>
+          <div className="row" style={{ gap: 8 }}>
+            <label className="row" style={{ gap: 4, margin: 0, textTransform: "none", fontSize: 11.5 }}>
+              <input
+                type="checkbox"
+                checked={livePromptTest}
+                onChange={(e) => setLivePromptTest(e.target.checked)}
+              />
+              Live Prompt Test
+            </label>
+            <button
+              type="button"
+              className="btn btn-sm btn-primary"
+              onClick={handleTestAll}
+              disabled={testingId !== null}
+            >
+              {testingId === "all" ? "Testing All..." : "Test All 7 Harnesses"}
+            </button>
+            <button className="btn btn-sm" onClick={loadData}>
+              Refresh Status
+            </button>
+          </div>
         </div>
         <div className="panel-body">
           <div className="three-col-grid" style={{ marginBottom: 0 }}>
-            {harnesses.map((h) => (
-              <div
-                key={h.harness_id}
-                style={{
-                  border: "1px solid var(--border-subtle)",
-                  borderRadius: "var(--radius-md)",
-                  padding: 10,
-                  background: "var(--bg-inset)",
-                }}
-              >
-                <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
-                  <strong>{h.display_name}</strong>
-                  <span className="tag">{h.kind.toUpperCase()}</span>
+            {harnesses.map((h) => {
+              const diag = testResults[h.harness_id];
+              return (
+                <div
+                  key={h.harness_id}
+                  style={{
+                    border: "1px solid var(--border-subtle)",
+                    borderRadius: "var(--radius-md)",
+                    padding: 10,
+                    background: "var(--bg-inset)",
+                  }}
+                >
+                  <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
+                    <strong>{h.display_name}</strong>
+                    <div className="row" style={{ gap: 6 }}>
+                      <span className="tag">{h.kind.toUpperCase()}</span>
+                      <button
+                        type="button"
+                        className="btn btn-sm"
+                        onClick={() => handleTestOne(h.harness_id)}
+                        disabled={testingId !== null}
+                      >
+                        {testingId === h.harness_id ? "..." : "Test"}
+                      </button>
+                    </div>
+                  </div>
+                  <div style={{ marginTop: 6, display: "flex", gap: 6, flexWrap: "wrap" }}>
+                    <span className={`tag ${h.available ? "tag-emerald" : "tag-amber"}`}>{h.status}</span>
+                    <span className="tag mono">{h.default_model}</span>
+                  </div>
+                  <div className="mono muted" style={{ fontSize: 10.5, marginTop: 6 }}>
+                    {h.endpoint || h.binary}
+                  </div>
+                  {diag && (
+                    <div className={`diag-card ${diag.ok ? "diag-pass" : "diag-fail"}`}>
+                      <div className="row" style={{ justifyContent: "space-between" }}>
+                        <strong>{diag.ok ? "PASS" : "FAIL"}</strong>
+                        <span className="mono">{diag.latency_ms}ms</span>
+                      </div>
+                      <div style={{ marginTop: 2 }}>{diag.detail}</div>
+                      {diag.version && <div className="mono muted">ver: {diag.version}</div>}
+                      {diag.live_response && <div className="mono">"{diag.live_response}"</div>}
+                      {diag.error && <div className="mono">{diag.error}</div>}
+                    </div>
+                  )}
                 </div>
-                <div style={{ marginTop: 6, display: "flex", gap: 6, flexWrap: "wrap" }}>
-                  <span className={`tag ${h.available ? "tag-emerald" : "tag-amber"}`}>{h.status}</span>
-                  <span className="tag mono">{h.default_model}</span>
-                </div>
-                <div className="mono muted" style={{ fontSize: 10.5, marginTop: 6 }}>
-                  {h.endpoint || h.binary}
-                </div>
-              </div>
-            ))}
+              );
+            })}
           </div>
         </div>
       </section>

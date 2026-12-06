@@ -6,11 +6,14 @@ import type {
   BrokerAdapterInfo,
   EquityPoint,
   Fill,
+  InstrumentLookupItem,
   Order,
   OrderSide,
   OrderType,
   Position,
   Quote,
+  Timeframe,
+  WatchlistInfo,
 } from "../types/meridian";
 import { PriceChart } from "./PriceChart";
 
@@ -19,6 +22,10 @@ interface TerminalViewProps {
   selectedSymbol: string;
   onSelectSymbol: (sym: string) => void;
   bars: Bar[];
+  timeframe: Timeframe;
+  onTimeframeChange: (tf: Timeframe) => void;
+  watchlists: WatchlistInfo[];
+  onWatchlistsChange: () => Promise<void>;
   positions: Position[];
   orders: Order[];
   fills: Fill[];
@@ -34,6 +41,10 @@ export const TerminalView: React.FC<TerminalViewProps> = ({
   selectedSymbol,
   onSelectSymbol,
   bars,
+  timeframe,
+  onTimeframeChange,
+  watchlists,
+  onWatchlistsChange,
   positions,
   orders,
   fills,
@@ -44,6 +55,20 @@ export const TerminalView: React.FC<TerminalViewProps> = ({
   onNotify,
 }) => {
   const [assetFilter, setAssetFilter] = useState<"all" | AssetClass>("all");
+  const [wlCategory, setWlCategory] = useState<"all" | "paper" | "live" | "custom">("all");
+  const [selectedWlId, setSelectedWlId] = useState<string>("");
+
+  const [showNewWl, setShowNewWl] = useState(false);
+  const [newWlName, setNewWlName] = useState("");
+  const [newWlCat, setNewWlCat] = useState<"custom" | "paper" | "live">("custom");
+
+  const [showLookup, setShowLookup] = useState(false);
+  const [lookupQuery, setLookupQuery] = useState("");
+  const [lookupBroker, setLookupBroker] = useState("auto");
+  const [lookupFetchReal, setLookupFetchReal] = useState(true);
+  const [lookupResults, setLookupResults] = useState<InstrumentLookupItem[]>([]);
+  const [searchingLookup, setSearchingLookup] = useState(false);
+
   const [side, setSide] = useState<OrderSide>("buy");
   const [orderType, setOrderType] = useState<OrderType>("market");
   const [qty, setQty] = useState<string>("10");
@@ -55,9 +80,107 @@ export const TerminalView: React.FC<TerminalViewProps> = ({
   const [blotterTab, setBlotterTab] = useState<"positions" | "orders" | "fills">("positions");
   const [submitting, setSubmitting] = useState(false);
 
-  const filteredQuotes = quotes.filter((q) => assetFilter === "all" || q.asset_class === assetFilter);
+  const catWatchlists = watchlists.filter((w) => wlCategory === "all" || w.category === wlCategory);
+  const activeWatchlist =
+    catWatchlists.find((w) => w.watchlist_id === selectedWlId) ?? (wlCategory === "all" ? undefined : catWatchlists[0]);
+
+  const filteredQuotes = quotes.filter((q) => {
+    if (wlCategory !== "all" && activeWatchlist) {
+      if (!activeWatchlist.symbols.includes(q.symbol)) return false;
+    }
+    return assetFilter === "all" || q.asset_class === assetFilter;
+  });
+
   const currentQuote = quotes.find((q) => q.symbol === selectedSymbol);
   const openPos = positions.find((p) => p.symbol === selectedSymbol);
+  const latestEq = equityCurve.length > 0 ? equityCurve[equityCurve.length - 1] : null;
+
+  const handleSearchLookup = async (e?: React.FormEvent) => {
+    if (e) e.preventDefault();
+    setSearchingLookup(true);
+    try {
+      const items = await api.lookupInstruments(lookupQuery.trim(), lookupBroker);
+      setLookupResults(items);
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : "Lookup failed", true);
+    } finally {
+      setSearchingLookup(false);
+    }
+  };
+
+  const handleAddInstrument = async (item: Partial<InstrumentLookupItem> & { symbol: string }) => {
+    const targetWlId = activeWatchlist?.watchlist_id ?? watchlists[0]?.watchlist_id ?? null;
+    try {
+      await api.addInstrument({
+        symbol: item.symbol.toUpperCase(),
+        name: item.name,
+        asset_class: item.asset_class || "equity",
+        exchange: item.exchange || "CUSTOM",
+        contract_multiplier: item.contract_multiplier ?? 1.0,
+        spread_bps: item.spread_bps ?? 2.5,
+        base_price: item.base_price ?? 100.0,
+        annual_vol: item.annual_vol ?? 0.3,
+        pair_benchmark: item.pair_benchmark ?? null,
+        watchlist_id: targetWlId,
+        fetch_real: lookupFetchReal,
+      });
+      await Promise.all([onRefresh(), onWatchlistsChange()]);
+      onSelectSymbol(item.symbol.toUpperCase());
+      onNotify(`Added ${item.symbol.toUpperCase()}${targetWlId ? ` to ${targetWlId}` : ""}`);
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : "Add symbol failed", true);
+    }
+  };
+
+  const handleRemoveSymbol = async (sym: string, e: React.MouseEvent) => {
+    e.stopPropagation();
+    try {
+      if (wlCategory !== "all" && activeWatchlist) {
+        await api.removeWatchlistSymbol(activeWatchlist.watchlist_id, sym);
+        await onWatchlistsChange();
+        onNotify(`Removed ${sym} from ${activeWatchlist.name}`);
+      } else {
+        await api.deleteInstrument(sym);
+        await Promise.all([onRefresh(), onWatchlistsChange()]);
+        onNotify(`Removed instrument ${sym}`);
+      }
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : "Remove failed", true);
+    }
+  };
+
+  const handleCreateWatchlist = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!newWlName.trim()) return;
+    try {
+      const created = await api.createWatchlist({
+        name: newWlName.trim(),
+        category: newWlCat,
+        description: `Created in ${newWlCat} mode`,
+        symbols: selectedSymbol ? [selectedSymbol] : [],
+      });
+      setNewWlName("");
+      setShowNewWl(false);
+      setWlCategory(created.category);
+      setSelectedWlId(created.watchlist_id);
+      await onWatchlistsChange();
+      onNotify(`Watchlist "${created.name}" (${created.category}) created`);
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : "Create watchlist failed", true);
+    }
+  };
+
+  const handleDeleteWatchlist = async () => {
+    if (!activeWatchlist) return;
+    try {
+      await api.deleteWatchlist(activeWatchlist.watchlist_id);
+      setSelectedWlId("");
+      await onWatchlistsChange();
+      onNotify(`Deleted watchlist "${activeWatchlist.name}"`);
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : "Delete watchlist failed", true);
+    }
+  };
 
   const handleSizePreview = async () => {
     try {
@@ -122,10 +245,76 @@ export const TerminalView: React.FC<TerminalViewProps> = ({
   return (
     <div>
       <div className="terminal-grid">
-        {/* Watchlist */}
+        {/* Watchlists & Broker Lookup */}
         <section className="panel">
           <div className="panel-header">
-            <h2 className="panel-title">Multi-Asset Watchlist</h2>
+            <h2 className="panel-title">Watchlists</h2>
+            <div className="row" style={{ gap: 4 }}>
+              <button
+                type="button"
+                className={`btn btn-sm ${showLookup ? "btn-primary" : ""}`}
+                onClick={() => {
+                  const next = !showLookup;
+                  setShowLookup(next);
+                  if (next && lookupResults.length === 0) void handleSearchLookup();
+                }}
+              >
+                + Symbol
+              </button>
+              <button
+                type="button"
+                className={`btn btn-sm ${showNewWl ? "btn-primary" : ""}`}
+                onClick={() => setShowNewWl((v) => !v)}
+              >
+                + List
+              </button>
+            </div>
+          </div>
+
+          <div className="watchlist-toolbar">
+            <div className="pill-tabs">
+              {(["all", "paper", "live", "custom"] as const).map((cat) => (
+                <button
+                  key={cat}
+                  type="button"
+                  className={`pill-tab ${wlCategory === cat ? "active" : ""}`}
+                  onClick={() => {
+                    setWlCategory(cat);
+                    setSelectedWlId("");
+                  }}
+                >
+                  {cat.toUpperCase()}
+                </button>
+              ))}
+            </div>
+
+            {wlCategory !== "all" && (
+              <div className="row" style={{ gap: 6 }}>
+                <select
+                  value={activeWatchlist?.watchlist_id ?? ""}
+                  onChange={(e) => setSelectedWlId(e.target.value)}
+                  style={{ flex: 1, fontSize: 11.5 }}
+                >
+                  {catWatchlists.length === 0 && <option value="">No lists in category</option>}
+                  {catWatchlists.map((wl) => (
+                    <option key={wl.watchlist_id} value={wl.watchlist_id}>
+                      {wl.name} ({wl.symbols.length})
+                    </option>
+                  ))}
+                </select>
+                {activeWatchlist && (
+                  <button
+                    type="button"
+                    className="btn btn-sm btn-crimson"
+                    onClick={handleDeleteWatchlist}
+                    title="Delete watchlist"
+                  >
+                    Del
+                  </button>
+                )}
+              </div>
+            )}
+
             <div className="pill-tabs">
               {(["all", "equity", "crypto", "futures", "forex"] as const).map((cls) => (
                 <button
@@ -139,6 +328,104 @@ export const TerminalView: React.FC<TerminalViewProps> = ({
               ))}
             </div>
           </div>
+
+          {/* New Categorized Watchlist Drawer */}
+          {showNewWl && (
+            <form className="lookup-box" onSubmit={handleCreateWatchlist}>
+              <input
+                type="text"
+                placeholder="New watchlist name..."
+                value={newWlName}
+                onChange={(e) => setNewWlName(e.target.value)}
+                required
+              />
+              <div className="row" style={{ gap: 6 }}>
+                <select value={newWlCat} onChange={(e) => setNewWlCat(e.target.value as "custom" | "paper" | "live")}>
+                  <option value="custom">Custom Watchlist</option>
+                  <option value="paper">Paper Trading</option>
+                  <option value="live">Live Trading</option>
+                </select>
+                <button type="submit" className="btn btn-sm btn-emerald">
+                  Create
+                </button>
+              </div>
+            </form>
+          )}
+
+          {/* Dynamic Broker Lookup Drawer */}
+          {showLookup && (
+            <div className="lookup-box">
+              <form onSubmit={handleSearchLookup} className="row" style={{ gap: 4 }}>
+                <input
+                  type="text"
+                  placeholder="Lookup ticker or crypto (e.g. TSLA, AVAX)..."
+                  value={lookupQuery}
+                  onChange={(e) => setLookupQuery(e.target.value)}
+                  style={{ flex: 1 }}
+                />
+                <button type="submit" className="btn btn-sm btn-primary" disabled={searchingLookup}>
+                  {searchingLookup ? "..." : "Find"}
+                </button>
+              </form>
+              <div className="row" style={{ justifyContent: "space-between", fontSize: 11 }}>
+                <select value={lookupBroker} onChange={(e) => setLookupBroker(e.target.value)} style={{ width: 110 }}>
+                  <option value="auto">All Brokers</option>
+                  <option value="kraken">Kraken</option>
+                  <option value="alpaca">Alpaca</option>
+                  <option value="ibkr">IBKR</option>
+                </select>
+                <label className="row" style={{ gap: 4, margin: 0, textTransform: "none" }}>
+                  <input
+                    type="checkbox"
+                    checked={lookupFetchReal}
+                    onChange={(e) => setLookupFetchReal(e.target.checked)}
+                  />
+                  Fetch real bars
+                </label>
+                {lookupQuery.trim() && (
+                  <button
+                    type="button"
+                    className="btn btn-sm btn-emerald"
+                    onClick={() => handleAddInstrument({ symbol: lookupQuery.trim().toUpperCase() })}
+                  >
+                    + Raw
+                  </button>
+                )}
+              </div>
+              <div className="lookup-results">
+                {lookupResults.slice(0, 20).map((item) => (
+                  <div
+                    key={`${item.symbol}-${item.source}`}
+                    style={{
+                      display: "flex",
+                      justifyContent: "space-between",
+                      alignItems: "center",
+                      padding: "5px 8px",
+                      borderBottom: "1px solid var(--border-subtle)",
+                    }}
+                  >
+                    <div>
+                      <strong className="mono">{item.symbol}</strong>{" "}
+                      <span className="muted" style={{ fontSize: 10.5 }}>
+                        {item.exchange} · {item.asset_class}
+                      </span>
+                      <div className="muted" style={{ fontSize: 10 }}>
+                        {item.name} ({item.source})
+                      </div>
+                    </div>
+                    <button
+                      type="button"
+                      className="btn btn-sm btn-emerald"
+                      onClick={() => handleAddInstrument(item)}
+                    >
+                      Add
+                    </button>
+                  </div>
+                ))}
+              </div>
+            </div>
+          )}
+
           <div className="table-wrap scroll-list">
             <table>
               <thead>
@@ -147,6 +434,7 @@ export const TerminalView: React.FC<TerminalViewProps> = ({
                   <th>Last</th>
                   <th>Chg%</th>
                   <th>ATR</th>
+                  <th />
                 </tr>
               </thead>
               <tbody>
@@ -166,6 +454,17 @@ export const TerminalView: React.FC<TerminalViewProps> = ({
                       {q.change_pct.toFixed(2)}%
                     </td>
                     <td className="mono muted">{q.atr.toFixed(2)}</td>
+                    <td>
+                      <button
+                        type="button"
+                        className="btn btn-sm"
+                        style={{ padding: "1px 5px", fontSize: 10 }}
+                        onClick={(e) => handleRemoveSymbol(q.symbol, e)}
+                        title={activeWatchlist ? `Remove ${q.symbol} from ${activeWatchlist.name}` : `Delete ${q.symbol}`}
+                      >
+                        ×
+                      </button>
+                    </td>
                   </tr>
                 ))}
               </tbody>
@@ -173,8 +472,44 @@ export const TerminalView: React.FC<TerminalViewProps> = ({
           </div>
         </section>
 
-        {/* Chart */}
-        <PriceChart symbol={selectedSymbol} bars={bars} position={openPos} equityCurve={equityCurve} />
+        {/* Pro Interactive Chart Panel */}
+        <section className="panel" style={{ overflow: "hidden" }}>
+          <PriceChart
+            symbol={selectedSymbol}
+            bars={bars}
+            timeframe={timeframe}
+            onTimeframeChange={onTimeframeChange}
+          />
+          <div
+            style={{
+              display: "flex",
+              justifyContent: "space-between",
+              padding: "6px 10px",
+              borderTop: "1px solid var(--border-subtle)",
+              background: "var(--bg-inset)",
+              fontSize: 11,
+            }}
+            className="mono"
+          >
+            <span>
+              {openPos ? (
+                <>
+                  Open {openPos.side.toUpperCase()} {openPos.qty} @ {openPos.avg_entry_price.toFixed(2)} ·{" "}
+                  <span className={openPos.unrealized_pnl >= 0 ? "pos" : "neg"}>
+                    uPnL {openPos.unrealized_pnl >= 0 ? "+" : ""}${openPos.unrealized_pnl.toFixed(2)}
+                  </span>
+                </>
+              ) : (
+                <span className="muted">Flat on {selectedSymbol}</span>
+              )}
+            </span>
+            {latestEq && (
+              <span className="muted">
+                Equity ${latestEq.equity.toLocaleString()} · DD {latestEq.drawdown_pct.toFixed(2)}%
+              </span>
+            )}
+          </div>
+        </section>
 
         {/* Order Ticket */}
         <section className="panel">

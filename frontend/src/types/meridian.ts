@@ -1,6 +1,7 @@
 export type AssetClass = "equity" | "crypto" | "futures" | "options" | "forex";
 export type OrderSide = "buy" | "sell";
 export type OrderType = "market" | "limit" | "stop" | "stop_limit";
+export type Timeframe = "1m" | "5m" | "15m" | "1h" | "4h" | "1d";
 
 export interface Bar {
   symbol: string;
@@ -131,6 +132,9 @@ export interface StrategyInfo {
   default_params: Record<string, number | string>;
   param_grid: Record<string, Array<number | string>>;
   supported_assets: AssetClass[];
+  is_custom?: boolean;
+  timeframe?: string;
+  rules?: CustomStrategyRules | null;
 }
 
 export interface StrategySignal {
@@ -331,3 +335,218 @@ export interface SettingsPayload {
   harnesses?: AIHarnessInfo[];
 }
 
+
+export interface WatchlistInfo {
+  watchlist_id: string;
+  name: string;
+  category: "custom" | "paper" | "live";
+  description: string;
+  symbols: string[];
+  created_at: string;
+}
+
+export interface InstrumentLookupItem {
+  symbol: string;
+  name: string;
+  asset_class: AssetClass;
+  exchange: string;
+  contract_multiplier: number;
+  spread_bps: number;
+  base_price: number;
+  annual_vol: number;
+  pair_benchmark?: string | null;
+  source: string;
+}
+
+export interface DatasetInfo {
+  symbol: string;
+  timeframe: string;
+  source: string;
+  bar_count: number;
+  start_ts: string;
+  end_ts: string;
+}
+
+export interface AIHarnessTestResult {
+  harness_id: string;
+  name?: string;
+  kind?: string;
+  ok: boolean;
+  configured?: boolean;
+  available?: boolean;
+  latency_ms: number;
+  model?: string;
+  detail: string;
+  binary?: string | null;
+  version?: string | null;
+  error?: string | null;
+  live_response?: string | null;
+}
+
+export interface RuleOperand {
+  indicator: string;
+  period?: number;
+  fast?: number;
+  slow?: number;
+  signal?: number;
+  std_mult?: number;
+  value?: number;
+}
+
+export interface RuleCondition {
+  left: RuleOperand;
+  op: ">" | ">=" | "<" | "<=" | "crosses_above" | "crosses_below";
+  right: RuleOperand;
+}
+
+export interface CustomStrategyRules {
+  entry_long_logic: "all" | "any";
+  entry_long: RuleCondition[];
+  entry_short_logic: "all" | "any";
+  entry_short: RuleCondition[];
+  exit_long?: RuleCondition[];
+  exit_short?: RuleCondition[];
+}
+
+export interface StrategyAIAssistResponse {
+  source: string;
+  harness_id: string;
+  ai_used: boolean;
+  draft: {
+    name: string;
+    category: string;
+    timeframe: string;
+    description: string;
+    params: Record<string, number | string>;
+    rules: CustomStrategyRules;
+    rationale: string;
+  };
+}
+
+export interface ChartTradeMarker {
+  bar_idx: number;
+  timestamp: string;
+  price: number;
+  side: "buy" | "sell" | "exit";
+  label?: string;
+}
+
+export interface BacktestConfig {
+  strategy_id: string;
+  symbol: string;
+  timeframe: Timeframe;
+  data_source: "auto" | "recorded" | "live_buffer";
+  start_ts?: string | null;
+  end_ts?: string | null;
+  initial_capital: number;
+  position_size_pct: number;
+  commission_bps: number;
+  slippage_bps: number;
+  atr_sl_mult: number;
+  atr_tp_mult: number;
+  use_trailing_stop: boolean;
+  trailing_atr_mult: number;
+  breakeven_trigger_r: number;
+  allow_short: boolean;
+  limit_bars: number;
+  params?: Record<string, number | string>;
+}
+
+export interface BacktestTrade {
+  trade_id: number;
+  side: "long" | "short";
+  qty: number;
+  entry_time: string;
+  exit_time: string;
+  entry_idx: number;
+  exit_idx: number;
+  entry_price: number;
+  exit_price: number;
+  net_pnl: number;
+  return_pct: number;
+  fees: number;
+  exit_reason: string;
+}
+
+export interface BacktestEquityPoint {
+  timestamp: string;
+  equity: number;
+  benchmark_equity: number;
+  drawdown_pct: number;
+}
+
+export interface BacktestMetrics {
+  initial_capital: number;
+  final_equity: number;
+  net_pnl: number;
+  total_return_pct: number;
+  buy_and_hold_return_pct: number;
+  sharpe: number;
+  sortino: number;
+  calmar: number;
+  max_drawdown_pct: number;
+  win_rate: number;
+  profit_factor: number;
+  expectancy: number;
+  avg_win: number;
+  avg_loss: number;
+  total_fees: number;
+  trade_count: number;
+  exposure_pct: number;
+}
+
+export interface BacktestResult {
+  run_id: string;
+  strategy_id: string;
+  strategy_name: string;
+  symbol: string;
+  timeframe: string;
+  data_source: string;
+  bar_count: number;
+  status: string;
+  progress_pct: number;
+  config: BacktestConfig;
+  metrics: BacktestMetrics;
+  equity_curve: BacktestEquityPoint[];
+  trades: BacktestTrade[];
+  bars: Bar[];
+  created_at?: string;
+  completed_at?: string;
+}
+
+export interface BacktestJob {
+  run_id: string;
+  strategy_id: string;
+  symbol: string;
+  timeframe: string;
+  status: "running" | "completed" | "failed";
+  progress_pct: number;
+  current_bar?: number;
+  total_bars?: number;
+  config: BacktestConfig;
+  result?: BacktestResult | null;
+  error?: string | null;
+  created_at: string;
+}
+
+export interface BacktestRunSummary {
+  run_id: string;
+  strategy_id: string;
+  symbol: string;
+  timeframe: string;
+  status: string;
+  progress_pct: number;
+  config: BacktestConfig;
+  metrics?: BacktestMetrics | null;
+  created_at: string;
+  completed_at?: string | null;
+}
+
+export interface BacktestProgressEvent {
+  type: "backtest_progress";
+  run_id: string;
+  progress_pct: number;
+  current_bar?: number;
+  total_bars?: number;
+  status: string;
+}

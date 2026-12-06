@@ -12,6 +12,7 @@ from typing import Any, Optional
 from meridian.models import (
     AIResponse,
     AssetClass,
+    Bar,
     Fill,
     NewsItem,
     Order,
@@ -216,6 +217,91 @@ class Database:
                 description TEXT NOT NULL DEFAULT '',
                 updated_at TEXT NOT NULL
             );
+
+            CREATE TABLE IF NOT EXISTS market_bars (
+                symbol TEXT NOT NULL,
+                timeframe TEXT NOT NULL,
+                timestamp TEXT NOT NULL,
+                open REAL NOT NULL,
+                high REAL NOT NULL,
+                low REAL NOT NULL,
+                close REAL NOT NULL,
+                volume REAL NOT NULL,
+                source TEXT NOT NULL DEFAULT 'recorded',
+                PRIMARY KEY (symbol, timeframe, timestamp)
+            );
+            CREATE INDEX IF NOT EXISTS idx_market_bars_sym_tf_ts ON market_bars(symbol, timeframe, timestamp ASC);
+
+            CREATE TABLE IF NOT EXISTS instruments (
+                symbol TEXT PRIMARY KEY,
+                name TEXT NOT NULL,
+                asset_class TEXT NOT NULL,
+                exchange TEXT NOT NULL DEFAULT '',
+                contract_multiplier REAL NOT NULL DEFAULT 1.0,
+                spread_bps REAL NOT NULL DEFAULT 2.5,
+                base_price REAL NOT NULL DEFAULT 100.0,
+                annual_vol REAL NOT NULL DEFAULT 0.25,
+                pair_benchmark TEXT,
+                source TEXT NOT NULL DEFAULT 'custom',
+                created_at TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS watchlists (
+                watchlist_id TEXT PRIMARY KEY,
+                name TEXT NOT NULL,
+                category TEXT NOT NULL DEFAULT 'custom',
+                description TEXT NOT NULL DEFAULT '',
+                created_at TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS watchlist_symbols (
+                watchlist_id TEXT NOT NULL,
+                symbol TEXT NOT NULL,
+                added_at TEXT NOT NULL,
+                PRIMARY KEY (watchlist_id, symbol),
+                FOREIGN KEY (watchlist_id) REFERENCES watchlists(watchlist_id) ON DELETE CASCADE
+            );
+
+            CREATE TABLE IF NOT EXISTS custom_strategies (
+                strategy_id TEXT PRIMARY KEY,
+                name TEXT NOT NULL,
+                category TEXT NOT NULL,
+                description TEXT NOT NULL,
+                timeframe TEXT NOT NULL DEFAULT '1h',
+                supported_assets_json TEXT NOT NULL,
+                enabled INTEGER NOT NULL DEFAULT 1,
+                version INTEGER NOT NULL DEFAULT 1,
+                rules_json TEXT NOT NULL,
+                params_json TEXT NOT NULL,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS custom_strategy_revisions (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                strategy_id TEXT NOT NULL,
+                version INTEGER NOT NULL,
+                rules_json TEXT NOT NULL,
+                params_json TEXT NOT NULL,
+                source TEXT NOT NULL,
+                note TEXT NOT NULL DEFAULT '',
+                created_at TEXT NOT NULL,
+                UNIQUE(strategy_id, version)
+            );
+
+            CREATE TABLE IF NOT EXISTS backtest_runs (
+                run_id TEXT PRIMARY KEY,
+                strategy_id TEXT NOT NULL,
+                symbol TEXT NOT NULL,
+                timeframe TEXT NOT NULL,
+                status TEXT NOT NULL,
+                progress_pct REAL NOT NULL DEFAULT 0.0,
+                config_json TEXT NOT NULL,
+                result_json TEXT,
+                created_at TEXT NOT NULL,
+                completed_at TEXT
+            );
+            CREATE INDEX IF NOT EXISTS idx_backtest_runs_created ON backtest_runs(created_at DESC);
             """
         )
         self._conn.commit()
@@ -951,4 +1037,520 @@ class Database:
             cur = self._conn.execute("DELETE FROM app_settings WHERE key = ?", (key,))
             self._conn.commit()
             return cur.rowcount > 0
+
+    # --- Market Bars Data Vault ---
+
+    def upsert_market_bars(
+        self,
+        symbol: str,
+        timeframe: str,
+        bars: list[Bar],
+        source: str = "recorded",
+    ) -> int:
+        if not bars:
+            return 0
+        sym = symbol.upper()
+        tf = timeframe.lower()
+        rows = [
+            (
+                sym,
+                tf,
+                b.timestamp,
+                float(b.open),
+                float(b.high),
+                float(b.low),
+                float(b.close),
+                float(b.volume),
+                source,
+            )
+            for b in bars
+        ]
+        with self._lock:
+            self._conn.executemany(
+                """
+                INSERT INTO market_bars (
+                    symbol, timeframe, timestamp, open, high, low, close, volume, source
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(symbol, timeframe, timestamp) DO UPDATE SET
+                    open = excluded.open,
+                    high = excluded.high,
+                    low = excluded.low,
+                    close = excluded.close,
+                    volume = excluded.volume,
+                    source = excluded.source
+                """,
+                rows,
+            )
+            self._conn.commit()
+        return len(rows)
+
+    def list_market_bars(
+        self,
+        symbol: str,
+        timeframe: str = "1h",
+        start_ts: Optional[str] = None,
+        end_ts: Optional[str] = None,
+        limit: int = 5000,
+    ) -> list[Bar]:
+        sym = symbol.upper()
+        tf = timeframe.lower()
+        clauses = ["symbol = ?", "timeframe = ?"]
+        params: list[Any] = [sym, tf]
+        if start_ts:
+            clauses.append("timestamp >= ?")
+            params.append(start_ts)
+        if end_ts:
+            clauses.append("timestamp <= ?")
+            params.append(end_ts)
+        where = " AND ".join(clauses)
+        with self._lock:
+            rows = self._conn.execute(
+                f"""
+                SELECT * FROM (
+                    SELECT * FROM market_bars
+                    WHERE {where}
+                    ORDER BY timestamp DESC
+                    LIMIT ?
+                ) sub
+                ORDER BY timestamp ASC
+                """,
+                [*params, limit],
+            ).fetchall()
+            return [
+                Bar(
+                    symbol=r["symbol"],
+                    timestamp=r["timestamp"],
+                    open=r["open"],
+                    high=r["high"],
+                    low=r["low"],
+                    close=r["close"],
+                    volume=r["volume"],
+                )
+                for r in rows
+            ]
+
+    def list_datasets(self) -> list[dict[str, Any]]:
+        with self._lock:
+            rows = self._conn.execute(
+                """
+                SELECT symbol, timeframe, source, COUNT(*) AS bar_count,
+                       MIN(timestamp) AS start_ts, MAX(timestamp) AS end_ts
+                FROM market_bars
+                GROUP BY symbol, timeframe, source
+                ORDER BY symbol ASC, timeframe ASC
+                """
+            ).fetchall()
+            return [dict(r) for r in rows]
+
+    # --- Instruments & Categorized Watchlists ---
+
+    def upsert_instrument(
+        self,
+        symbol: str,
+        name: str,
+        asset_class: str,
+        exchange: str = "",
+        contract_multiplier: float = 1.0,
+        spread_bps: float = 2.5,
+        base_price: float = 100.0,
+        annual_vol: float = 0.25,
+        pair_benchmark: Optional[str] = None,
+        source: str = "custom",
+    ) -> dict[str, Any]:
+        now = utc_now_iso()
+        sym = symbol.upper()
+        with self._lock:
+            self._conn.execute(
+                """
+                INSERT INTO instruments (
+                    symbol, name, asset_class, exchange, contract_multiplier,
+                    spread_bps, base_price, annual_vol, pair_benchmark, source, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(symbol) DO UPDATE SET
+                    name = excluded.name,
+                    asset_class = excluded.asset_class,
+                    exchange = excluded.exchange,
+                    contract_multiplier = excluded.contract_multiplier,
+                    spread_bps = excluded.spread_bps,
+                    base_price = excluded.base_price,
+                    annual_vol = excluded.annual_vol,
+                    pair_benchmark = excluded.pair_benchmark,
+                    source = excluded.source
+                """,
+                (
+                    sym,
+                    name,
+                    asset_class,
+                    exchange,
+                    contract_multiplier,
+                    spread_bps,
+                    base_price,
+                    annual_vol,
+                    pair_benchmark,
+                    source,
+                    now,
+                ),
+            )
+            self._conn.commit()
+        return {
+            "symbol": sym,
+            "name": name,
+            "asset_class": asset_class,
+            "exchange": exchange,
+            "contract_multiplier": contract_multiplier,
+            "spread_bps": spread_bps,
+            "base_price": base_price,
+            "annual_vol": annual_vol,
+            "pair_benchmark": pair_benchmark,
+            "source": source,
+            "created_at": now,
+        }
+
+    def list_instruments(self) -> list[dict[str, Any]]:
+        with self._lock:
+            rows = self._conn.execute("SELECT * FROM instruments ORDER BY symbol ASC").fetchall()
+            return [dict(r) for r in rows]
+
+    def delete_instrument(self, symbol: str) -> bool:
+        sym = symbol.upper()
+        with self._lock:
+            self._conn.execute("DELETE FROM watchlist_symbols WHERE symbol = ?", (sym,))
+            cur = self._conn.execute("DELETE FROM instruments WHERE symbol = ?", (sym,))
+            self._conn.commit()
+            return cur.rowcount > 0
+
+    def upsert_watchlist(
+        self,
+        watchlist_id: str,
+        name: str,
+        category: str = "custom",
+        description: str = "",
+    ) -> dict[str, Any]:
+        now = utc_now_iso()
+        cat = category.lower()
+        if cat not in {"custom", "paper", "live"}:
+            cat = "custom"
+        with self._lock:
+            self._conn.execute(
+                """
+                INSERT INTO watchlists (watchlist_id, name, category, description, created_at)
+                VALUES (?, ?, ?, ?, ?)
+                ON CONFLICT(watchlist_id) DO UPDATE SET
+                    name = excluded.name,
+                    category = excluded.category,
+                    description = excluded.description
+                """,
+                (watchlist_id, name, cat, description, now),
+            )
+            self._conn.commit()
+        return self.get_watchlist(watchlist_id) or {
+            "watchlist_id": watchlist_id,
+            "name": name,
+            "category": cat,
+            "description": description,
+            "symbols": [],
+            "created_at": now,
+        }
+
+    def get_watchlist(self, watchlist_id: str) -> Optional[dict[str, Any]]:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT * FROM watchlists WHERE watchlist_id = ?",
+                (watchlist_id,),
+            ).fetchone()
+            if not row:
+                return None
+            syms = [
+                r["symbol"]
+                for r in self._conn.execute(
+                    "SELECT symbol FROM watchlist_symbols WHERE watchlist_id = ? ORDER BY added_at ASC",
+                    (watchlist_id,),
+                ).fetchall()
+            ]
+            d = dict(row)
+            d["symbols"] = syms
+            return d
+
+    def list_watchlists(self, category: Optional[str] = None) -> list[dict[str, Any]]:
+        with self._lock:
+            if category:
+                rows = self._conn.execute(
+                    "SELECT * FROM watchlists WHERE category = ? ORDER BY created_at ASC",
+                    (category.lower(),),
+                ).fetchall()
+            else:
+                rows = self._conn.execute("SELECT * FROM watchlists ORDER BY created_at ASC").fetchall()
+            out: list[dict[str, Any]] = []
+            for r in rows:
+                syms = [
+                    sr["symbol"]
+                    for sr in self._conn.execute(
+                        "SELECT symbol FROM watchlist_symbols WHERE watchlist_id = ? ORDER BY added_at ASC",
+                        (r["watchlist_id"],),
+                    ).fetchall()
+                ]
+                d = dict(r)
+                d["symbols"] = syms
+                out.append(d)
+            return out
+
+    def delete_watchlist(self, watchlist_id: str) -> bool:
+        with self._lock:
+            cur = self._conn.execute("DELETE FROM watchlists WHERE watchlist_id = ?", (watchlist_id,))
+            self._conn.commit()
+            return cur.rowcount > 0
+
+    def add_watchlist_symbol(self, watchlist_id: str, symbol: str) -> None:
+        with self._lock:
+            self._conn.execute(
+                """
+                INSERT OR IGNORE INTO watchlist_symbols (watchlist_id, symbol, added_at)
+                VALUES (?, ?, ?)
+                """,
+                (watchlist_id, symbol.upper(), utc_now_iso()),
+            )
+            self._conn.commit()
+
+    def remove_watchlist_symbol(self, watchlist_id: str, symbol: str) -> bool:
+        with self._lock:
+            cur = self._conn.execute(
+                "DELETE FROM watchlist_symbols WHERE watchlist_id = ? AND symbol = ?",
+                (watchlist_id, symbol.upper()),
+            )
+            self._conn.commit()
+            return cur.rowcount > 0
+
+    # --- Custom Strategies & Revisions ---
+
+    def save_custom_strategy(
+        self,
+        strategy_id: str,
+        name: str,
+        category: str,
+        description: str,
+        timeframe: str,
+        supported_assets: list[str],
+        enabled: bool,
+        version: int,
+        rules: dict[str, Any],
+        params: dict[str, Any],
+        source: str = "manual",
+        note: str = "",
+        record_revision: bool = True,
+    ) -> None:
+        now = utc_now_iso()
+        with self._lock:
+            self._conn.execute(
+                """
+                INSERT INTO custom_strategies (
+                    strategy_id, name, category, description, timeframe,
+                    supported_assets_json, enabled, version, rules_json, params_json,
+                    created_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(strategy_id) DO UPDATE SET
+                    name = excluded.name,
+                    category = excluded.category,
+                    description = excluded.description,
+                    timeframe = excluded.timeframe,
+                    supported_assets_json = excluded.supported_assets_json,
+                    enabled = excluded.enabled,
+                    version = excluded.version,
+                    rules_json = excluded.rules_json,
+                    params_json = excluded.params_json,
+                    updated_at = excluded.updated_at
+                """,
+                (
+                    strategy_id,
+                    name,
+                    category,
+                    description,
+                    timeframe,
+                    json.dumps(supported_assets),
+                    1 if enabled else 0,
+                    version,
+                    json.dumps(rules),
+                    json.dumps(params),
+                    now,
+                    now,
+                ),
+            )
+            if record_revision:
+                self._conn.execute(
+                    """
+                    INSERT OR IGNORE INTO custom_strategy_revisions (
+                        strategy_id, version, rules_json, params_json, source, note, created_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (strategy_id, version, json.dumps(rules), json.dumps(params), source, note, now),
+                )
+            self._conn.commit()
+
+    def _row_to_custom_strategy(self, r: sqlite3.Row) -> dict[str, Any]:
+        return {
+            "strategy_id": r["strategy_id"],
+            "name": r["name"],
+            "category": r["category"],
+            "description": r["description"],
+            "timeframe": r["timeframe"],
+            "supported_assets": json.loads(r["supported_assets_json"]),
+            "enabled": bool(r["enabled"]),
+            "version": r["version"],
+            "rules": json.loads(r["rules_json"]),
+            "params": json.loads(r["params_json"]),
+            "created_at": r["created_at"],
+            "updated_at": r["updated_at"],
+        }
+
+    def list_custom_strategies(self) -> list[dict[str, Any]]:
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT * FROM custom_strategies ORDER BY created_at ASC"
+            ).fetchall()
+            return [self._row_to_custom_strategy(r) for r in rows]
+
+    def get_custom_strategy(self, strategy_id: str) -> Optional[dict[str, Any]]:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT * FROM custom_strategies WHERE strategy_id = ?",
+                (strategy_id,),
+            ).fetchone()
+            return self._row_to_custom_strategy(row) if row else None
+
+    def delete_custom_strategy(self, strategy_id: str) -> bool:
+        with self._lock:
+            self._conn.execute("DELETE FROM custom_strategy_revisions WHERE strategy_id = ?", (strategy_id,))
+            cur = self._conn.execute("DELETE FROM custom_strategies WHERE strategy_id = ?", (strategy_id,))
+            self._conn.commit()
+            return cur.rowcount > 0
+
+    def list_custom_strategy_revisions(self, strategy_id: str) -> list[dict[str, Any]]:
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT * FROM custom_strategy_revisions WHERE strategy_id = ? ORDER BY version DESC",
+                (strategy_id,),
+            ).fetchall()
+            return [
+                {
+                    "strategy_id": r["strategy_id"],
+                    "version": r["version"],
+                    "rules": json.loads(r["rules_json"]),
+                    "params": json.loads(r["params_json"]),
+                    "source": r["source"],
+                    "note": r["note"],
+                    "created_at": r["created_at"],
+                }
+                for r in rows
+            ]
+
+    def get_custom_strategy_revision(self, strategy_id: str, version: int) -> Optional[dict[str, Any]]:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT * FROM custom_strategy_revisions WHERE strategy_id = ? AND version = ?",
+                (strategy_id, version),
+            ).fetchone()
+            if not row:
+                return None
+            return {
+                "strategy_id": row["strategy_id"],
+                "version": row["version"],
+                "rules": json.loads(row["rules_json"]),
+                "params": json.loads(row["params_json"]),
+                "source": row["source"],
+                "note": row["note"],
+                "created_at": row["created_at"],
+            }
+
+    # --- Backtest Runs ---
+
+    def save_backtest_run(
+        self,
+        run_id: str,
+        strategy_id: str,
+        symbol: str,
+        timeframe: str,
+        status: str,
+        progress_pct: float,
+        config: dict[str, Any],
+        result: Optional[dict[str, Any]] = None,
+        created_at: Optional[str] = None,
+        completed_at: Optional[str] = None,
+    ) -> None:
+        now = utc_now_iso()
+        with self._lock:
+            self._conn.execute(
+                """
+                INSERT INTO backtest_runs (
+                    run_id, strategy_id, symbol, timeframe, status, progress_pct,
+                    config_json, result_json, created_at, completed_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(run_id) DO UPDATE SET
+                    status = excluded.status,
+                    progress_pct = excluded.progress_pct,
+                    result_json = excluded.result_json,
+                    completed_at = excluded.completed_at
+                """,
+                (
+                    run_id,
+                    strategy_id,
+                    symbol.upper(),
+                    timeframe.lower(),
+                    status,
+                    float(progress_pct),
+                    json.dumps(config),
+                    json.dumps(result) if result is not None else None,
+                    created_at or now,
+                    completed_at,
+                ),
+            )
+            self._conn.commit()
+
+    def get_backtest_run(self, run_id: str) -> Optional[dict[str, Any]]:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT * FROM backtest_runs WHERE run_id = ?",
+                (run_id,),
+            ).fetchone()
+            if not row:
+                return None
+            return {
+                "run_id": row["run_id"],
+                "strategy_id": row["strategy_id"],
+                "symbol": row["symbol"],
+                "timeframe": row["timeframe"],
+                "status": row["status"],
+                "progress_pct": row["progress_pct"],
+                "config": json.loads(row["config_json"]),
+                "result": json.loads(row["result_json"]) if row["result_json"] else None,
+                "created_at": row["created_at"],
+                "completed_at": row["completed_at"],
+            }
+
+    def list_backtest_runs(self, limit: int = 30) -> list[dict[str, Any]]:
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT * FROM backtest_runs ORDER BY created_at DESC LIMIT ?",
+                (limit,),
+            ).fetchall()
+            out: list[dict[str, Any]] = []
+            for row in rows:
+                res = json.loads(row["result_json"]) if row["result_json"] else None
+                summary = None
+                if isinstance(res, dict):
+                    summary = res.get("metrics")
+                out.append(
+                    {
+                        "run_id": row["run_id"],
+                        "strategy_id": row["strategy_id"],
+                        "symbol": row["symbol"],
+                        "timeframe": row["timeframe"],
+                        "status": row["status"],
+                        "progress_pct": row["progress_pct"],
+                        "config": json.loads(row["config_json"]),
+                        "metrics": summary,
+                        "created_at": row["created_at"],
+                        "completed_at": row["completed_at"],
+                    }
+                )
+            return out
+
 

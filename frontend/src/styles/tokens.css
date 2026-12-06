@@ -1,17 +1,17 @@
 :root {
-  /* Dark-Slate Surface Hierarchy */
-  --bg-canvas: #090d12;
-  --bg-panel: #0f151d;
-  --bg-elevated: #151e29;
-  --bg-hover: #1d2836;
-  --bg-inset: #0b1017;
+  /* Pitch-Black Obsidian Surface Hierarchy */
+  --bg-canvas: #000000;
+  --bg-panel: #05070a;
+  --bg-elevated: #0b0e14;
+  --bg-hover: #131822;
+  --bg-inset: #030407;
 
   /* Hairline Borders */
   --border-subtle: rgba(148, 163, 184, 0.14);
   --border-strong: rgba(148, 163, 184, 0.28);
 
   /* Typography Colors */
-  --text-primary: #e6edf5;
+  --text-primary: #f1f5f9;
   --text-secondary: #94a3b8;
   --text-muted: #64748b;
 

@@ -163,6 +163,67 @@ class _SubprocessCLIHarness(AIHarness):
                 created_at=now,
             )
 
+    async def test_connection(self, live_prompt: bool = False) -> dict[str, Any]:
+        started = time.perf_counter()
+        binary = self._resolve_binary()
+        configured = (self.getenv(self.env_var, "") or "").strip() or self.default_bin
+        if not binary:
+            return {
+                "harness_id": self.harness_id,
+                "display_name": self.display_name,
+                "kind": self.kind,
+                "ok": False,
+                "status": "binary_not_found",
+                "binary": configured,
+                "latency_ms": 0.0,
+                "detail": f"Binary '{configured}' not found on PATH",
+            }
+        try:
+            proc_env = self.env_provider() if self.env_provider is not None else None
+            proc = await asyncio.create_subprocess_exec(
+                binary,
+                "--version",
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.PIPE,
+                env=proc_env,
+            )
+            stdout_b, stderr_b = await asyncio.wait_for(proc.communicate(), timeout=5.0)
+            elapsed = round((time.perf_counter() - started) * 1000.0, 2)
+            ver = stdout_b.decode("utf-8", errors="replace").strip() or stderr_b.decode("utf-8", errors="replace").strip()
+            ok = proc.returncode == 0
+            out: dict[str, Any] = {
+                "harness_id": self.harness_id,
+                "display_name": self.display_name,
+                "kind": self.kind,
+                "ok": ok,
+                "status": "ready" if ok else f"exit_{proc.returncode}",
+                "binary": binary,
+                "version_output": ver[:160],
+                "latency_ms": elapsed,
+                "detail": ver[:160] if ok else (ver[:160] or f"--version exited {proc.returncode}"),
+            }
+            if live_prompt and ok:
+                resp = await self.complete("Reply with OK.")
+                out["ok"] = resp.ok
+                out["latency_ms"] = resp.latency_ms
+                out["reply_preview"] = resp.content[:120]
+                if not resp.ok:
+                    out["status"] = "prompt_failed"
+                    out["detail"] = resp.error or "CLI prompt error"
+            return out
+        except Exception as exc:
+            elapsed = round((time.perf_counter() - started) * 1000.0, 2)
+            return {
+                "harness_id": self.harness_id,
+                "display_name": self.display_name,
+                "kind": self.kind,
+                "ok": False,
+                "status": "error",
+                "binary": binary,
+                "latency_ms": elapsed,
+                "detail": str(exc),
+            }
+
 
 class ClaudeCLIHarness(_SubprocessCLIHarness):
     def __init__(
