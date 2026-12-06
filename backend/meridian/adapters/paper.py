@@ -66,10 +66,12 @@ class PaperAdapter(BrokerAdapter):
             self._cash = float(saved_state["cash"])
             self._realized_pnl = float(saved_state["realized_pnl"])
             self._day_start_equity = float(saved_state["day_start_equity"])
+            self._peak_equity = float(saved_state.get("peak_equity", self._day_start_equity))
         else:
             self._cash = float(settings.initial_capital)
             self._realized_pnl = 0.0
             self._day_start_equity = float(settings.initial_capital)
+            self._peak_equity = float(settings.initial_capital)
             self._persist_account_state()
 
         self._orders: dict[str, Order] = {}
@@ -91,6 +93,7 @@ class PaperAdapter(BrokerAdapter):
                     "cash": round(self._cash, 4),
                     "realized_pnl": round(self._realized_pnl, 4),
                     "day_start_equity": round(self._day_start_equity, 4),
+                    "peak_equity": round(self._peak_equity, 4),
                 },
             )
 
@@ -131,9 +134,11 @@ class PaperAdapter(BrokerAdapter):
             gross_exposure += abs(pos.qty * mark * pos.contract_multiplier)
 
         equity = self._cash + unrealized
+        if equity > self._peak_equity:
+            self._peak_equity = equity
         day_pnl = equity - self._day_start_equity
-        peak = max(self._day_start_equity, self.settings.initial_capital)
-        dd_pct = max(0.0, (peak - equity) / peak) if peak > 0 else 0.0
+        peak = max(self._peak_equity, self._day_start_equity)
+        dd_pct = max(0.0, (peak - equity) / peak) if peak > 0 and equity > 0 else 0.0
         leverage = (gross_exposure / equity) if equity > 0 else 0.0
 
         return AccountSnapshot(
@@ -150,6 +155,16 @@ class PaperAdapter(BrokerAdapter):
             leverage=round(leverage, 4),
             updated_at=now,
         )
+
+    def reset_drawdown_baseline(self) -> AccountSnapshot:
+        """Rebase day-start and peak equity to current mark-to-market equity after kill-switch reset."""
+        with self._lock:
+            snap = self._compute_snapshot()
+            cur_eq = max(0.0, float(snap.equity))
+            self._day_start_equity = cur_eq
+            self._peak_equity = cur_eq
+            self._persist_account_state()
+            return self._compute_snapshot()
 
     async def get_account(self) -> AccountSnapshot:
         with self._lock:

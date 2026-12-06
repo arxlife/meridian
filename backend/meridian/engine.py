@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import os
 from dataclasses import replace
 from datetime import datetime, timezone
 from typing import Any, Callable, Optional
@@ -20,6 +21,7 @@ from meridian.lab.walk_forward import WalkForwardLab
 from meridian.market_data import MarketDataHub
 from meridian.models import (
     AIRequest,
+    AccountSnapshot,
     EngineStatus,
     OrderRequest,
     OrderSide,
@@ -96,6 +98,10 @@ class MeridianEngine:
         self.db = Database(self.settings.resolved_db_path)
         self.vault = SettingsVault(self.db, self.settings.resolved_data_dir)
         self._apply_vault_to_settings()
+        raw_baselines = self.db.get_state("drawdown_baselines") or {}
+        self._drawdown_baselines: dict[str, float] = {str(k): float(v) for k, v in raw_baselines.items()}
+        self.build_sha = (os.getenv("MERIDIAN_GIT_SHA") or "dev").strip()[:7] or "dev"
+        self.build_time = (os.getenv("MERIDIAN_BUILD_TIME") or "").strip() or None
         self.market_data = MarketDataHub(db=self.db)
         self.risk = RiskManager(self.settings)
         self.strategies = StrategyRegistry(db=self.db)
@@ -160,6 +166,8 @@ class MeridianEngine:
             last_tick_at=self.last_tick_at,
             enabled_strategies=self.strategies.enabled_ids(),
             universe_size=len(self.market_data.symbols()),
+            build_sha=self.build_sha,
+            build_time=self.build_time,
         )
 
     async def start_background(self) -> None:
@@ -191,6 +199,19 @@ class MeridianEngine:
                 logger.exception("Error inside engine loop: %s", exc)
             await asyncio.sleep(max(0.2, self.settings.tick_interval))
 
+    def apply_drawdown_baseline(self, account: AccountSnapshot) -> AccountSnapshot:
+        """Compute drawdown against the most recent post-reset baseline or new high-water equity."""
+        broker = account.broker
+        if broker in self._drawdown_baselines:
+            base = float(self._drawdown_baselines[broker])
+            if account.equity > base:
+                base = float(account.equity)
+                self._drawdown_baselines[broker] = base
+                self.db.set_state("drawdown_baselines", self._drawdown_baselines)
+            dd_pct = max(0.0, (base - account.equity) / base) if base > 0 and account.equity > 0 else 0.0
+            return account.model_copy(update={"drawdown_pct": round(dd_pct, 6)})
+        return account
+
     def activate_kill_switch(self, reason: str = "Manual emergency kill switch") -> EngineStatus:
         self.kill_switch_active = True
         self.kill_switch_reason = reason
@@ -200,6 +221,26 @@ class MeridianEngine:
     def reset_kill_switch(self) -> EngineStatus:
         self.kill_switch_active = False
         self.kill_switch_reason = None
+        snap = self.adapters.paper.reset_drawdown_baseline()
+        self._drawdown_baselines["paper"] = float(max(0.0, snap.equity))
+        self.db.set_state("drawdown_baselines", self._drawdown_baselines)
+        return self.status()
+
+    async def reset_kill_switch_async(self) -> EngineStatus:
+        """Atomically clear kill switch and rebase paper + active broker drawdown baselines."""
+        async with self._step_lock:
+            self.kill_switch_active = False
+            self.kill_switch_reason = None
+            paper_snap = self.adapters.paper.reset_drawdown_baseline()
+            self._drawdown_baselines["paper"] = float(max(0.0, paper_snap.equity))
+            if self.adapters.active_broker != "paper":
+                try:
+                    acct = await self.adapters.get().get_account()
+                    self._drawdown_baselines[acct.broker] = float(max(0.0, acct.equity))
+                except Exception:
+                    pass
+            self.db.set_state("drawdown_baselines", self._drawdown_baselines)
+        await self.ws_hub.broadcast(await self.snapshot_payload(extra={"event": "kill_switch_reset"}))
         return self.status()
 
     async def _manage_open_positions(self) -> list[dict[str, Any]]:
@@ -244,7 +285,7 @@ class MeridianEngine:
             risk_exits = await self._manage_open_positions()
 
             adapter = self.adapters.get()
-            account = await adapter.get_account()
+            account = self.apply_drawdown_baseline(await adapter.get_account())
             positions = await adapter.get_positions()
 
             # 3) Check drawdown kill switch
@@ -313,7 +354,7 @@ class MeridianEngine:
                             executed_orders.append(close_ord.model_dump())
                             positions = await adapter.get_positions()
                             pos_map = {p.symbol: p for p in positions}
-                            account = await adapter.get_account()
+                            account = self.apply_drawdown_baseline(await adapter.get_account())
                         continue
 
                     mult = self.market_data.get_contract_multiplier(sym)
@@ -355,10 +396,10 @@ class MeridianEngine:
                     executed_orders.append(order.model_dump())
                     positions = await adapter.get_positions()
                     pos_map = {p.symbol: p for p in positions}
-                    account = await adapter.get_account()
+                    account = self.apply_drawdown_baseline(await adapter.get_account())
 
             # 5) Persist equity point & broadcast snapshot
-            account = await adapter.get_account()
+            account = self.apply_drawdown_baseline(await adapter.get_account())
             positions = await adapter.get_positions()
             self.db.append_equity_point(
                 timestamp=now_iso,
@@ -384,12 +425,12 @@ class MeridianEngine:
     async def snapshot_payload(self, extra: Optional[dict[str, Any]] = None) -> dict[str, Any]:
         adapter = self.adapters.get()
         try:
-            account = await adapter.get_account()
+            account = self.apply_drawdown_baseline(await adapter.get_account())
             positions = await adapter.get_positions()
             orders = await adapter.get_orders(limit=40)
             fills = await adapter.get_fills(limit=40)
         except Exception:
-            account = await self.adapters.paper.get_account()
+            account = self.apply_drawdown_baseline(await self.adapters.paper.get_account())
             positions = await self.adapters.paper.get_positions()
             orders = await self.adapters.paper.get_orders(limit=40)
             fills = await self.adapters.paper.get_fills(limit=40)

@@ -228,6 +228,8 @@ def create_app(
             "kill_switch_active": st.kill_switch_active,
             "active_broker": st.active_broker,
             "tick_count": st.tick_count,
+            "build_sha": st.build_sha,
+            "build_time": st.build_time,
         }
 
     @app.get("/api/status")
@@ -254,8 +256,9 @@ def create_app(
     async def set_kill_switch(payload: KillSwitchPayload) -> dict[str, Any]:
         if payload.active:
             st = engine.activate_kill_switch(payload.reason)
+            await engine.ws_hub.broadcast(await engine.snapshot_payload(extra={"event": "kill_switch_activated"}))
         else:
-            st = engine.reset_kill_switch()
+            st = await engine.reset_kill_switch_async()
         return st.model_dump()
 
     # --- Market Data ---
@@ -513,12 +516,12 @@ def create_app(
     async def get_portfolio() -> dict[str, Any]:
         adapter = engine.adapters.get()
         try:
-            account = await adapter.get_account()
+            account = engine.apply_drawdown_baseline(await adapter.get_account())
             positions = await adapter.get_positions()
             orders = await adapter.get_orders(limit=100)
             fills = await adapter.get_fills(limit=100)
         except Exception:
-            account = await engine.adapters.paper.get_account()
+            account = engine.apply_drawdown_baseline(await engine.adapters.paper.get_account())
             positions = await engine.adapters.paper.get_positions()
             orders = await engine.adapters.paper.get_orders(limit=100)
             fills = await engine.adapters.paper.get_fills(limit=100)
@@ -545,7 +548,7 @@ def create_app(
         quote = engine.market_data.get_quote(sym)
         if not quote:
             raise HTTPException(status_code=404, detail=f"Unknown symbol '{sym}'")
-        account = await engine.adapters.get().get_account()
+        account = engine.apply_drawdown_baseline(await engine.adapters.get().get_account())
         sent = engine.sentiment.get_symbol_sentiment(sym)
         sizing = engine.risk.size_position(
             equity=account.equity,
@@ -576,7 +579,7 @@ def create_app(
     async def place_order(req: OrderRequest) -> dict[str, Any]:
         sym = req.symbol.upper()
         adapter = engine.adapters.get(req.broker)
-        account = await adapter.get_account()
+        account = engine.apply_drawdown_baseline(await adapter.get_account())
         positions = await adapter.get_positions()
         quote = engine.market_data.get_quote(sym)
         ref_px = quote.last if quote else 100.0

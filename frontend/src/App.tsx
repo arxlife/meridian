@@ -142,8 +142,11 @@ export const App: React.FC = () => {
       const activating = !status?.kill_switch_active;
       const next = await api.setKillSwitch(activating, "Operator triggered emergency kill switch");
       setStatus(next);
+      await refreshState();
       notify(
-        next.kill_switch_active ? "KILL SWITCH ACTIVE — all new autonomous & manual entries halted" : "Kill switch reset",
+        next.kill_switch_active
+          ? "KILL SWITCH ACTIVE — all new autonomous & manual entries halted"
+          : "Kill switch reset — drawdown baseline rebased to current equity",
         next.kill_switch_active
       );
     } catch (err) {
@@ -167,6 +170,7 @@ export const App: React.FC = () => {
         onSelect={setActiveTab}
         openPositionsCount={positions.length}
         enabledStrategiesCount={status?.enabled_strategies.length ?? 6}
+        buildSha={status?.build_sha}
       />
 
       <main className="main-workspace">

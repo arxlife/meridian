@@ -29,9 +29,14 @@ RUN pip install --no-cache-dir --no-build-isolation --no-deps . \
 
 USER meridian
 
+ARG MERIDIAN_GIT_SHA=dev
+ARG MERIDIAN_BUILD_TIME=""
+
 ENV MERIDIAN_HOST=0.0.0.0 \
     MERIDIAN_PORT=8000 \
     MERIDIAN_DATA_DIR=/data \
+    MERIDIAN_GIT_SHA=${MERIDIAN_GIT_SHA} \
+    MERIDIAN_BUILD_TIME=${MERIDIAN_BUILD_TIME} \
     PYTHONPATH=/app/backend \
     PYTHONUNBUFFERED=1
 

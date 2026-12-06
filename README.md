@@ -35,10 +35,13 @@ Once running, open the **Settings & Vault** tab in the Web UI to add broker API 
 
 Every push to `main` triggers [`.github/workflows/ci-cd.yml`](.github/workflows/ci-cd.yml) to run `pytest`, build the frontend, and publish multi-arch container images (`linux/amd64`, `linux/arm64`) to `ghcr.io/arxlife/meridian:latest`.
 
-**Option A — Docker Container + Watchtower (Auto-pulls every 2 minutes):**
+**Option A — Docker Container + Watchtower (`nicholas-fedor/watchtower`, Docker 29+ compatible, auto-pulls every 2 minutes):**
 
 ```bash
+docker compose -f docker-compose.prod.yml pull
 docker compose -f docker-compose.prod.yml up -d
+# Verify Watchtower polling logs:
+docker logs -f meridian-watchtower
 # Or headless autonomous mode:
 docker compose -f docker-compose.prod.yml --profile headless up -d
 ```

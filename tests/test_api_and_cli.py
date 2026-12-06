@@ -138,3 +138,46 @@ def test_root_meridian_cli_executable():
     )
     assert res.returncode == 0
     assert "Meridian Autonomous Trading System CLI" in res.stdout
+
+
+def test_kill_switch_reset_rebases_drawdown_and_does_not_retrigger(client: TestClient):
+    engine = client.app.state.engine  # type: ignore[attr-defined]
+
+    # Simulate an 8% drawdown breaching the default 5% daily limit
+    with engine.adapters.paper._lock:
+        engine.adapters.paper._cash = 92_000.0
+        engine.adapters.paper._persist_account_state()
+
+    step1 = client.post("/api/engine/step")
+    assert step1.status_code == 200
+    st1 = step1.json()["status"]
+    assert st1["kill_switch_active"] is True
+    assert "drawdown" in (st1["kill_switch_reason"] or "").lower()
+
+    # Reset kill switch -> clears active flag and rebases drawdown to 0%
+    reset = client.post("/api/engine/kill-switch", json={"active": False})
+    assert reset.status_code == 200
+    assert reset.json()["kill_switch_active"] is False
+
+    port = client.get("/api/portfolio").json()
+    assert port["account"]["drawdown_pct"] == 0.0
+
+    # Subsequent engine steps must NOT immediately re-trigger the kill switch
+    for _ in range(3):
+        nxt = client.post("/api/engine/step")
+        assert nxt.status_code == 200
+        assert nxt.json()["status"]["kill_switch_active"] is False
+
+    # Manual order placement must be permitted after reset
+    ord_res = client.post("/api/orders", json={"symbol": "SPY", "side": "buy", "qty": 1})
+    assert ord_res.status_code == 200
+    assert ord_res.json()["status"] == "filled"
+
+    # A further drawdown >= 5% below the NEW rebased baseline should legitimately trigger
+    with engine.adapters.paper._lock:
+        engine.adapters.paper._cash = 85_000.0
+        engine.adapters.paper._persist_account_state()
+
+    step_retrigger = client.post("/api/engine/step")
+    assert step_retrigger.status_code == 200
+    assert step_retrigger.json()["status"]["kill_switch_active"] is True

@@ -119,6 +119,8 @@ export interface EngineStatus {
   last_tick_at?: string | null;
   enabled_strategies: string[];
   universe_size: number;
+  build_sha?: string;
+  build_time?: string | null;
 }
 
 export interface StrategyInfo {

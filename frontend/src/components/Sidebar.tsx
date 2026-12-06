@@ -7,6 +7,7 @@ interface SidebarProps {
   onSelect: (tab: NavTab) => void;
   openPositionsCount: number;
   enabledStrategiesCount: number;
+  buildSha?: string;
 }
 
 const NAV_ITEMS: Array<{ id: NavTab; label: string; badgeKey?: "pos" | "strat" | "const"; badgeText?: string }> = [
@@ -25,6 +26,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
   onSelect,
   openPositionsCount,
   enabledStrategiesCount,
+  buildSha,
 }) => {
   return (
     <aside className="sidebar">
@@ -32,7 +34,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
         {NAV_ITEMS.map((item) => {
           let badge = item.badgeText ?? "";
           if (item.badgeKey === "pos") badge = String(openPositionsCount);
-          if (item.badgeKey === "strat") badge = `${enabledStrategiesCount}/6`;
+          if (item.badgeKey === "strat") badge = String(enabledStrategiesCount);
           return (
             <button
               key={item.id}
@@ -48,7 +50,9 @@ export const Sidebar: React.FC<SidebarProps> = ({
       </nav>
 
       <div className="sidebar-footer">
-        <span className="mono">Meridian v0.1.0</span>
+        <span className="mono">
+          Meridian v0.1.0{buildSha && buildSha !== "dev" ? ` · ${buildSha}` : ""}
+        </span>
         <span>Multi-Asset Quant Engine</span>
       </div>
     </aside>
