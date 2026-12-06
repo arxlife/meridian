@@ -32,7 +32,7 @@ export const TopBar: React.FC<TopBarProps> = ({
 }) => {
   const [showPaperMenu, setShowPaperMenu] = useState(false);
   const [balMode, setBalMode] = useState<"set" | "deposit" | "withdraw">("set");
-  const [balAmount, setBalAmount] = useState("100000");
+  const [balAmount, setBalAmount] = useState("1000");
   const [resetClearHistory, setResetClearHistory] = useState(true);
   const [busy, setBusy] = useState(false);
 
@@ -43,6 +43,23 @@ export const TopBar: React.FC<TopBarProps> = ({
   const feedMode = status?.market_data_mode ?? "live";
   const liveCount = status?.live_quotes_count ?? 0;
   const universeSize = status?.universe_size ?? 0;
+  const accountProfile = status?.account_profile ?? "small_1k";
+  const portfolioHeatPct = status?.portfolio_heat_pct ?? 0;
+
+  const handleApplyProfile = async (profile: string, capStr: string, label: string) => {
+    setBusy(true);
+    try {
+      await api.applyAccountProfile({ profile, reset_balance: true, clear_history: resetClearHistory });
+      setBalAmount(capStr);
+      await onRefresh();
+      setShowPaperMenu(false);
+      onNotify(`Applied ${label} profile (dynamic stops + fractional equity sizing enabled)`);
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : "Failed to apply account profile", true);
+    } finally {
+      setBusy(false);
+    }
+  };
 
   const handleFeedModeSwitch = async (mode: "live" | "simulated") => {
     setBusy(true);
@@ -240,6 +257,12 @@ export const TopBar: React.FC<TopBarProps> = ({
             {account ? `${(account.drawdown_pct * 100).toFixed(2)}%` : "0.00%"}
           </span>
         </div>
+        <div className="metric-chip" title="Open stop-loss portfolio heat (at-risk % before breakeven lock)">
+          <span className="metric-label">Heat</span>
+          <span className={`metric-value ${portfolioHeatPct > 4.0 ? "warn" : ""}`}>
+            {portfolioHeatPct.toFixed(1)}%
+          </span>
+        </div>
         <div className="metric-chip">
           <span className="metric-label">Tick</span>
           <span className="metric-value">#{status?.tick_count ?? 0}</span>
@@ -257,8 +280,15 @@ export const TopBar: React.FC<TopBarProps> = ({
             type="button"
             className={`btn btn-sm ${showPaperMenu ? "btn-primary" : ""}`}
             onClick={() => setShowPaperMenu((v) => !v)}
+            title={`Active account profile: ${accountProfile}`}
           >
-            Balance / Reset
+            {accountProfile === "small_1k"
+              ? "$1K · Balance"
+              : accountProfile === "growth_5k"
+                ? "$5K · Balance"
+                : accountProfile === "pdt_25k"
+                  ? "$25K · Balance"
+                  : "Balance / Reset"}
           </button>
         )}
         <button id="btn-engine-step" className="btn btn-sm" onClick={onStep} title="Advance market & risk by 1 tick">
@@ -289,6 +319,31 @@ export const TopBar: React.FC<TopBarProps> = ({
             <button type="button" className="btn btn-sm" onClick={() => setShowPaperMenu(false)}>
               ×
             </button>
+          </div>
+
+          <div style={{ display: "flex", flexDirection: "column", gap: 4 }}>
+            <span className="muted" style={{ fontSize: 10.5 }}>
+              Account Tier Presets (auto-tunes risk, fractional shares &amp; dynamic stops):
+            </span>
+            <div className="row" style={{ gap: 4, flexWrap: "wrap" }}>
+              {[
+                { id: "small_1k", cap: "1000", label: "$1K Small" },
+                { id: "growth_5k", cap: "5000", label: "$5K Growth" },
+                { id: "pdt_25k", cap: "25000", label: "$25K PDT" },
+                { id: "pro_100k", cap: "100000", label: "$100K Pro" },
+              ].map((tier) => (
+                <button
+                  key={tier.id}
+                  id={`btn-profile-${tier.id}`}
+                  type="button"
+                  disabled={busy}
+                  className={`btn btn-sm ${accountProfile === tier.id ? "btn-primary" : ""}`}
+                  onClick={() => handleApplyProfile(tier.id, tier.cap, tier.label)}
+                >
+                  {tier.label}
+                </button>
+              ))}
+            </div>
           </div>
 
           <form onSubmit={handleAdjustBalance} style={{ display: "flex", flexDirection: "column", gap: 8 }}>
@@ -325,13 +380,13 @@ export const TopBar: React.FC<TopBarProps> = ({
                 checked={resetClearHistory}
                 onChange={(e) => setResetClearHistory(e.target.checked)}
               />
-              Clear open positions & paper order/fill blotter
+              Clear open positions &amp; paper order/fill blotter
             </label>
             <button type="button" className="btn btn-sm btn-crimson" disabled={busy} onClick={handleResetPaper}>
               Reset Paper Account ({balAmount ? `$${Number(balAmount).toLocaleString()}` : "Default"})
             </button>
             <span className="muted" style={{ fontSize: 10.5 }}>
-              Preserves all-time Trade Journal & Session Reviews for self-learning.
+              Preserves all-time Trade Journal &amp; Session Reviews for self-learning.
             </span>
           </div>
         </div>

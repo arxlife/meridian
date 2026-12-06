@@ -150,6 +150,7 @@ class Position(BaseModel):
     high_water_mark: Optional[float] = None
     low_water_mark: Optional[float] = None
     breakeven_activated: bool = False
+    stop_mode: str = "initial"
     strategy_id: Optional[str] = None
     opened_at: str
     updated_at: str
@@ -207,7 +208,7 @@ class WalkForwardRequest(BaseModel):
     train_ratio: float = Field(default=0.7, gt=0.4, lt=0.9)
     embargo_bars: int = Field(default=2, ge=0, le=20)
     auto_promote: bool = False
-    initial_capital: float = Field(default=100_000.0, gt=0.0)
+    initial_capital: float = Field(default=1_000.0, gt=0.0)
 
 
 class WalkForwardFoldResult(BaseModel):
@@ -376,5 +377,7 @@ class EngineStatus(BaseModel):
     market_data_mode: str = "live"
     live_data_synced_at: Optional[str] = None
     live_quotes_count: int = 0
+    account_profile: str = "small_1k"
+    portfolio_heat_pct: float = 0.0
     build_sha: str = "dev"
     build_time: Optional[str] = None

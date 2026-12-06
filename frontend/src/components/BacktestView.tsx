@@ -109,21 +109,21 @@ export const BacktestView: React.FC<BacktestViewProps> = ({ quotes, btProgress, 
   const [importTf, setImportTf] = useState<Timeframe>("1h");
   const [importCsv, setImportCsv] = useState("timestamp,open,high,low,close,volume\n2026-01-01T00:00:00+00:00,500,502,499,501.5,120000");
 
-  // Backtest Studio Config
+  // Backtest Studio Config ($1,000 small-account + dynamic v3 defaults)
   const [cfg, setCfg] = useState<BacktestConfig>({
     strategy_id: "momentum_breakout",
     symbol: "SPY",
     timeframe: "1h",
     data_source: "auto",
-    initial_capital: 100000,
-    position_size_pct: 0.25,
-    commission_bps: 2.0,
+    initial_capital: 1000,
+    position_size_pct: 0.3,
+    commission_bps: 1.0,
     slippage_bps: 3.0,
-    atr_sl_mult: 2.0,
-    atr_tp_mult: 3.5,
+    atr_sl_mult: 1.6,
+    atr_tp_mult: 3.2,
     use_trailing_stop: true,
-    trailing_atr_mult: 1.75,
-    breakeven_trigger_r: 1.0,
+    trailing_atr_mult: 1.05,
+    breakeven_trigger_r: 0.75,
     allow_short: true,
     limit_bars: 500,
   });

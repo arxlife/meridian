@@ -71,7 +71,7 @@ export const TerminalView: React.FC<TerminalViewProps> = ({
 
   const [side, setSide] = useState<OrderSide>("buy");
   const [orderType, setOrderType] = useState<OrderType>("market");
-  const [qty, setQty] = useState<string>("10");
+  const [qty, setQty] = useState<string>("");
   const [limitPrice, setLimitPrice] = useState<string>("");
   const [stopPrice, setStopPrice] = useState<string>("");
   const [stopLoss, setStopLoss] = useState<string>("");
@@ -493,6 +493,10 @@ export const TerminalView: React.FC<TerminalViewProps> = ({
             bars={bars}
             timeframe={timeframe}
             onTimeframeChange={onTimeframeChange}
+            openPosition={openPos}
+            openOrders={orders.filter(
+              (o) => o.symbol === selectedSymbol && (o.status === "new" || o.status === "partially_filled")
+            )}
           />
           <div
             style={{
@@ -508,7 +512,7 @@ export const TerminalView: React.FC<TerminalViewProps> = ({
             <span>
               {openPos ? (
                 <>
-                  Open {openPos.side.toUpperCase()} {openPos.qty} @ {openPos.avg_entry_price.toFixed(2)} ·{" "}
+                  Open {openPos.side.toUpperCase()} {Number(openPos.qty.toFixed(4))} @ {openPos.avg_entry_price.toFixed(2)} ·{" "}
                   <span className={openPos.unrealized_pnl >= 0 ? "pos" : "neg"}>
                     uPnL {openPos.unrealized_pnl >= 0 ? "+" : ""}${openPos.unrealized_pnl.toFixed(2)}
                   </span>
@@ -583,6 +587,7 @@ export const TerminalView: React.FC<TerminalViewProps> = ({
                   type="number"
                   step="any"
                   min="0"
+                  placeholder="Auto"
                   value={qty}
                   onChange={(e) => setQty(e.target.value)}
                 />
@@ -626,7 +631,7 @@ export const TerminalView: React.FC<TerminalViewProps> = ({
                   step="any"
                   value={stopLoss}
                   onChange={(e) => setStopLoss(e.target.value)}
-                  placeholder="Optional"
+                  placeholder="Dynamic ATR"
                 />
               </div>
               <div className="field-group">
@@ -637,7 +642,7 @@ export const TerminalView: React.FC<TerminalViewProps> = ({
                   step="any"
                   value={takeProfit}
                   onChange={(e) => setTakeProfit(e.target.value)}
-                  placeholder="Optional"
+                  placeholder="Dynamic ATR"
                 />
               </div>
             </div>
@@ -693,7 +698,7 @@ export const TerminalView: React.FC<TerminalViewProps> = ({
             </button>
           </div>
           <span className="muted mono" style={{ fontSize: 11 }}>
-            2-Stage Partial TP1 (60%) + Trailing SL monitored on every tick
+            Click row to inspect dynamic stops on chart · 60% TP1 scale-out + volatility-adaptive Chandelier SL
           </span>
         </div>
 
@@ -707,7 +712,7 @@ export const TerminalView: React.FC<TerminalViewProps> = ({
                   <th>Qty</th>
                   <th>Entry</th>
                   <th>Mark</th>
-                  <th>Trailing SL</th>
+                  <th>Dynamic SL</th>
                   <th>TP1 / TP2</th>
                   <th>Unrealized PnL</th>
                   <th>Action</th>
@@ -721,34 +726,53 @@ export const TerminalView: React.FC<TerminalViewProps> = ({
                     </td>
                   </tr>
                 ) : (
-                  positions.map((p) => (
-                    <tr key={p.symbol + p.broker}>
-                      <td className="mono">
-                        <strong>{p.symbol}</strong>
-                      </td>
-                      <td>
-                        <span className={`tag ${p.side === "long" ? "tag-emerald" : "tag-crimson"}`}>{p.side.toUpperCase()}</span>
-                      </td>
-                      <td className="mono">{p.qty}</td>
-                      <td className="mono">{p.avg_entry_price.toFixed(2)}</td>
-                      <td className="mono">{p.market_price.toFixed(2)}</td>
-                      <td className="mono neg">
-                        {p.stop_loss ? p.stop_loss.toFixed(2) : "—"} {p.breakeven_activated ? "BE" : ""}
-                      </td>
-                      <td className="mono pos">
-                        {p.take_profit_1 ? `${p.take_profit_1.toFixed(2)}${p.partial_tp_taken ? "✓" : ""}` : "—"} /{" "}
-                        {p.take_profit ? p.take_profit.toFixed(2) : "—"}
-                      </td>
-                      <td className={`mono ${p.unrealized_pnl >= 0 ? "pos" : "neg"}`}>
-                        {p.unrealized_pnl >= 0 ? "+" : ""}${p.unrealized_pnl.toFixed(2)}
-                      </td>
-                      <td>
-                        <button className="btn btn-sm btn-crimson" onClick={() => handleClosePosition(p.symbol)}>
-                          Close
-                        </button>
-                      </td>
-                    </tr>
-                  ))
+                  positions.map((p) => {
+                    const isLocked =
+                      p.stop_loss != null &&
+                      (p.side === "long" ? p.stop_loss >= p.avg_entry_price : p.stop_loss <= p.avg_entry_price);
+                    return (
+                      <tr
+                        key={p.symbol + p.broker}
+                        className={`clickable-row ${p.symbol === selectedSymbol ? "selected-row" : ""}`}
+                        onClick={() => onSelectSymbol(p.symbol)}
+                        title={`Inspect ${p.symbol} stops on chart`}
+                      >
+                        <td className="mono">
+                          <strong>{p.symbol}</strong>
+                        </td>
+                        <td>
+                          <span className={`tag ${p.side === "long" ? "tag-emerald" : "tag-crimson"}`}>{p.side.toUpperCase()}</span>
+                        </td>
+                        <td className="mono">{Number(p.qty.toFixed(4))}</td>
+                        <td className="mono">{p.avg_entry_price.toFixed(2)}</td>
+                        <td className="mono">{p.market_price.toFixed(2)}</td>
+                        <td className={`mono ${isLocked ? "pos" : "neg"}`}>
+                          {p.stop_loss ? p.stop_loss.toFixed(2) : "—"}{" "}
+                          <span className="tag" style={{ fontSize: 9, padding: "0 4px" }}>
+                            {(p.stop_mode || (p.breakeven_activated ? "BE" : "INIT")).toUpperCase()}
+                          </span>
+                        </td>
+                        <td className="mono pos">
+                          {p.take_profit_1 ? `${p.take_profit_1.toFixed(2)}${p.partial_tp_taken ? "✓" : ""}` : "—"} /{" "}
+                          {p.take_profit ? p.take_profit.toFixed(2) : "—"}
+                        </td>
+                        <td className={`mono ${p.unrealized_pnl >= 0 ? "pos" : "neg"}`}>
+                          {p.unrealized_pnl >= 0 ? "+" : ""}${p.unrealized_pnl.toFixed(2)}
+                        </td>
+                        <td>
+                          <button
+                            className="btn btn-sm btn-crimson"
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              void handleClosePosition(p.symbol);
+                            }}
+                          >
+                            Close
+                          </button>
+                        </td>
+                      </tr>
+                    );
+                  })
                 )}
               </tbody>
             </table>
@@ -764,6 +788,7 @@ export const TerminalView: React.FC<TerminalViewProps> = ({
                   <th>Side</th>
                   <th>Type</th>
                   <th>Qty</th>
+                  <th>Trigger / Stop / TP</th>
                   <th>Avg Fill</th>
                   <th>Status</th>
                   <th>Action</th>
@@ -772,36 +797,58 @@ export const TerminalView: React.FC<TerminalViewProps> = ({
               <tbody>
                 {orders.length === 0 ? (
                   <tr>
-                    <td colSpan={9} className="muted" style={{ textAlign: "center", padding: 18 }}>
+                    <td colSpan={10} className="muted" style={{ textAlign: "center", padding: 18 }}>
                       No orders yet.
                     </td>
                   </tr>
                 ) : (
-                  orders.map((o) => (
-                    <tr key={o.order_id}>
-                      <td className="mono">{o.order_id}</td>
-                      <td className="mono">{o.broker}</td>
-                      <td className="mono">{o.symbol}</td>
-                      <td>
-                        <span className={`tag ${o.side === "buy" ? "tag-emerald" : "tag-crimson"}`}>{o.side.toUpperCase()}</span>
-                      </td>
-                      <td className="mono">{o.order_type}</td>
-                      <td className="mono">{o.qty}</td>
-                      <td className="mono">{o.avg_fill_price ? o.avg_fill_price.toFixed(2) : "—"}</td>
-                      <td>
-                        <span className="tag">{o.status}</span>
-                      </td>
-                      <td>
-                        {o.status === "new" ? (
-                          <button className="btn btn-sm" onClick={() => handleCancelOrder(o.order_id)}>
-                            Cancel
-                          </button>
-                        ) : (
-                          "—"
-                        )}
-                      </td>
-                    </tr>
-                  ))
+                  orders.map((o) => {
+                    const ordParts = [
+                      o.limit_price ? `L:${o.limit_price.toFixed(2)}` : null,
+                      o.stop_price ? `TRIG:${o.stop_price.toFixed(2)}` : null,
+                      o.stop_loss ? `SL:${o.stop_loss.toFixed(2)}` : null,
+                      o.take_profit ? `TP:${o.take_profit.toFixed(2)}` : null,
+                    ].filter(Boolean);
+                    return (
+                      <tr
+                        key={o.order_id}
+                        className={`clickable-row ${o.symbol === selectedSymbol ? "selected-row" : ""}`}
+                        onClick={() => onSelectSymbol(o.symbol)}
+                        title={`Show ${o.symbol} chart`}
+                      >
+                        <td className="mono">{o.order_id}</td>
+                        <td className="mono">{o.broker}</td>
+                        <td className="mono">{o.symbol}</td>
+                        <td>
+                          <span className={`tag ${o.side === "buy" ? "tag-emerald" : "tag-crimson"}`}>{o.side.toUpperCase()}</span>
+                        </td>
+                        <td className="mono">{o.order_type}</td>
+                        <td className="mono">{Number(o.qty.toFixed(4))}</td>
+                        <td className="mono muted" style={{ fontSize: 10.5 }}>
+                          {ordParts.length > 0 ? ordParts.join(" · ") : "—"}
+                        </td>
+                        <td className="mono">{o.avg_fill_price ? o.avg_fill_price.toFixed(2) : "—"}</td>
+                        <td>
+                          <span className="tag">{o.status}</span>
+                        </td>
+                        <td>
+                          {o.status === "new" ? (
+                            <button
+                              className="btn btn-sm"
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                void handleCancelOrder(o.order_id);
+                              }}
+                            >
+                              Cancel
+                            </button>
+                          ) : (
+                            "—"
+                          )}
+                        </td>
+                      </tr>
+                    );
+                  })
                 )}
               </tbody>
             </table>
@@ -834,7 +881,7 @@ export const TerminalView: React.FC<TerminalViewProps> = ({
                       <td className="mono">{f.fill_id}</td>
                       <td className="mono">{f.symbol}</td>
                       <td className={`mono ${f.side === "buy" ? "pos" : "neg"}`}>{f.side.toUpperCase()}</td>
-                      <td className="mono">{f.qty}</td>
+                      <td className="mono">{Number(f.qty.toFixed(4))}</td>
                       <td className="mono">{f.price.toFixed(2)}</td>
                       <td className="mono muted">${f.commission.toFixed(2)}</td>
                       <td className={`mono ${f.realized_pnl >= 0 ? "pos" : "neg"}`}>

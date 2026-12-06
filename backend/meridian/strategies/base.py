@@ -18,11 +18,12 @@ class Strategy(ABC):
     supported_assets: list[AssetClass]
     default_params: dict[str, Any]
     param_grid: dict[str, list[Any]]
+    default_version: int = 1
 
-    def __init__(self, params: Optional[dict[str, Any]] = None, enabled: bool = True, version: int = 1) -> None:
+    def __init__(self, params: Optional[dict[str, Any]] = None, enabled: bool = True, version: Optional[int] = None) -> None:
         self.params: dict[str, Any] = {**self.default_params, **(params or {})}
         self.enabled: bool = enabled
-        self.version: int = version
+        self.version: int = self.default_version if version is None else version
 
     def to_info(self) -> StrategyInfo:
         return StrategyInfo(

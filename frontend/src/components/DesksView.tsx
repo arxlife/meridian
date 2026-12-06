@@ -17,7 +17,7 @@ const DESK_TABS: Array<{ id: string; label: string; blurb: string }> = [
   {
     id: "equity",
     label: "Stocks (23/5)",
-    blurb: "Equities & ETFs: integer share sizing, VWAP/mean-reversion & momentum strategies, overnight extended sessions.",
+    blurb: "Equities & ETFs: fractional share sizing ($1K+ accounts), dynamic ATR stops, VWAP/mean-reversion & momentum strategies.",
   },
   {
     id: "options",

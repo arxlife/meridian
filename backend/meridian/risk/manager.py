@@ -32,6 +32,9 @@ class TrailingUpdateResult:
     trigger: Optional[str]  # "stop_loss" | "take_profit" | "partial_take_profit" | "stale_exit" | None
     partial_tp_taken: bool = False
     take_profit_1: Optional[float] = None
+    trailing_atr: Optional[float] = None
+    stop_mode: str = "initial"
+    trail_mult_used: float = 0.0
 
 
 @dataclass(frozen=True)
@@ -41,7 +44,7 @@ class PreTradeRiskCheck:
 
 
 class RiskManager:
-    """Institutional risk manager combining ATR sizing, fractional Kelly, and trailing stops."""
+    """Institutional risk manager combining ATR sizing, fractional Kelly, and dynamic multi-phase trailing stops."""
 
     def __init__(self, settings: Settings) -> None:
         self.settings = settings
@@ -68,6 +71,19 @@ class RiskManager:
         scaled = full_kelly * max(0.0, fraction)
         return round(min(max_cap, max(0.0, scaled)), 6)
 
+    @staticmethod
+    def compute_portfolio_heat(positions: list[Position]) -> float:
+        """Total un-locked dollar risk currently exposed between avg_entry_price and active stop_loss."""
+        heat = 0.0
+        for p in positions:
+            if p.stop_loss is None:
+                continue
+            if p.side == "long" and p.stop_loss < p.avg_entry_price:
+                heat += (p.avg_entry_price - p.stop_loss) * p.qty * p.contract_multiplier
+            elif p.side == "short" and p.stop_loss > p.avg_entry_price:
+                heat += (p.stop_loss - p.avg_entry_price) * p.qty * p.contract_multiplier
+        return round(heat, 2)
+
     def size_position(
         self,
         equity: float,
@@ -79,8 +95,9 @@ class RiskManager:
         avg_win_loss_ratio: float = 1.6,
         asset_class: AssetClass = AssetClass.EQUITY,
         sentiment_score: float = 0.0,
+        vol_ratio: float = 1.0,
     ) -> PositionSizingResult:
-        """Compute risk-bounded position size and initial ATR-based SL/TP levels."""
+        """Compute risk-bounded position size and initial dynamic ATR-based SL/TP levels."""
         if equity <= 0.0 or entry_price <= 0.0:
             raise ValueError("equity and entry_price must be positive")
 
@@ -88,8 +105,13 @@ class RiskManager:
         mult = max(1e-6, float(contract_multiplier))
         safe_atr = max(float(atr), entry_price * 0.0025)
 
-        stop_distance = safe_atr * self.settings.atr_sl_mult
-        tp_distance = safe_atr * self.settings.atr_tp_mult
+        if self.settings.dynamic_stops_enabled:
+            vol_adj = min(1.18, max(0.85, max(0.25, float(vol_ratio)) ** 0.30))
+        else:
+            vol_adj = 1.0
+
+        stop_distance = safe_atr * self.settings.atr_sl_mult * vol_adj
+        tp_distance = safe_atr * self.settings.atr_tp_mult * (max(0.92, vol_adj) if self.settings.dynamic_stops_enabled else 1.0)
 
         if order_side == OrderSide.BUY:
             stop_loss = max(0.0001, entry_price - stop_distance)
@@ -99,7 +121,6 @@ class RiskManager:
             take_profit = max(0.0001, entry_price - tp_distance)
 
         risk_dollars = equity * self.settings.risk_per_trade_pct
-        # Adjust risk modestly by sentiment alignment
         if order_side == OrderSide.BUY and sentiment_score > 0.25:
             risk_dollars *= 1.1
         elif order_side == OrderSide.SELL and sentiment_score < -0.25:
@@ -122,7 +143,10 @@ class RiskManager:
 
         raw_qty = min(atr_qty, kelly_qty if kelly_qty > 0 else atr_qty, notional_cap_qty)
 
-        if asset_class in {AssetClass.CRYPTO, AssetClass.FOREX}:
+        is_fractional = asset_class in {AssetClass.CRYPTO, AssetClass.FOREX} or (
+            asset_class == AssetClass.EQUITY and self.settings.allow_fractional_equities
+        )
+        if is_fractional:
             final_qty = round(max(0.001, raw_qty), 4)
         else:
             final_qty = float(max(1, int(raw_qty)))
@@ -146,11 +170,18 @@ class RiskManager:
         current_price: float,
         current_atr: float,
         bars_held: int = 0,
+        vol_ratio: float = 1.0,
+        momentum_fading: bool = False,
+        swing_stop_ref: Optional[float] = None,
+        dynamic_stops: Optional[bool] = None,
     ) -> TrailingUpdateResult:
-        """Apply two-stage partial take-profit, breakeven ratchet, monotonic trailing SL, and stale-trade exit."""
+        """Apply two-stage partial TP, time-decay stop, breakeven lock, and dynamic Chandelier trailing stop."""
+        use_dyn = self.settings.dynamic_stops_enabled if dynamic_stops is None else dynamic_stops
         entry = position.avg_entry_price
         safe_atr = max(float(current_atr), entry * 0.002)
-        trail_dist = safe_atr * self.settings.trailing_atr_mult
+        base_trail_mult = float(self.settings.trailing_atr_mult)
+        t_mult_used = base_trail_mult
+
         init_risk = position.initial_risk_per_unit
         if init_risk is None or init_risk <= 0.0:
             if position.stop_loss is not None:
@@ -165,40 +196,90 @@ class RiskManager:
         hwm = position.high_water_mark if position.high_water_mark is not None else entry
         lwm = position.low_water_mark if position.low_water_mark is not None else entry
         be_active = position.breakeven_activated
+        stop_mode = position.stop_mode or "initial"
         trigger: Optional[str] = None
         decimals = 4 if position.asset_class == AssetClass.FOREX else 2
 
         if position.side == "long":
-            # First check if existing stop or full target was breached
             if sl is not None and current_price <= sl:
-                return TrailingUpdateResult(sl, tp, hwm, lwm, be_active, "stop_loss", partial_done, tp1)
+                return TrailingUpdateResult(
+                    sl, tp, hwm, lwm, be_active, "stop_loss", partial_done, tp1,
+                    round(safe_atr * t_mult_used, decimals), stop_mode, round(t_mult_used, 3),
+                )
             if tp is not None and current_price >= tp:
-                return TrailingUpdateResult(sl, tp, hwm, lwm, be_active, "take_profit", partial_done, tp1)
+                return TrailingUpdateResult(
+                    sl, tp, hwm, lwm, be_active, "take_profit", partial_done, tp1,
+                    round(safe_atr * t_mult_used, decimals), stop_mode, round(t_mult_used, 3),
+                )
 
             hwm = max(hwm, current_price)
+            mfe_r = (hwm - entry) / max(init_risk, 1e-9)
 
-            # Stage 1 partial take-profit & profit lock above commission buffer
             if tp1 is not None and not partial_done and current_price >= tp1:
                 partial_done = True
                 be_active = True
-                lock_px = entry + init_risk * 0.10
+                lock_px = entry + init_risk * (0.12 if use_dyn else 0.10)
                 sl = lock_px if sl is None else max(sl, lock_px)
+                stop_mode = "tp1_lock"
                 trigger = "partial_take_profit"
             else:
-                # Breakeven trigger check (+0.05R commission buffer)
+                if (
+                    use_dyn
+                    and not partial_done
+                    and bars_held >= 8
+                    and mfe_r < 0.40
+                ):
+                    decay = min(0.45, (bars_held - 7) * 0.04)
+                    time_sl = entry - init_risk * (1.0 - decay)
+                    if sl is None or time_sl > sl:
+                        sl = time_sl
+                        if not be_active:
+                            stop_mode = "time_decay"
+
                 if not be_active and (current_price - entry) >= init_risk * self.settings.breakeven_trigger_r:
                     be_active = True
-                    be_px = entry + init_risk * 0.05
+                    be_px = entry + init_risk * (0.06 if use_dyn else 0.05)
                     sl = be_px if sl is None else max(sl, be_px)
+                    stop_mode = "breakeven"
 
-                # Tighten trailing stop once trade proves itself (+0.5R) or partial/breakeven activated
-                if partial_done or be_active or (hwm - entry) >= init_risk * 0.5:
+                if partial_done or be_active or mfe_r >= 0.50:
+                    if use_dyn:
+                        scale = base_trail_mult / 1.05
+                        if mfe_r >= 2.2:
+                            t_mult_used = 0.55 * scale
+                            tier_mode = "tight_trail"
+                        elif mfe_r >= 1.5:
+                            t_mult_used = 0.72 * scale
+                            tier_mode = "tight_trail"
+                        elif partial_done:
+                            t_mult_used = 0.90 * scale
+                            tier_mode = "chandelier_trail"
+                        else:
+                            t_mult_used = 1.05 * scale
+                            tier_mode = "chandelier_trail"
+
+                        vol_factor = min(1.18, max(0.82, max(0.25, float(vol_ratio)) ** 0.25))
+                        t_mult_used *= vol_factor
+
+                        if momentum_fading and mfe_r >= 1.10:
+                            t_mult_used *= 0.78
+                            tier_mode = "exhaustion_tight"
+                    else:
+                        t_mult_used = base_trail_mult
+                        tier_mode = "chandelier_trail"
+
+                    trail_dist = safe_atr * t_mult_used
                     candidate_sl = hwm - trail_dist
+                    if use_dyn and partial_done and swing_stop_ref is not None:
+                        candidate_sl = max(candidate_sl, min(swing_stop_ref, current_price - safe_atr * 0.40))
                     if be_active:
                         candidate_sl = max(candidate_sl, entry)
-                    sl = candidate_sl if sl is None else max(sl, candidate_sl)
+                    if sl is None or candidate_sl > sl:
+                        sl = candidate_sl
+                        stop_mode = tier_mode
+                else:
+                    trail_dist = safe_atr * base_trail_mult
 
-                # Stale-trade time stop: cut non-advancing capital locks early
                 if (
                     self.settings.stale_trade_bars > 0
                     and bars_held >= self.settings.stale_trade_bars
@@ -210,29 +291,83 @@ class RiskManager:
 
         else:  # short
             if sl is not None and current_price >= sl:
-                return TrailingUpdateResult(sl, tp, hwm, lwm, be_active, "stop_loss", partial_done, tp1)
+                return TrailingUpdateResult(
+                    sl, tp, hwm, lwm, be_active, "stop_loss", partial_done, tp1,
+                    round(safe_atr * t_mult_used, decimals), stop_mode, round(t_mult_used, 3),
+                )
             if tp is not None and current_price <= tp:
-                return TrailingUpdateResult(sl, tp, hwm, lwm, be_active, "take_profit", partial_done, tp1)
+                return TrailingUpdateResult(
+                    sl, tp, hwm, lwm, be_active, "take_profit", partial_done, tp1,
+                    round(safe_atr * t_mult_used, decimals), stop_mode, round(t_mult_used, 3),
+                )
 
             lwm = min(lwm, current_price)
+            mfe_r = (entry - lwm) / max(init_risk, 1e-9)
 
             if tp1 is not None and not partial_done and current_price <= tp1:
                 partial_done = True
                 be_active = True
-                lock_px = entry - init_risk * 0.10
+                lock_px = entry - init_risk * (0.12 if use_dyn else 0.10)
                 sl = lock_px if sl is None else min(sl, lock_px)
+                stop_mode = "tp1_lock"
                 trigger = "partial_take_profit"
             else:
+                if (
+                    use_dyn
+                    and not partial_done
+                    and bars_held >= 8
+                    and mfe_r < 0.40
+                ):
+                    decay = min(0.45, (bars_held - 7) * 0.04)
+                    time_sl = entry + init_risk * (1.0 - decay)
+                    if sl is None or time_sl < sl:
+                        sl = time_sl
+                        if not be_active:
+                            stop_mode = "time_decay"
+
                 if not be_active and (entry - current_price) >= init_risk * self.settings.breakeven_trigger_r:
                     be_active = True
-                    be_px = entry - init_risk * 0.05
+                    be_px = entry - init_risk * (0.06 if use_dyn else 0.05)
                     sl = be_px if sl is None else min(sl, be_px)
+                    stop_mode = "breakeven"
 
-                if partial_done or be_active or (entry - lwm) >= init_risk * 0.5:
+                if partial_done or be_active or mfe_r >= 0.50:
+                    if use_dyn:
+                        scale = base_trail_mult / 1.05
+                        if mfe_r >= 2.2:
+                            t_mult_used = 0.55 * scale
+                            tier_mode = "tight_trail"
+                        elif mfe_r >= 1.5:
+                            t_mult_used = 0.72 * scale
+                            tier_mode = "tight_trail"
+                        elif partial_done:
+                            t_mult_used = 0.90 * scale
+                            tier_mode = "chandelier_trail"
+                        else:
+                            t_mult_used = 1.05 * scale
+                            tier_mode = "chandelier_trail"
+
+                        vol_factor = min(1.18, max(0.82, max(0.25, float(vol_ratio)) ** 0.25))
+                        t_mult_used *= vol_factor
+
+                        if momentum_fading and mfe_r >= 1.10:
+                            t_mult_used *= 0.78
+                            tier_mode = "exhaustion_tight"
+                    else:
+                        t_mult_used = base_trail_mult
+                        tier_mode = "chandelier_trail"
+
+                    trail_dist = safe_atr * t_mult_used
                     candidate_sl = lwm + trail_dist
+                    if use_dyn and partial_done and swing_stop_ref is not None:
+                        candidate_sl = min(candidate_sl, max(swing_stop_ref, current_price + safe_atr * 0.40))
                     if be_active:
                         candidate_sl = min(candidate_sl, entry)
-                    sl = candidate_sl if sl is None else min(sl, candidate_sl)
+                    if sl is None or candidate_sl < sl:
+                        sl = candidate_sl
+                        stop_mode = tier_mode
+                else:
+                    trail_dist = safe_atr * base_trail_mult
 
                 if (
                     self.settings.stale_trade_bars > 0
@@ -252,6 +387,9 @@ class RiskManager:
             trigger=trigger,
             partial_tp_taken=partial_done,
             take_profit_1=round(tp1, decimals) if tp1 is not None else None,
+            trailing_atr=round(safe_atr * t_mult_used, decimals),
+            stop_mode=stop_mode,
+            trail_mult_used=round(t_mult_used, 3),
         )
 
     def check_pre_trade_risk(

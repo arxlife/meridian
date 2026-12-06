@@ -24,6 +24,9 @@ export const AutonomyView: React.FC<AutonomyViewProps> = ({ onRefresh, onNotify 
     adaptive_sizing_enabled: true,
     partial_tp_enabled: true,
     loss_streak_breaker: true,
+    dynamic_stops_enabled: true,
+    portfolio_heat_guard: true,
+    drawdown_throttle_enabled: true,
     auto_review_on_stop: true,
   });
   const [reviews, setReviews] = useState<SessionReview[]>([]);
@@ -202,6 +205,30 @@ export const AutonomyView: React.FC<AutonomyViewProps> = ({ onRefresh, onNotify 
               <label className="row" style={{ gap: 5, textTransform: "none" }}>
                 <input
                   type="checkbox"
+                  checked={cfg.dynamic_stops_enabled ?? true}
+                  onChange={(e) => setCfg({ ...cfg, dynamic_stops_enabled: e.target.checked })}
+                />
+                Dynamic Volatility &amp; Time-Decay Stops
+              </label>
+              <label className="row" style={{ gap: 5, textTransform: "none" }}>
+                <input
+                  type="checkbox"
+                  checked={cfg.portfolio_heat_guard ?? true}
+                  onChange={(e) => setCfg({ ...cfg, portfolio_heat_guard: e.target.checked })}
+                />
+                Portfolio Heat Cap (4.5%)
+              </label>
+              <label className="row" style={{ gap: 5, textTransform: "none" }}>
+                <input
+                  type="checkbox"
+                  checked={cfg.drawdown_throttle_enabled ?? true}
+                  onChange={(e) => setCfg({ ...cfg, drawdown_throttle_enabled: e.target.checked })}
+                />
+                Drawdown Risk Throttle
+              </label>
+              <label className="row" style={{ gap: 5, textTransform: "none" }}>
+                <input
+                  type="checkbox"
                   checked={cfg.auto_review_on_stop}
                   onChange={(e) => setCfg({ ...cfg, auto_review_on_stop: e.target.checked })}
                 />
@@ -209,9 +236,30 @@ export const AutonomyView: React.FC<AutonomyViewProps> = ({ onRefresh, onNotify 
               </label>
             </div>
 
-            <button type="submit" className="btn btn-primary" disabled={busy} style={{ width: "100%" }}>
-              Save Guardrails
-            </button>
+            <div className="field-row" style={{ marginBottom: 0 }}>
+              <button type="submit" className="btn btn-primary" disabled={busy}>
+                Save Guardrails
+              </button>
+              <button
+                type="button"
+                className="btn btn-emerald"
+                disabled={busy}
+                onClick={async () => {
+                  setBusy(true);
+                  try {
+                    await api.applyAccountProfile({ profile: "small_1k", reset_balance: false, clear_history: false });
+                    await onRefresh();
+                    onNotify("Applied $1,000 small-account risk parameters (kept existing balance)");
+                  } catch (err) {
+                    onNotify(err instanceof Error ? err.message : "Failed to apply $1K risk profile", true);
+                  } finally {
+                    setBusy(false);
+                  }
+                }}
+              >
+                Tune Risk for $1K Account
+              </button>
+            </div>
           </form>
         </section>
 

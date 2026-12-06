@@ -151,7 +151,7 @@ def test_two_stage_partial_tp1_profit_lock_and_stale_exit(client: TestClient):
     assert ord_res.status_code == 200
     fill_px = ord_res.json()["avg_fill_price"]
     init_risk = abs(fill_px - sl_px)
-    expected_tp1 = round(fill_px + init_risk * 0.95, 2)
+    expected_tp1 = round(fill_px + init_risk * engine.settings.partial_tp_r, 2)
 
     port = client.get("/api/portfolio").json()
     pos = next(p for p in port["positions"] if p["symbol"] == "NVDA")

@@ -11,6 +11,7 @@ from dataclasses import replace
 from datetime import datetime, timezone
 from typing import Any, Callable, Optional
 
+import numpy as np
 from fastapi import WebSocket
 
 from meridian.adapters.registry import AdapterRegistry
@@ -31,18 +32,111 @@ from meridian.market_data import MarketDataHub
 from meridian.models import (
     AIRequest,
     AccountSnapshot,
+    AssetClass,
     EngineStatus,
     OrderRequest,
     OrderSide,
     OrderType,
     SignalAction,
 )
+from meridian.quant.indicators import atr as calc_atr, ema as calc_ema
 from meridian.risk.manager import RiskManager
 from meridian.secrets import SettingsVault
 from meridian.sentiment.engine import SentimentEngine
 from meridian.strategies.implementations import StrategyRegistry
 
 logger = logging.getLogger("meridian.engine")
+
+ACCOUNT_PROFILES: dict[str, dict[str, Any]] = {
+    "small_1k": {
+        "label": "$1K Small Account",
+        "initial_capital": 1_000.0,
+        "vars": {
+            "MERIDIAN_INITIAL_CAPITAL": "1000.0",
+            "MERIDIAN_RISK_PER_TRADE_PCT": "0.015",
+            "MERIDIAN_ATR_SL_MULT": "1.6",
+            "MERIDIAN_ATR_TP_MULT": "3.2",
+            "MERIDIAN_PARTIAL_TP_R": "0.90",
+            "MERIDIAN_BREAKEVEN_TRIGGER_R": "0.75",
+            "MERIDIAN_TRAILING_ATR_MULT": "1.05",
+            "MERIDIAN_DYNAMIC_STOPS": "1",
+            "MERIDIAN_ALLOW_FRACTIONAL_EQUITIES": "1",
+            "MERIDIAN_MAX_DAILY_DRAWDOWN_PCT": "0.04",
+            "MERIDIAN_MAX_GROSS_LEVERAGE": "1.5",
+            "MERIDIAN_MAX_OPEN_POSITIONS": "4",
+            "MERIDIAN_MAX_SYMBOL_EXPOSURE_PCT": "0.30",
+            "MERIDIAN_MAX_PORTFOLIO_HEAT_PCT": "0.045",
+            "MERIDIAN_MAX_CORRELATED_POSITIONS": "2",
+            "MERIDIAN_MIN_ORDER_NOTIONAL": "15.0",
+        },
+    },
+    "growth_5k": {
+        "label": "$5K Growth",
+        "initial_capital": 5_000.0,
+        "vars": {
+            "MERIDIAN_INITIAL_CAPITAL": "5000.0",
+            "MERIDIAN_RISK_PER_TRADE_PCT": "0.0125",
+            "MERIDIAN_ATR_SL_MULT": "1.6",
+            "MERIDIAN_ATR_TP_MULT": "3.2",
+            "MERIDIAN_PARTIAL_TP_R": "0.90",
+            "MERIDIAN_BREAKEVEN_TRIGGER_R": "0.75",
+            "MERIDIAN_TRAILING_ATR_MULT": "1.05",
+            "MERIDIAN_DYNAMIC_STOPS": "1",
+            "MERIDIAN_ALLOW_FRACTIONAL_EQUITIES": "1",
+            "MERIDIAN_MAX_DAILY_DRAWDOWN_PCT": "0.045",
+            "MERIDIAN_MAX_GROSS_LEVERAGE": "1.75",
+            "MERIDIAN_MAX_OPEN_POSITIONS": "6",
+            "MERIDIAN_MAX_SYMBOL_EXPOSURE_PCT": "0.25",
+            "MERIDIAN_MAX_PORTFOLIO_HEAT_PCT": "0.05",
+            "MERIDIAN_MAX_CORRELATED_POSITIONS": "2",
+            "MERIDIAN_MIN_ORDER_NOTIONAL": "25.0",
+        },
+    },
+    "pdt_25k": {
+        "label": "$25K PDT",
+        "initial_capital": 25_000.0,
+        "vars": {
+            "MERIDIAN_INITIAL_CAPITAL": "25000.0",
+            "MERIDIAN_RISK_PER_TRADE_PCT": "0.01",
+            "MERIDIAN_ATR_SL_MULT": "1.6",
+            "MERIDIAN_ATR_TP_MULT": "3.2",
+            "MERIDIAN_PARTIAL_TP_R": "0.90",
+            "MERIDIAN_BREAKEVEN_TRIGGER_R": "0.75",
+            "MERIDIAN_TRAILING_ATR_MULT": "1.05",
+            "MERIDIAN_DYNAMIC_STOPS": "1",
+            "MERIDIAN_ALLOW_FRACTIONAL_EQUITIES": "1",
+            "MERIDIAN_MAX_DAILY_DRAWDOWN_PCT": "0.05",
+            "MERIDIAN_MAX_GROSS_LEVERAGE": "2.0",
+            "MERIDIAN_MAX_OPEN_POSITIONS": "8",
+            "MERIDIAN_MAX_SYMBOL_EXPOSURE_PCT": "0.25",
+            "MERIDIAN_MAX_PORTFOLIO_HEAT_PCT": "0.05",
+            "MERIDIAN_MAX_CORRELATED_POSITIONS": "3",
+            "MERIDIAN_MIN_ORDER_NOTIONAL": "50.0",
+        },
+    },
+    "pro_100k": {
+        "label": "$100K Pro",
+        "initial_capital": 100_000.0,
+        "vars": {
+            "MERIDIAN_INITIAL_CAPITAL": "100000.0",
+            "MERIDIAN_RISK_PER_TRADE_PCT": "0.01",
+            "MERIDIAN_ATR_SL_MULT": "1.6",
+            "MERIDIAN_ATR_TP_MULT": "3.2",
+            "MERIDIAN_PARTIAL_TP_R": "0.90",
+            "MERIDIAN_BREAKEVEN_TRIGGER_R": "0.75",
+            "MERIDIAN_TRAILING_ATR_MULT": "1.05",
+            "MERIDIAN_DYNAMIC_STOPS": "1",
+            "MERIDIAN_ALLOW_FRACTIONAL_EQUITIES": "1",
+            "MERIDIAN_MAX_DAILY_DRAWDOWN_PCT": "0.05",
+            "MERIDIAN_MAX_GROSS_LEVERAGE": "2.0",
+            "MERIDIAN_MAX_OPEN_POSITIONS": "12",
+            "MERIDIAN_MAX_SYMBOL_EXPOSURE_PCT": "0.25",
+            "MERIDIAN_MAX_PORTFOLIO_HEAT_PCT": "0.06",
+            "MERIDIAN_MAX_CORRELATED_POSITIONS": "4",
+            "MERIDIAN_MIN_ORDER_NOTIONAL": "100.0",
+        },
+    },
+}
 
 _VAULT_SETTINGS_MAP: dict[str, tuple[str, Callable[[str], Any]]] = {
     "MERIDIAN_AUTONOMOUS": ("autonomous", lambda v: v.strip().lower() in {"1", "true", "yes", "on"}),
@@ -62,9 +156,15 @@ _VAULT_SETTINGS_MAP: dict[str, tuple[str, Callable[[str], Any]]] = {
     "MERIDIAN_BREAKEVEN_TRIGGER_R": ("breakeven_trigger_r", lambda v: float(v.strip())),
     "MERIDIAN_TRAILING_ATR_MULT": ("trailing_atr_mult", lambda v: float(v.strip())),
     "MERIDIAN_STALE_TRADE_BARS": ("stale_trade_bars", lambda v: int(float(v.strip()))),
+    "MERIDIAN_DYNAMIC_STOPS": ("dynamic_stops_enabled", lambda v: v.strip().lower() in {"1", "true", "yes", "on"}),
+    "MERIDIAN_ALLOW_FRACTIONAL_EQUITIES": ("allow_fractional_equities", lambda v: v.strip().lower() in {"1", "true", "yes", "on"}),
     "MERIDIAN_MAX_DAILY_DRAWDOWN_PCT": ("max_daily_drawdown_pct", lambda v: float(v.strip())),
     "MERIDIAN_MAX_GROSS_LEVERAGE": ("max_gross_leverage", lambda v: float(v.strip())),
     "MERIDIAN_MAX_OPEN_POSITIONS": ("max_open_positions", lambda v: int(float(v.strip()))),
+    "MERIDIAN_MAX_SYMBOL_EXPOSURE_PCT": ("max_symbol_exposure_pct", lambda v: float(v.strip())),
+    "MERIDIAN_MAX_PORTFOLIO_HEAT_PCT": ("max_portfolio_heat_pct", lambda v: float(v.strip())),
+    "MERIDIAN_MAX_CORRELATED_POSITIONS": ("max_correlated_positions", lambda v: int(float(v.strip()))),
+    "MERIDIAN_MIN_ORDER_NOTIONAL": ("min_order_notional", lambda v: float(v.strip())),
     "MERIDIAN_SENTIMENT_VETO_THRESHOLD": ("sentiment_veto_threshold", lambda v: float(v.strip())),
     "MERIDIAN_AI_HARNESS": ("default_ai_harness", lambda v: v.strip().lower()),
 }
@@ -152,12 +252,20 @@ class MeridianEngine:
             if saved_mode in {"paper", "live"}
             else ("paper" if self.adapters.active_broker == "paper" else "live")
         )
+        saved_profile = self.db.get_state("account_profile")
+        if isinstance(saved_profile, str) and saved_profile in ACCOUNT_PROFILES:
+            self.account_profile = saved_profile
+        else:
+            eq_seed = float(self.settings.initial_capital)
+            self.account_profile = "small_1k" if eq_seed <= 2500 else ("growth_5k" if eq_seed <= 12_000 else ("pdt_25k" if eq_seed <= 50_000 else "pro_100k"))
         saved_auto = self.db.get_state("autonomy_config")
         self.autonomy_cfg = AutonomyConfig(**saved_auto) if isinstance(saved_auto, dict) else AutonomyConfig()
 
         self._position_entry_tick: dict[str, int] = {}
         self._symbol_cooldown_until: dict[str, int] = {}
         self._symbol_regimes: dict[str, dict[str, Any]] = {}
+        self._pos_last_bar_ts: dict[str, str] = {}
+        self._last_entry_bar_ts: dict[str, str] = {}
         self._last_live_poll_ts: float = 0.0
         self._live_sync_lock = asyncio.Lock()
         self._live_sync_task: Optional[asyncio.Task[Any]] = None
@@ -185,6 +293,15 @@ class MeridianEngine:
                 drawdown_pct=0.0,
             )
 
+    def _current_portfolio_heat_pct(self) -> float:
+        try:
+            pos_list = list(self.adapters.paper._positions.values())
+            heat = self.risk.compute_portfolio_heat(pos_list)
+            eq = max(1.0, float(self.adapters.paper._cash))
+            return round((heat / eq) * 100.0, 2)
+        except Exception:
+            return 0.0
+
     def status(self) -> EngineStatus:
         return EngineStatus(
             running=self._running,
@@ -203,6 +320,8 @@ class MeridianEngine:
             market_data_mode=self.settings.market_data_mode,
             live_data_synced_at=self.market_data.last_live_sync_at,
             live_quotes_count=self.market_data.live_quotes_count(),
+            account_profile=self.account_profile,
+            portfolio_heat_pct=self._current_portfolio_heat_pct(),
             build_sha=self.build_sha,
             build_time=self.build_time,
         )
@@ -369,21 +488,73 @@ class MeridianEngine:
             return snap
         return await self.snapshot_payload(extra={"event": "market_data_mode_changed"})
 
+    def _compute_bar_dynamics(self, symbol: str, side: str) -> tuple[float, bool, Optional[float]]:
+        """Compute short/long ATR volatility ratio, momentum exhaustion flag, and swing stop reference."""
+        bars = self.market_data.get_bars(symbol, limit=60)
+        if len(bars) < 16:
+            return (1.0, False, None)
+        opens = np.array([b.open for b in bars], dtype=float)
+        highs = np.array([b.high for b in bars], dtype=float)
+        lows = np.array([b.low for b in bars], dtype=float)
+        closes = np.array([b.close for b in bars], dtype=float)
+
+        atr5 = calc_atr(highs, lows, closes, 5)
+        atr14 = calc_atr(highs, lows, closes, 14)
+        atr40 = calc_atr(highs, lows, closes, 40)
+        ema9 = calc_ema(closes, 9)
+
+        cur_atr14 = max(float(atr14[-1]), float(closes[-1]) * 0.002)
+        base_atr40 = float(np.mean(atr40[-min(20, len(atr40)) :])) if len(atr40) else cur_atr14
+        vol_ratio = min(3.0, max(0.35, float(atr5[-1]) / max(base_atr40, 1e-9)))
+
+        cur_close = float(closes[-1])
+        cur_open = float(opens[-1])
+        cur_ema9 = float(ema9[-1])
+        if side == "long":
+            momentum_fading = cur_close < cur_ema9 and cur_close < cur_open
+            swing_ref = float(np.min(lows[-min(3, len(lows)) :])) - cur_atr14 * 0.30
+        else:
+            momentum_fading = cur_close > cur_ema9 and cur_close > cur_open
+            swing_ref = float(np.max(highs[-min(3, len(highs)) :])) + cur_atr14 * 0.30
+        return (round(vol_ratio, 3), momentum_fading, round(swing_ref, 4))
+
     async def _manage_open_positions(self, advance_bar: bool = True) -> list[dict[str, Any]]:
-        """Update two-stage TP1, trailing stops, and SL/TP/stale exits on open paper positions."""
+        """Update two-stage TP1, dynamic multi-phase trailing stops, and SL/TP/stale exits."""
         closed_events: list[dict[str, Any]] = []
         paper = self.adapters.paper
         positions = await paper.get_positions()
+        active_syms = {p.symbol for p in positions}
+        for stale_sym in list(self._pos_last_bar_ts.keys()):
+            if stale_sym not in active_syms:
+                self._pos_last_bar_ts.pop(stale_sym, None)
+
         for pos in positions:
             quote = self.market_data.get_quote(pos.symbol)
             if not quote:
                 continue
-            next_bars_held = int(pos.bars_held) + (1 if advance_bar else 0)
+
+            bar_inc = 0
+            if advance_bar:
+                if self.settings.market_data_mode == "live":
+                    sym_bars = self.market_data.get_bars(pos.symbol, limit=2)
+                    latest_ts = sym_bars[-1].timestamp if sym_bars else quote.timestamp
+                    if self._pos_last_bar_ts.get(pos.symbol) != latest_ts:
+                        bar_inc = 1
+                        self._pos_last_bar_ts[pos.symbol] = latest_ts
+                else:
+                    bar_inc = 1
+            next_bars_held = int(pos.bars_held) + bar_inc
+
+            vol_ratio, momentum_fading, swing_ref = self._compute_bar_dynamics(pos.symbol, pos.side)
             upd = self.risk.update_trailing_levels(
                 pos,
                 quote.last,
                 quote.atr,
                 bars_held=next_bars_held,
+                vol_ratio=vol_ratio,
+                momentum_fading=momentum_fading,
+                swing_stop_ref=swing_ref,
+                dynamic_stops=self.autonomy_cfg.dynamic_stops_enabled,
             )
             if upd.trigger == "partial_take_profit":
                 if self.autonomy_cfg.partial_tp_enabled:
@@ -410,6 +581,8 @@ class MeridianEngine:
                     partial_tp_taken=True,
                     take_profit_1=upd.take_profit_1,
                     bars_held=next_bars_held,
+                    trailing_atr=upd.trailing_atr,
+                    stop_mode=upd.stop_mode,
                 )
             elif upd.trigger in {"stop_loss", "take_profit", "stale_exit"}:
                 order = await paper.close_position(pos.symbol, reason=f"risk:{upd.trigger}")
@@ -428,11 +601,13 @@ class MeridianEngine:
                     partial_tp_taken=upd.partial_tp_taken,
                     take_profit_1=upd.take_profit_1,
                     bars_held=next_bars_held,
+                    trailing_atr=upd.trailing_atr,
+                    stop_mode=upd.stop_mode,
                 )
         return closed_events
 
     async def step_once(self) -> dict[str, Any]:
-        """Execute one deterministic market + risk + optional autonomous signal cycle."""
+        """Execute one deterministic market + dynamic risk + priority-ranked autonomous cycle."""
         async with self._step_lock:
             self.tick_count += 1
             now_iso = datetime.now(timezone.utc).isoformat()
@@ -446,7 +621,7 @@ class MeridianEngine:
             else:
                 self.market_data.step_all()
 
-            # 2) Process pending limit/stop paper orders & two-stage trailing stops
+            # 2) Process pending limit/stop paper orders & dynamic trailing stops
             self.adapters.paper.process_market_tick()
             risk_exits = await self._manage_open_positions(advance_bar=True)
 
@@ -474,7 +649,7 @@ class MeridianEngine:
                     except Exception:
                         pass
 
-            # 4) Evaluate enabled strategies if autonomous mode is enabled
+            # 4) Evaluate enabled strategies with cross-universe priority ranking & heat protection
             emitted_signals: list[dict[str, Any]] = []
             executed_orders: list[dict[str, Any]] = []
 
@@ -486,8 +661,9 @@ class MeridianEngine:
                     for sym in wl.get("symbols", []):
                         if sym not in wl_symbols:
                             wl_symbols.append(sym)
-                active_symbols = wl_symbols or ["SPY", "QQQ", "NVDA", "BTC-USD", "ETH-USD", "ES", "GC"]
+                active_symbols = wl_symbols or ["SPY", "QQQ", "NVDA", "AMD", "IWM", "PLTR", "BTC-USD", "ETH-USD", "SOL-USD"]
                 pos_map = {p.symbol: p for p in positions}
+                candidates: list[dict[str, Any]] = []
 
                 for sym in active_symbols:
                     bars = self.market_data.get_bars(sym, limit=120)
@@ -511,6 +687,8 @@ class MeridianEngine:
 
                     buy_score = 0.0
                     sell_score = 0.0
+                    buy_votes = 0
+                    sell_votes = 0
                     best_buy = None
                     best_buy_conf = 0.0
                     best_sell = None
@@ -535,11 +713,13 @@ class MeridianEngine:
 
                             if sig.action == SignalAction.BUY:
                                 buy_score += eff_conf
+                                buy_votes += 1
                                 if best_buy is None or eff_conf > best_buy_conf:
                                     best_buy = sig
                                     best_buy_conf = eff_conf
                             else:
                                 sell_score += eff_conf
+                                sell_votes += 1
                                 if best_sell is None or eff_conf > best_sell_conf:
                                     best_sell = sig
                                     best_sell_conf = eff_conf
@@ -547,7 +727,6 @@ class MeridianEngine:
                     if best_buy is None and best_sell is None:
                         continue
 
-                    # Prevent whipsaw when opposing strategies conflict closely
                     if buy_score > 0.0 and sell_score > 0.0:
                         stronger = max(buy_score, sell_score)
                         weaker = min(buy_score, sell_score)
@@ -558,9 +737,11 @@ class MeridianEngine:
                     if buy_score >= sell_score and best_buy is not None:
                         best_signal = best_buy
                         best_eff_conf = best_buy_conf
+                        n_votes = buy_votes
                     elif best_sell is not None:
                         best_signal = best_sell
                         best_eff_conf = best_sell_conf
+                        n_votes = sell_votes
                     else:
                         continue
 
@@ -593,8 +774,47 @@ class MeridianEngine:
                             self._position_entry_tick.pop(sym, None)
                         continue
 
-                    # Respect post-loss cooldown before opening a new trade
                     if self.tick_count < self._symbol_cooldown_until.get(sym, 0):
+                        continue
+
+                    if self.settings.market_data_mode == "live" and self._last_entry_bar_ts.get(sym) == bars[-1].timestamp:
+                        continue
+
+                    priority = best_eff_conf + 0.08 * max(0, n_votes - 1)
+                    candidates.append(
+                        {
+                            "priority": priority,
+                            "n_votes": n_votes,
+                            "sym": sym,
+                            "bars": bars,
+                            "quote": quote,
+                            "regime": regime,
+                            "sent": sent,
+                            "signal": best_signal,
+                            "eff_conf": best_eff_conf,
+                            "side": desired_side,
+                        }
+                    )
+
+                candidates.sort(key=lambda c: c["priority"], reverse=True)
+                for cand in candidates:
+                    if len(positions) >= self.settings.max_open_positions:
+                        break
+                    sym = cand["sym"]
+                    quote = cand["quote"]
+                    regime = cand["regime"]
+                    sent = cand["sent"]
+                    best_signal = cand["signal"]
+                    best_eff_conf = cand["eff_conf"]
+                    desired_side = cand["side"]
+                    n_votes = cand["n_votes"]
+                    bars = cand["bars"]
+
+                    side_str = "long" if desired_side == OrderSide.BUY else "short"
+                    same_cluster = sum(
+                        1 for p in positions if p.asset_class == quote.asset_class and p.side == side_str
+                    )
+                    if same_cluster >= self.settings.max_correlated_positions:
                         continue
 
                     mult = self.market_data.get_contract_multiplier(sym)
@@ -603,6 +823,7 @@ class MeridianEngine:
                         if self.autonomy_cfg.adaptive_sizing_enabled
                         else (0.55, 1.6, 1.0)
                     )
+                    vol_ratio, _, _ = self._compute_bar_dynamics(sym, side_str)
                     sizing = self.risk.size_position(
                         equity=account.equity,
                         entry_price=quote.last,
@@ -613,10 +834,12 @@ class MeridianEngine:
                         avg_win_loss_ratio=payoff_ratio,
                         asset_class=quote.asset_class,
                         sentiment_score=sent,
+                        vol_ratio=vol_ratio,
                     )
 
-                    # Never force 1 oversized whole contract when risk/notional caps dictate < 1 unit
-                    is_fractional = quote.asset_class in {quote.asset_class.CRYPTO, quote.asset_class.FOREX}
+                    is_fractional = quote.asset_class in {AssetClass.CRYPTO, AssetClass.FOREX} or (
+                        quote.asset_class == AssetClass.EQUITY and self.settings.allow_fractional_equities
+                    )
                     if not is_fractional and (sizing.atr_qty < 1.0 or sizing.notional_cap_qty < 1.0):
                         continue
 
@@ -627,7 +850,14 @@ class MeridianEngine:
                         else 0
                     )
                     cb_mult = self.advisor.circuit_breaker_multiplier(streak)
-                    adj_qty = sizing.final_qty * vol_mult * min(1.2, perf_mult) * cb_mult
+                    dd_mult = (
+                        0.45
+                        if account.drawdown_pct >= 0.035
+                        else (0.70 if account.drawdown_pct >= 0.02 else 1.0)
+                    ) if self.autonomy_cfg.drawdown_throttle_enabled else 1.0
+                    conf_boost = 1.15 if n_votes >= 2 else 1.0
+
+                    adj_qty = sizing.final_qty * vol_mult * min(1.2, perf_mult) * cb_mult * dd_mult * conf_boost
                     if is_fractional:
                         qty = round(max(0.001, adj_qty), 4)
                     else:
@@ -637,6 +867,18 @@ class MeridianEngine:
                         qty = float(qty_int)
 
                     notional = qty * quote.last * mult
+                    min_notional = min(self.settings.min_order_notional, max(1.0, account.equity * 0.02))
+                    if notional < min_notional:
+                        continue
+
+                    stop_px = best_signal.stop_loss or sizing.stop_loss
+                    unit_risk = abs(quote.last - stop_px)
+                    if self.autonomy_cfg.portfolio_heat_guard and account.equity > 0:
+                        open_heat = self.risk.compute_portfolio_heat(positions)
+                        trade_heat = unit_risk * qty * mult
+                        if (open_heat + trade_heat) > account.equity * self.settings.max_portfolio_heat_pct * 1.05:
+                            continue
+
                     check = self.risk.check_pre_trade_risk(
                         account=account,
                         positions=positions,
@@ -658,13 +900,14 @@ class MeridianEngine:
                         asset_class=quote.asset_class,
                         broker=adapter.adapter_id,
                         strategy_id=best_signal.strategy_id,
-                        stop_loss=best_signal.stop_loss or sizing.stop_loss,
+                        stop_loss=stop_px,
                         take_profit=best_signal.take_profit or sizing.take_profit,
                         meta={"reason": f"{best_signal.reason} [{regime}]", "confidence": round(best_eff_conf, 3)},
                     )
                     order = await adapter.place_order(req)
                     executed_orders.append(order.model_dump())
                     self._position_entry_tick[sym] = self.tick_count
+                    self._last_entry_bar_ts[sym] = bars[-1].timestamp
                     positions = await adapter.get_positions()
                     pos_map = {p.symbol: p for p in positions}
                     account = self.apply_drawdown_baseline(await adapter.get_account())
@@ -866,6 +1109,8 @@ class MeridianEngine:
             self.session_id = f"sess-{uuid.uuid4().hex[:8]}"
             self._position_entry_tick.clear()
             self._symbol_cooldown_until.clear()
+            self._pos_last_bar_ts.clear()
+            self._last_entry_bar_ts.clear()
             self.db.append_equity_point(
                 timestamp=datetime.now(timezone.utc).isoformat(),
                 broker="paper",
@@ -876,6 +1121,33 @@ class MeridianEngine:
                 drawdown_pct=0.0,
             )
         frame = await self.snapshot_payload(extra={"event": "paper_reset"})
+        await self.ws_hub.broadcast(frame)
+        return frame
+
+    async def apply_account_profile(
+        self,
+        profile: str = "small_1k",
+        reset_balance: bool = True,
+        clear_history: bool = True,
+    ) -> dict[str, Any]:
+        key = profile.strip().lower()
+        spec = ACCOUNT_PROFILES.get(key)
+        if spec is None:
+            raise ValueError(f"Unknown account profile '{profile}'. Choose from: {', '.join(ACCOUNT_PROFILES.keys())}")
+        self.account_profile = key
+        self.db.set_state("account_profile", key)
+        updates = [
+            {"key": k, "value": v, "is_secret": False, "category": "core" if k == "MERIDIAN_INITIAL_CAPITAL" else "risk"}
+            for k, v in spec["vars"].items()
+        ]
+        self.vault.set_many(updates)
+        await self.reload_from_vault(changed_keys={k for k in spec["vars"]})
+        if reset_balance:
+            return await self.reset_paper_account(
+                initial_capital=float(spec["initial_capital"]),
+                clear_history=clear_history,
+            )
+        frame = await self.snapshot_payload(extra={"event": "account_profile_applied", "profile": key})
         await self.ws_hub.broadcast(frame)
         return frame
 

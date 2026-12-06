@@ -1,5 +1,5 @@
 import React, { useEffect, useMemo, useRef, useState } from "react";
-import type { Bar, ChartTradeMarker, Timeframe } from "../types/meridian";
+import type { Bar, ChartTradeMarker, Order, Position, Timeframe } from "../types/meridian";
 
 interface PriceChartProps {
   symbol: string;
@@ -7,8 +7,45 @@ interface PriceChartProps {
   timeframe?: Timeframe;
   onTimeframeChange?: (tf: Timeframe) => void;
   tradeMarkers?: ChartTradeMarker[];
+  openPosition?: Position | null;
+  openOrders?: Order[];
   height?: number;
   title?: string;
+}
+
+interface OverlayLine {
+  key: string;
+  price: number;
+  color: string;
+  dash?: string;
+  width?: number;
+  label: string;
+  rightTag: string;
+  kind: "entry" | "stop" | "tp1" | "tp2" | "order" | "order_sl" | "order_tp";
+}
+
+function fmtChartQty(q: number): string {
+  if (Math.abs(q) >= 10) return Number(q.toFixed(2)).toString();
+  return Number(q.toFixed(4)).toString();
+}
+
+function stopModeBadge(mode?: string, isProfitLock?: boolean): { text: string; color: string } {
+  switch (mode) {
+    case "time_decay":
+      return { text: "TIME-DECAY SL", color: "#fb923c" };
+    case "breakeven":
+      return { text: "BE LOCK SL", color: "#f59e0b" };
+    case "tp1_lock":
+      return { text: "TP1 PROFIT SL", color: "#10b981" };
+    case "chandelier_trail":
+      return { text: isProfitLock ? "CHANDELIER+ SL" : "CHANDELIER SL", color: isProfitLock ? "#22c55e" : "#f59e0b" };
+    case "tight_trail":
+      return { text: "TIGHT TRAIL SL", color: "#34d399" };
+    case "exhaustion_tight":
+      return { text: "EXHAUST TRAIL SL", color: "#fbbf24" };
+    default:
+      return { text: isProfitLock ? "PROFIT SL" : "STOP LOSS", color: isProfitLock ? "#10b981" : "#ef4444" };
+  }
 }
 
 const TIMEFRAMES: Timeframe[] = ["1m", "5m", "15m", "1h", "4h", "1d"];
@@ -224,6 +261,8 @@ export const PriceChart: React.FC<PriceChartProps> = ({
   timeframe = "1h",
   onTimeframeChange,
   tradeMarkers,
+  openPosition,
+  openOrders,
   height = 390,
   title,
 }) => {
@@ -255,6 +294,7 @@ export const PriceChart: React.FC<PriceChartProps> = ({
   });
 
   const [showDrawer, setShowDrawer] = useState(false);
+  const [showStops, setShowStops] = useState(true);
   const [focusMode, setFocusMode] = useState(false);
   const [hoverLocalIdx, setHoverLocalIdx] = useState<number | null>(null);
   const [hoverY, setHoverY] = useState<number | null>(null);
@@ -304,7 +344,7 @@ export const PriceChart: React.FC<PriceChartProps> = ({
   const subGap = 10;
   const svgW = 920;
   const padL = 12;
-  const padR = 64;
+  const padR = 84;
   const padT = 14;
   const padB = 22;
   const totalH = height + subPaneCount * (subH + subGap);
@@ -398,6 +438,111 @@ export const PriceChart: React.FC<PriceChartProps> = ({
     ind.atrPeriod,
   ]);
 
+  // Build horizontal price overlays for open position (Entry / Dynamic SL / TP1 / TP2) + working open orders
+  const overlayLevels = useMemo<OverlayLine[]>(() => {
+    const lines: OverlayLine[] = [];
+    if (openPosition) {
+      const isLong = openPosition.side === "long";
+      const qtyStr = fmtChartQty(openPosition.qty);
+      const entry = openPosition.avg_entry_price;
+      lines.push({
+        key: "pos-entry",
+        price: entry,
+        color: "#38bdf8",
+        dash: "5 3",
+        width: 1.3,
+        label: `${openPosition.side.toUpperCase()} ENTRY (${qtyStr})`,
+        rightTag: `ENT ${formatPx(entry)}`,
+        kind: "entry",
+      });
+      if (openPosition.stop_loss != null) {
+        const sl = openPosition.stop_loss;
+        const isProfitLock = isLong ? sl >= entry : sl <= entry;
+        const badge = stopModeBadge(openPosition.stop_mode, isProfitLock);
+        const pnlAtSl = (sl - entry) * (isLong ? 1 : -1) * openPosition.qty * openPosition.contract_multiplier;
+        const pnlTxt = `${pnlAtSl >= 0 ? "+" : "-"}$${Math.abs(pnlAtSl).toFixed(2)}`;
+        lines.push({
+          key: "pos-sl",
+          price: sl,
+          color: badge.color,
+          dash: isProfitLock ? "4 2" : undefined,
+          width: 1.6,
+          label: `${badge.text} (${pnlTxt})`,
+          rightTag: `SL ${formatPx(sl)}`,
+          kind: "stop",
+        });
+      }
+      if (openPosition.take_profit_1 != null && !openPosition.partial_tp_taken) {
+        lines.push({
+          key: "pos-tp1",
+          price: openPosition.take_profit_1,
+          color: "#10b981",
+          dash: "2 3",
+          width: 1.3,
+          label: `TP1 60% SCALE`,
+          rightTag: `TP1 ${formatPx(openPosition.take_profit_1)}`,
+          kind: "tp1",
+        });
+      }
+      if (openPosition.take_profit != null) {
+        lines.push({
+          key: "pos-tp2",
+          price: openPosition.take_profit,
+          color: "#34d399",
+          dash: "4 3",
+          width: 1.4,
+          label: openPosition.partial_tp_taken ? `TP2 RUNNER` : `TP2 TARGET`,
+          rightTag: `TP2 ${formatPx(openPosition.take_profit)}`,
+          kind: "tp2",
+        });
+      }
+    }
+    if (openOrders && openOrders.length > 0) {
+      for (const ord of openOrders) {
+        if (ord.status !== "new" && ord.status !== "partially_filled") continue;
+        const workPx = ord.stop_price ?? ord.limit_price;
+        const qtyStr = fmtChartQty(ord.qty);
+        if (workPx != null) {
+          lines.push({
+            key: `ord-${ord.order_id}-px`,
+            price: workPx,
+            color: "#f59e0b",
+            dash: "3 2",
+            width: 1.4,
+            label: `OPEN ${ord.order_type.toUpperCase()} ${ord.side.toUpperCase()} (${qtyStr})`,
+            rightTag: `ORD ${formatPx(workPx)}`,
+            kind: "order",
+          });
+        }
+        if (ord.stop_loss != null) {
+          lines.push({
+            key: `ord-${ord.order_id}-sl`,
+            price: ord.stop_loss,
+            color: "#fb7185",
+            dash: "3 3",
+            width: 1.3,
+            label: `OPEN ORD SL (${qtyStr})`,
+            rightTag: `OSL ${formatPx(ord.stop_loss)}`,
+            kind: "order_sl",
+          });
+        }
+        if (ord.take_profit != null) {
+          lines.push({
+            key: `ord-${ord.order_id}-tp`,
+            price: ord.take_profit,
+            color: "#2dd4bf",
+            dash: "3 3",
+            width: 1.3,
+            label: `OPEN ORD TP (${qtyStr})`,
+            rightTag: `OTP ${formatPx(ord.take_profit)}`,
+            kind: "order_tp",
+          });
+        }
+      }
+    }
+    return lines;
+  }, [openPosition, openOrders]);
+
   if (bars.length === 0) {
     return (
       <div className="panel" style={{ padding: 24, textAlign: "center", color: "var(--text-muted)" }}>
@@ -406,7 +551,7 @@ export const PriceChart: React.FC<PriceChartProps> = ({
     );
   }
 
-  // Price domain over visible range
+  // Price domain over visible range (include nearby stop/order levels automatically)
   let rawMin = Infinity;
   let rawMax = -Infinity;
   let maxVol = 1;
@@ -422,6 +567,17 @@ export const PriceChart: React.FC<PriceChartProps> = ({
     if (ind.donchianOn && computed.donchian.upper[i] !== null && computed.donchian.lower[i] !== null) {
       rawMax = Math.max(rawMax, computed.donchian.upper[i]!);
       rawMin = Math.min(rawMin, computed.donchian.lower[i]!);
+    }
+  }
+  const candleSpan = rawMax - rawMin || rawMax * 0.02 || 1;
+  if (showStops && overlayLevels.length > 0) {
+    const reachLo = rawMin - candleSpan * 0.45;
+    const reachHi = rawMax + candleSpan * 0.45;
+    for (const lv of overlayLevels) {
+      if (lv.price >= reachLo && lv.price <= reachHi) {
+        rawMin = Math.min(rawMin, lv.price);
+        rawMax = Math.max(rawMax, lv.price);
+      }
     }
   }
   const padVal = (rawMax - rawMin || rawMax * 0.02 || 1) * 0.07;
@@ -601,6 +757,15 @@ export const PriceChart: React.FC<PriceChartProps> = ({
             title="Reset zoom to default window"
           >
             Reset
+          </button>
+          <button
+            type="button"
+            id="btn-chart-stops-toggle"
+            className={`btn btn-sm ${showStops ? "btn-primary" : ""}`}
+            onClick={() => setShowStops((v) => !v)}
+            title="Show open position Entry / Dynamic SL / TP1 / TP2 and pending order stops on chart"
+          >
+            Stops{overlayLevels.length > 0 ? ` (${overlayLevels.length})` : ""}
           </button>
           <button
             type="button"
@@ -837,6 +1002,65 @@ export const PriceChart: React.FC<PriceChartProps> = ({
         </span>
       </div>
 
+      {/* Active Stops & Open Orders Strip */}
+      {showStops && (openPosition || (openOrders && openOrders.length > 0)) && (
+        <div
+          className="chart-hud"
+          style={{
+            borderTop: "1px solid rgba(148,163,184,0.12)",
+            background: "rgba(10,10,14,0.96)",
+            gap: 12,
+            flexWrap: "wrap",
+          }}
+        >
+          {openPosition && (() => {
+            const isLong = openPosition.side === "long";
+            const isProfitLock =
+              openPosition.stop_loss != null &&
+              (isLong ? openPosition.stop_loss >= openPosition.avg_entry_price : openPosition.stop_loss <= openPosition.avg_entry_price);
+            const sb = stopModeBadge(openPosition.stop_mode, isProfitLock);
+            return (
+              <>
+                <span style={{ color: "#38bdf8" }}>
+                  ● {openPosition.side.toUpperCase()} {fmtChartQty(openPosition.qty)} @ {formatPx(openPosition.avg_entry_price)}
+                </span>
+                {openPosition.stop_loss != null && (
+                  <span style={{ color: sb.color }}>
+                    <strong>{sb.text}:</strong> {formatPx(openPosition.stop_loss)}
+                  </span>
+                )}
+                {openPosition.trailing_atr != null && openPosition.trailing_atr > 0 && (
+                  <span className="muted">
+                    Trail ATR: ±{formatPx(openPosition.trailing_atr)}
+                  </span>
+                )}
+                {openPosition.take_profit_1 != null && (
+                  <span style={{ color: "#10b981" }}>
+                    TP1 (60%): {formatPx(openPosition.take_profit_1)}
+                    {openPosition.partial_tp_taken ? " ✓" : ""}
+                  </span>
+                )}
+                {openPosition.take_profit != null && (
+                  <span style={{ color: "#34d399" }}>TP2: {formatPx(openPosition.take_profit)}</span>
+                )}
+              </>
+            );
+          })()}
+          {openOrders &&
+            openOrders
+              .filter((o) => o.status === "new" || o.status === "partially_filled")
+              .map((o) => (
+                <span key={o.order_id} style={{ color: "#f59e0b" }}>
+                  ◇ OPEN {o.order_type.toUpperCase()} {o.side.toUpperCase()} {fmtChartQty(o.qty)}
+                  {o.stop_price != null ? ` TRIG ${formatPx(o.stop_price)}` : ""}
+                  {o.limit_price != null ? ` LMT ${formatPx(o.limit_price)}` : ""}
+                  {o.stop_loss != null ? ` SL ${formatPx(o.stop_loss)}` : ""}
+                  {o.take_profit != null ? ` TP ${formatPx(o.take_profit)}` : ""}
+                </span>
+              ))}
+        </div>
+      )}
+
       {/* Main SVG Viewport */}
       <div
         ref={containerRef}
@@ -895,6 +1119,28 @@ export const PriceChart: React.FC<PriceChartProps> = ({
                 />
               );
             })}
+
+          {/* Shaded Risk / Profit-Lock Zone between Entry and Dynamic Stop */}
+          {showStops && openPosition && openPosition.stop_loss != null && (() => {
+            const isLong = openPosition.side === "long";
+            const isProfitLock = isLong
+              ? openPosition.stop_loss >= openPosition.avg_entry_price
+              : openPosition.stop_loss <= openPosition.avg_entry_price;
+            const yEnt = Math.max(padT, Math.min(padT + mainH, yForPrice(openPosition.avg_entry_price)));
+            const ySl = Math.max(padT, Math.min(padT + mainH, yForPrice(openPosition.stop_loss)));
+            const rectTop = Math.min(yEnt, ySl);
+            const rectH = Math.abs(ySl - yEnt);
+            if (rectH < 1) return null;
+            return (
+              <rect
+                x={padL}
+                y={rectTop}
+                width={plotW}
+                height={rectH}
+                fill={isProfitLock ? "rgba(16,185,129,0.09)" : "rgba(239,68,68,0.09)"}
+              />
+            );
+          })()}
 
           {/* Overlays: Bollinger, Donchian, SMA, VWAP, EMAs */}
           {ind.bbOn && (
@@ -991,6 +1237,119 @@ export const PriceChart: React.FC<PriceChartProps> = ({
               </g>
             );
           })}
+
+          {/* Horizontal Open Position Stops & Open Working Order Lines */}
+          {showStops &&
+            overlayLevels.map((lv, idx) => {
+              const rawY = yForPrice(lv.price);
+              if (rawY < padT - 2) {
+                return (
+                  <g key={lv.key}>
+                    <rect
+                      x={padL + idx * 116}
+                      y={padT + 2}
+                      width={110}
+                      height={15}
+                      rx={2}
+                      fill="#070709"
+                      stroke={lv.color}
+                      strokeOpacity={0.75}
+                    />
+                    <text
+                      x={padL + idx * 116 + 5}
+                      y={padT + 12.5}
+                      fill={lv.color}
+                      fontSize={9}
+                      fontFamily="var(--font-mono)"
+                      fontWeight={700}
+                    >
+                      ▲ {lv.rightTag}
+                    </text>
+                  </g>
+                );
+              }
+              if (rawY > padT + mainH + 2) {
+                return (
+                  <g key={lv.key}>
+                    <rect
+                      x={padL + idx * 116}
+                      y={padT + mainH - 17}
+                      width={110}
+                      height={15}
+                      rx={2}
+                      fill="#070709"
+                      stroke={lv.color}
+                      strokeOpacity={0.75}
+                    />
+                    <text
+                      x={padL + idx * 116 + 5}
+                      y={padT + mainH - 6.5}
+                      fill={lv.color}
+                      fontSize={9}
+                      fontFamily="var(--font-mono)"
+                      fontWeight={700}
+                    >
+                      ▼ {lv.rightTag}
+                    </text>
+                  </g>
+                );
+              }
+              return (
+                <g key={lv.key}>
+                  <line
+                    x1={padL}
+                    y1={rawY}
+                    x2={svgW - padR}
+                    y2={rawY}
+                    stroke={lv.color}
+                    strokeWidth={lv.width ?? 1.4}
+                    strokeDasharray={lv.dash}
+                    strokeOpacity={0.9}
+                  />
+                  <rect
+                    x={padL + 4}
+                    y={Math.max(padT + 1, rawY - 13)}
+                    width={Math.min(220, Math.max(76, lv.label.length * 5.7 + 10))}
+                    height={13}
+                    rx={2}
+                    fill="rgba(5,5,8,0.88)"
+                    stroke={lv.color}
+                    strokeOpacity={0.55}
+                    strokeWidth={0.8}
+                  />
+                  <text
+                    x={padL + 9}
+                    y={Math.max(padT + 10.5, rawY - 3.5)}
+                    fill={lv.color}
+                    fontSize={8.8}
+                    fontFamily="var(--font-mono)"
+                    fontWeight={700}
+                  >
+                    {lv.label}
+                  </text>
+                  <rect
+                    x={svgW - padR + 2}
+                    y={rawY - 8}
+                    width={78}
+                    height={16}
+                    rx={2}
+                    fill="#09090d"
+                    stroke={lv.color}
+                    strokeWidth={0.9}
+                  />
+                  <text
+                    x={svgW - padR + 6}
+                    y={rawY + 3}
+                    fill={lv.color}
+                    fontSize={9.2}
+                    fontFamily="var(--font-mono)"
+                    fontWeight={700}
+                  >
+                    {lv.rightTag}
+                  </text>
+                </g>
+              );
+            })}
 
           {/* Optional Backtest Trade Markers */}
           {tradeMarkers &&
@@ -1182,7 +1541,7 @@ export const PriceChart: React.FC<PriceChartProps> = ({
                     stroke="rgba(148,163,184,0.35)"
                     strokeDasharray="3 3"
                   />
-                  <rect x={svgW - padR + 2} y={hoverY - 8} width={58} height={16} fill="#0a0a0a" stroke="rgba(255,255,255,0.16)" rx={2} />
+                  <rect x={svgW - padR + 2} y={hoverY - 8} width={78} height={16} fill="#0a0a0a" stroke="rgba(255,255,255,0.16)" rx={2} />
                   <text
                     x={svgW - padR + 6}
                     y={hoverY + 3}

@@ -195,6 +195,12 @@ class DataModePayload(BaseModel):
     mode: str  # "live" | "simulated"
 
 
+class AccountProfilePayload(BaseModel):
+    profile: str = "small_1k"
+    reset_balance: bool = True
+    clear_history: bool = True
+
+
 
 def _resolve_frontend_dist() -> Optional[Path]:
     candidates = [
@@ -253,6 +259,11 @@ def create_app(
             "kill_switch_active": st.kill_switch_active,
             "active_broker": st.active_broker,
             "tick_count": st.tick_count,
+            "market_data_mode": st.market_data_mode,
+            "live_quotes_count": st.live_quotes_count,
+            "live_data_synced_at": st.live_data_synced_at,
+            "account_profile": st.account_profile,
+            "portfolio_heat_pct": st.portfolio_heat_pct,
             "build_sha": st.build_sha,
             "build_time": st.build_time,
         }
@@ -1054,6 +1065,17 @@ def create_app(
     async def adjust_paper_balance(payload: PaperBalancePayload) -> dict[str, Any]:
         try:
             return await engine.adjust_paper_balance(amount=payload.amount, mode=payload.mode)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
+
+    @app.post("/api/paper/profile")
+    async def apply_paper_profile(payload: AccountProfilePayload) -> dict[str, Any]:
+        try:
+            return await engine.apply_account_profile(
+                profile=payload.profile,
+                reset_balance=payload.reset_balance,
+                clear_history=payload.clear_history,
+            )
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc))
 

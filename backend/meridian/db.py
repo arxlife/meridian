@@ -357,6 +357,7 @@ class Database:
             "ALTER TABLE positions ADD COLUMN partial_tp_taken INTEGER NOT NULL DEFAULT 0",
             "ALTER TABLE positions ADD COLUMN take_profit_1 REAL",
             "ALTER TABLE positions ADD COLUMN bars_held INTEGER NOT NULL DEFAULT 0",
+            "ALTER TABLE positions ADD COLUMN stop_mode TEXT NOT NULL DEFAULT 'initial'",
         ):
             try:
                 self._conn.execute(stmt)
@@ -565,8 +566,8 @@ class Database:
                     market_price, contract_multiplier, unrealized_pnl, realized_pnl,
                     stop_loss, take_profit, take_profit_1, partial_tp_taken, bars_held,
                     initial_risk_per_unit, trailing_atr, high_water_mark, low_water_mark,
-                    breakeven_activated, strategy_id, opened_at, updated_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    breakeven_activated, stop_mode, strategy_id, opened_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(symbol, broker) DO UPDATE SET
                     qty = excluded.qty,
                     side = excluded.side,
@@ -585,6 +586,7 @@ class Database:
                     high_water_mark = excluded.high_water_mark,
                     low_water_mark = excluded.low_water_mark,
                     breakeven_activated = excluded.breakeven_activated,
+                    stop_mode = excluded.stop_mode,
                     strategy_id = excluded.strategy_id,
                     updated_at = excluded.updated_at
                 """,
@@ -609,6 +611,7 @@ class Database:
                     pos.high_water_mark,
                     pos.low_water_mark,
                     1 if pos.breakeven_activated else 0,
+                    pos.stop_mode or "initial",
                     pos.strategy_id,
                     pos.opened_at,
                     pos.updated_at,
@@ -660,6 +663,7 @@ class Database:
                         high_water_mark=r["high_water_mark"],
                         low_water_mark=r["low_water_mark"],
                         breakeven_activated=bool(r["breakeven_activated"]),
+                        stop_mode=str(r["stop_mode"] or "initial") if "stop_mode" in keys else "initial",
                         strategy_id=r["strategy_id"],
                         opened_at=r["opened_at"],
                         updated_at=r["updated_at"],

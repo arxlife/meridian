@@ -50,30 +50,35 @@ class Settings:
     autonomous: bool = False
     tick_interval: float = 1.5
     default_broker: str = "paper"
-    initial_capital: float = 100_000.0
+    initial_capital: float = 1_000.0
     market_data_mode: str = "live"  # "live" | "simulated"
     live_poll_interval: float = 12.0
     webhook_secret: str = ""
     log_level: str = "INFO"
 
-    # Risk defaults
-    risk_per_trade_pct: float = 0.01
+    # Risk & small-account defaults ($1,000 baseline + dynamic multi-phase stops)
+    risk_per_trade_pct: float = 0.015
     kelly_fraction: float = 0.25
     max_kelly_cap: float = 0.10
     atr_sl_mult: float = 1.6
     atr_tp_mult: float = 3.2
-    partial_tp_r: float = 0.95
+    partial_tp_r: float = 0.90
     partial_tp_fraction: float = 0.60
-    breakeven_trigger_r: float = 0.85
+    breakeven_trigger_r: float = 0.75
     trailing_atr_mult: float = 1.05
     stale_trade_bars: int = 20
-    max_daily_drawdown_pct: float = 0.05
-    max_gross_leverage: float = 2.0
-    max_open_positions: int = 12
-    max_symbol_exposure_pct: float = 0.25
+    dynamic_stops_enabled: bool = True
+    allow_fractional_equities: bool = True
+    max_daily_drawdown_pct: float = 0.04
+    max_gross_leverage: float = 1.5
+    max_open_positions: int = 4
+    max_symbol_exposure_pct: float = 0.30
+    max_portfolio_heat_pct: float = 0.045
+    max_correlated_positions: int = 2
+    min_order_notional: float = 15.0
     sentiment_veto_threshold: float = -0.75
     paper_slippage_bps: float = 3.0
-    paper_commission_bps: float = 2.0
+    paper_commission_bps: float = 1.0
 
     # AI harness defaults
     default_ai_harness: str = "openrouter"
@@ -106,27 +111,32 @@ class Settings:
             autonomous=_env_bool("MERIDIAN_AUTONOMOUS", False, getenv),
             tick_interval=_env_float("MERIDIAN_TICK_INTERVAL", 1.5, getenv),
             default_broker=_env_str("MERIDIAN_DEFAULT_BROKER", "paper", getenv),
-            initial_capital=_env_float("MERIDIAN_INITIAL_CAPITAL", 100_000.0, getenv),
+            initial_capital=_env_float("MERIDIAN_INITIAL_CAPITAL", 1_000.0, getenv),
             market_data_mode=_env_str("MERIDIAN_MARKET_DATA_MODE", "live", getenv),
             live_poll_interval=_env_float("MERIDIAN_LIVE_POLL_INTERVAL", 12.0, getenv),
             webhook_secret=_env_str("MERIDIAN_WEBHOOK_SECRET", "", getenv),
             log_level=_env_str("MERIDIAN_LOG_LEVEL", "INFO", getenv),
-            risk_per_trade_pct=_env_float("MERIDIAN_RISK_PER_TRADE_PCT", 0.01, getenv),
+            risk_per_trade_pct=_env_float("MERIDIAN_RISK_PER_TRADE_PCT", 0.015, getenv),
             kelly_fraction=_env_float("MERIDIAN_KELLY_FRACTION", 0.25, getenv),
             max_kelly_cap=_env_float("MERIDIAN_MAX_KELLY_CAP", 0.10, getenv),
             atr_sl_mult=_env_float("MERIDIAN_ATR_SL_MULT", 1.6, getenv),
             atr_tp_mult=_env_float("MERIDIAN_ATR_TP_MULT", 3.2, getenv),
-            partial_tp_r=_env_float("MERIDIAN_PARTIAL_TP_R", 0.95, getenv),
+            partial_tp_r=_env_float("MERIDIAN_PARTIAL_TP_R", 0.90, getenv),
             partial_tp_fraction=_env_float("MERIDIAN_PARTIAL_TP_FRACTION", 0.60, getenv),
-            breakeven_trigger_r=_env_float("MERIDIAN_BREAKEVEN_TRIGGER_R", 0.85, getenv),
+            breakeven_trigger_r=_env_float("MERIDIAN_BREAKEVEN_TRIGGER_R", 0.75, getenv),
             trailing_atr_mult=_env_float("MERIDIAN_TRAILING_ATR_MULT", 1.05, getenv),
             stale_trade_bars=_env_int("MERIDIAN_STALE_TRADE_BARS", 20, getenv),
-            max_daily_drawdown_pct=_env_float("MERIDIAN_MAX_DAILY_DRAWDOWN_PCT", 0.05, getenv),
-            max_gross_leverage=_env_float("MERIDIAN_MAX_GROSS_LEVERAGE", 2.0, getenv),
-            max_open_positions=_env_int("MERIDIAN_MAX_OPEN_POSITIONS", 12, getenv),
-            max_symbol_exposure_pct=_env_float("MERIDIAN_MAX_SYMBOL_EXPOSURE_PCT", 0.25, getenv),
+            dynamic_stops_enabled=_env_bool("MERIDIAN_DYNAMIC_STOPS", True, getenv),
+            allow_fractional_equities=_env_bool("MERIDIAN_ALLOW_FRACTIONAL_EQUITIES", True, getenv),
+            max_daily_drawdown_pct=_env_float("MERIDIAN_MAX_DAILY_DRAWDOWN_PCT", 0.04, getenv),
+            max_gross_leverage=_env_float("MERIDIAN_MAX_GROSS_LEVERAGE", 1.5, getenv),
+            max_open_positions=_env_int("MERIDIAN_MAX_OPEN_POSITIONS", 4, getenv),
+            max_symbol_exposure_pct=_env_float("MERIDIAN_MAX_SYMBOL_EXPOSURE_PCT", 0.30, getenv),
+            max_portfolio_heat_pct=_env_float("MERIDIAN_MAX_PORTFOLIO_HEAT_PCT", 0.045, getenv),
+            max_correlated_positions=_env_int("MERIDIAN_MAX_CORRELATED_POSITIONS", 2, getenv),
+            min_order_notional=_env_float("MERIDIAN_MIN_ORDER_NOTIONAL", 15.0, getenv),
             sentiment_veto_threshold=_env_float("MERIDIAN_SENTIMENT_VETO_THRESHOLD", -0.75, getenv),
             paper_slippage_bps=_env_float("MERIDIAN_PAPER_SLIPPAGE_BPS", 3.0, getenv),
-            paper_commission_bps=_env_float("MERIDIAN_PAPER_COMMISSION_BPS", 2.0, getenv),
+            paper_commission_bps=_env_float("MERIDIAN_PAPER_COMMISSION_BPS", 1.0, getenv),
             default_ai_harness=_env_str("MERIDIAN_AI_HARNESS", "openrouter", getenv),
         )

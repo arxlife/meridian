@@ -185,25 +185,26 @@ class MomentumBreakoutStrategy(Strategy):
 
 class MeanReversionZScoreStrategy(Strategy):
     strategy_id = "mean_reversion_zscore"
-    name = "Mean Reversion (Confirmed RSI-2 + Z-Score Hook)"
+    name = "Mean Reversion (Trend Pullback RSI-2 & Extremes)"
     category = "Mean Reversion"
-    description = "Buys confirmed RSI(2)/Z-score bounce hooks in range-bound regimes (ADX < 28) instead of catching falling knives."
+    default_version = 3
+    description = "Buys confirmed RSI(2) pullback hooks aligned with the EMA(50) macro trend (below EMA-21 dip) plus range-bound Z-score climax reversals."
     supported_assets = [AssetClass.EQUITY, AssetClass.CRYPTO, AssetClass.FUTURES, AssetClass.FOREX]
     default_params = {
         "lookback": 20,
-        "z_entry": 1.65,
+        "z_entry": 2.1,
+        "ema_fast": 21,
+        "ema_macro": 50,
         "rsi_period": 14,
-        "rsi2_low": 12.0,
-        "rsi2_high": 88.0,
-        "rsi_low": 40.0,
-        "rsi_high": 60.0,
-        "max_adx": 28.0,
+        "rsi2_low": 22.0,
+        "rsi2_high": 78.0,
+        "max_adx": 22.0,
         "atr_sl_mult": 1.5,
-        "atr_tp_mult": 2.85,
+        "atr_tp_mult": 2.9,
     }
     param_grid = {
         "lookback": [14, 20, 28],
-        "z_entry": [1.4, 1.65, 1.9],
+        "z_entry": [1.8, 2.1, 2.4],
     }
 
     def evaluate(
@@ -215,9 +216,9 @@ class MeanReversionZScoreStrategy(Strategy):
     ) -> StrategySignal:
         cfg = {**self.params, **(params or {})}
         ts = bars[-1].timestamp if bars else datetime.now(timezone.utc).isoformat()
-        if len(bars) < 25:
+        if len(bars) < 55:
             px = bars[-1].close if bars else 0.0
-            return _make_signal(self.strategy_id, symbol, SignalAction.HOLD, 0.0, px, px * 0.01, 1.5, 2.85, "Insufficient bars", ts)
+            return _make_signal(self.strategy_id, symbol, SignalAction.HOLD, 0.0, px, px * 0.01, 1.5, 2.9, "Insufficient bars", ts)
 
         opens, highs, lows, closes, _ = _extract_arrays(bars)
         lb = int(cfg["lookback"])
@@ -225,6 +226,8 @@ class MeanReversionZScoreStrategy(Strategy):
         z_vals = zscore(closes, lb)
         r2_vals = rsi(closes, 2)
         r14_vals = rsi(closes, int(cfg["rsi_period"]))
+        e21_vals = ema(closes, int(cfg.get("ema_fast", 21)))
+        e50_vals = ema(closes, int(cfg.get("ema_macro", 50)))
         _, _, _, pct_b, _ = bollinger_bands(closes, lb, 2.0)
         atr_vals = atr(highs, lows, closes, 14)
         adx_vals = adx_proxy(highs, lows, closes, 14)
@@ -240,30 +243,63 @@ class MeanReversionZScoreStrategy(Strategy):
         cur_pct_b = float(pct_b[-1])
         cur_atr = max(float(atr_vals[-1]), price * 0.002)
         cur_adx = float(adx_vals[-1])
+        e21_prev = float(e21_vals[-2])
+        e50_now = float(e50_vals[-1])
+        e50_prev5 = float(e50_vals[-6]) if len(e50_vals) >= 6 else float(e50_vals[0])
 
-        max_adx = float(cfg.get("max_adx", 28.0))
-        r2_lo = float(cfg.get("rsi2_low", 12.0))
-        r2_hi = float(cfg.get("rsi2_high", 88.0))
+        bar_range = max(float(highs[-1] - lows[-1]), 1e-9)
+        close_loc = (price - float(lows[-1])) / bar_range
+        max_adx = float(cfg.get("max_adx", 22.0))
+        r2_lo = float(cfg.get("rsi2_low", 22.0))
+        r2_hi = float(cfg.get("rsi2_high", 78.0))
 
         action = SignalAction.HOLD
         conf = 0.25
         reason = f"Neutral Z={cur_z:.2f}, RSI2={cur_r2:.1f}, ADX={cur_adx:.1f}"
 
-        if cur_adx <= max_adx:
-            bull_hook = (prev_r2 < r2_lo and cur_r2 > prev_r2 and price > open_px) or (
-                prev_z <= -z_entry and price > prev_close and cur_rsi < float(cfg["rsi_low"])
-            )
-            bear_hook = (prev_r2 > r2_hi and cur_r2 < prev_r2 and price < open_px) or (
-                prev_z >= z_entry and price < prev_close and cur_rsi > float(cfg["rsi_high"])
-            )
-            if bull_hook:
-                action = SignalAction.BUY
-                conf = min(0.95, 0.62 + min(abs(prev_z), 2.5) * 0.08 + (1.0 - max(0.0, cur_pct_b)) * 0.08)
-                reason = f"Confirmed oversold bounce hook: prevZ={prev_z:.2f}, RSI2 {prev_r2:.0f}->{cur_r2:.0f}"
-            elif bear_hook:
-                action = SignalAction.SELL
-                conf = min(0.95, 0.62 + min(abs(prev_z), 2.5) * 0.08 + max(0.0, cur_pct_b - 1.0) * 0.08)
-                reason = f"Confirmed overbought reversal hook: prevZ={prev_z:.2f}, RSI2 {prev_r2:.0f}->{cur_r2:.0f}"
+        bull_pullback = (
+            price > e50_now
+            and e50_now >= e50_prev5
+            and prev_close < e21_prev
+            and prev_r2 < r2_lo
+            and cur_r2 > prev_r2
+            and price > open_px
+        )
+        bull_extreme = (
+            cur_adx <= max_adx
+            and prev_z <= -z_entry
+            and price > prev_close
+            and price > open_px
+            and close_loc >= 0.65
+        )
+        bear_pullback = (
+            price < e50_now
+            and e50_now <= e50_prev5
+            and prev_close > e21_prev
+            and prev_r2 > r2_hi
+            and cur_r2 < prev_r2
+            and price < open_px
+        )
+        bear_extreme = (
+            cur_adx <= max_adx
+            and prev_z >= z_entry
+            and price < prev_close
+            and price < open_px
+            and close_loc <= 0.35
+        )
+
+        if bull_pullback or bull_extreme:
+            action = SignalAction.BUY
+            base = 0.66 if bull_pullback else 0.61
+            conf = min(0.95, base + min(abs(prev_z), 2.5) * 0.06 + (1.0 - max(0.0, cur_pct_b)) * 0.08)
+            tag = "Trend-aligned RSI(2) pullback hook" if bull_pullback else "Range Z-score climax bounce"
+            reason = f"{tag}: prevZ={prev_z:.2f}, RSI2 {prev_r2:.0f}->{cur_r2:.0f}, ADX={cur_adx:.1f}"
+        elif bear_pullback or bear_extreme:
+            action = SignalAction.SELL
+            base = 0.66 if bear_pullback else 0.61
+            conf = min(0.95, base + min(abs(prev_z), 2.5) * 0.06 + max(0.0, cur_pct_b - 1.0) * 0.08)
+            tag = "Downtrend RSI(2) rally hook" if bear_pullback else "Range Z-score climax fade"
+            reason = f"{tag}: prevZ={prev_z:.2f}, RSI2 {prev_r2:.0f}->{cur_r2:.0f}, ADX={cur_adx:.1f}"
 
         return _make_signal(
             self.strategy_id,
@@ -512,19 +548,22 @@ class DualEMAMACDTrendStrategy(Strategy):
 
 class StatArbPairsStrategy(Strategy):
     strategy_id = "stat_arb_pairs"
-    name = "Statistical Arbitrage (OLS Hedge Pairs)"
+    name = "Statistical Arbitrage (Relative-Strength Alpha Pairs)"
     category = "Relative Value"
-    description = "Estimates OLS hedge ratio beta against benchmark pair and fades stabilized spread Z-score extremes."
+    default_version = 3
+    description = "Estimates OLS hedge beta & return correlation against benchmark pair and captures macro-aligned relative-strength alpha leaders."
     supported_assets = [AssetClass.EQUITY, AssetClass.CRYPTO, AssetClass.FUTURES]
     default_params = {
         "lookback": 40,
-        "z_entry": 1.55,
-        "atr_sl_mult": 1.6,
-        "atr_tp_mult": 3.2,
+        "z_entry": 1.35,
+        "min_corr": 0.45,
+        "ema_macro": 50,
+        "atr_sl_mult": 1.55,
+        "atr_tp_mult": 3.1,
     }
     param_grid = {
         "lookback": [30, 40, 60],
-        "z_entry": [1.35, 1.55, 1.9],
+        "z_entry": [1.20, 1.35, 1.60],
     }
 
     def evaluate(
@@ -536,30 +575,44 @@ class StatArbPairsStrategy(Strategy):
     ) -> StrategySignal:
         cfg = {**self.params, **(params or {})}
         ts = bars[-1].timestamp if bars else datetime.now(timezone.utc).isoformat()
-        if len(bars) < 35:
+        if len(bars) < 55:
             px = bars[-1].close if bars else 0.0
-            return _make_signal(self.strategy_id, symbol, SignalAction.HOLD, 0.0, px, px * 0.01, 1.6, 3.2, "Insufficient bars", ts)
+            return _make_signal(self.strategy_id, symbol, SignalAction.HOLD, 0.0, px, px * 0.01, 1.55, 3.1, "Insufficient bars", ts)
 
-        _, highs, lows, closes, _ = _extract_arrays(bars)
+        opens, highs, lows, closes, _ = _extract_arrays(bars)
         atr_vals = atr(highs, lows, closes, 14)
+        e50_vals = ema(closes, int(cfg.get("ema_macro", 50)))
         price = float(closes[-1])
+        open_px = float(opens[-1])
+        e50_now = float(e50_vals[-1])
         cur_atr = max(float(atr_vals[-1]), price * 0.002)
 
         lb = min(len(closes), int(cfg["lookback"]))
         bench_bars: Optional[list[Bar]] = None
         bench_sym = "SYNTH-BENCH"
-        if context and isinstance(context.get("benchmark_bars"), list) and len(context["benchmark_bars"]) >= 25:
+        if context and isinstance(context.get("benchmark_bars"), list) and len(context["benchmark_bars"]) >= 55:
             bench_bars = context["benchmark_bars"]
             bench_sym = str(context.get("benchmark_symbol", "PAIR"))
 
         if bench_bars is not None:
-            bench_closes = np.array([b.close for b in bench_bars[-lb:]], dtype=float)
+            bench_closes_full = np.array([b.close for b in bench_bars], dtype=float)
+            bench_e50_now = float(ema(bench_closes_full, int(cfg.get("ema_macro", 50)))[-1])
+            bench_now = float(bench_closes_full[-1])
+            bench_closes = bench_closes_full[-lb:]
             y = closes[-len(bench_closes) :]
             x = bench_closes[-len(y) :]
+            dy = np.diff(y)
+            dx = np.diff(x)
+            corr = float(np.corrcoef(dy, dx)[0, 1]) if len(dy) > 5 and np.std(dy) > 1e-12 and np.std(dx) > 1e-12 else 0.0
+            if np.isnan(corr):
+                corr = 0.0
             beta, _, spread = ols_hedge_ratio(y, x)
         else:
+            bench_now = price
+            bench_e50_now = e50_now
             y = closes[-lb:]
             x = ema(closes, max(10, lb // 2))[-lb:]
+            corr = 0.70
             beta, _, spread = ols_hedge_ratio(y, x)
 
         sd = float(np.std(spread, ddof=0))
@@ -567,19 +620,33 @@ class StatArbPairsStrategy(Strategy):
         spread_z = float((spread[-1] - mu) / sd) if sd > 1e-12 else 0.0
         prev_z = float((spread[-2] - mu) / sd) if (len(spread) >= 2 and sd > 1e-12) else spread_z
         z_entry = float(cfg["z_entry"])
+        min_corr = float(cfg.get("min_corr", 0.45))
 
         action = SignalAction.HOLD
         conf = 0.25
-        reason = f"Pairs spread vs {bench_sym}: beta={beta:.2f}, z={spread_z:+.2f}"
+        reason = f"Pairs spread vs {bench_sym}: beta={beta:.2f}, corr={corr:.2f}, z={spread_z:+.2f}"
 
-        if spread_z <= -z_entry and spread_z >= prev_z - 0.15:
-            action = SignalAction.BUY
-            conf = min(0.95, 0.60 + min(abs(spread_z) - z_entry, 2.0) * 0.16)
-            reason = f"Long stabilizing spread vs {bench_sym} (beta={beta:.2f}, Z={spread_z:.2f})"
-        elif spread_z >= z_entry and spread_z <= prev_z + 0.15:
-            action = SignalAction.SELL
-            conf = min(0.95, 0.60 + min(abs(spread_z) - z_entry, 2.0) * 0.16)
-            reason = f"Short stabilizing spread vs {bench_sym} (beta={beta:.2f}, Z={spread_z:.2f})"
+        if corr >= min_corr:
+            if (
+                price > e50_now
+                and bench_now > bench_e50_now
+                and prev_z < z_entry
+                and spread_z >= z_entry
+                and price > open_px
+            ):
+                action = SignalAction.BUY
+                conf = min(0.95, 0.64 + min(spread_z - z_entry, 1.5) * 0.14 + max(0.0, corr - min_corr) * 0.12)
+                reason = f"Rel-strength alpha leader vs {bench_sym} (corr={corr:.2f}, beta={beta:.2f}, Z={spread_z:+.2f})"
+            elif (
+                price < e50_now
+                and bench_now < bench_e50_now
+                and prev_z > -z_entry
+                and spread_z <= -z_entry
+                and price < open_px
+            ):
+                action = SignalAction.SELL
+                conf = min(0.95, 0.64 + min(abs(spread_z) - z_entry, 1.5) * 0.14 + max(0.0, corr - min_corr) * 0.12)
+                reason = f"Rel-weakness alpha breakdown vs {bench_sym} (corr={corr:.2f}, beta={beta:.2f}, Z={spread_z:+.2f})"
 
         return _make_signal(
             self.strategy_id,
@@ -592,7 +659,7 @@ class StatArbPairsStrategy(Strategy):
             float(cfg["atr_tp_mult"]),
             reason,
             ts,
-            {"benchmark": bench_sym, "hedge_beta": round(beta, 4), "spread_z": round(spread_z, 3)},
+            {"benchmark": bench_sym, "hedge_beta": round(beta, 4), "corr": round(corr, 3), "spread_z": round(spread_z, 3)},
         )
 
 
@@ -735,7 +802,21 @@ class StrategyRegistry:
                         float(saved_params.get("atr_sl_mult", 2.0)) >= 1.75
                         and saved_params != strat.default_params
                     )
-                    if is_untouched_v1:
+                    is_untouched_v3_upgrade = strat.strategy_id in {"mean_reversion_zscore", "stat_arb_pairs"} and saved["version"] < 3 and saved_params != strat.default_params
+                    if is_untouched_v3_upgrade:
+                        strat.enabled = saved["enabled"]
+                        strat.version = 3
+                        strat.params = dict(strat.default_params)
+                        self.db.save_strategy_config(
+                            strat.strategy_id,
+                            enabled=strat.enabled,
+                            version=3,
+                            params=strat.params,
+                            source="research_v3",
+                            note="Upgraded to empirically validated v3 pullback/relative-strength alpha defaults",
+                            record_version=True,
+                        )
+                    elif is_untouched_v1:
                         strat.enabled = saved["enabled"]
                         strat.version = 2
                         strat.params = dict(strat.default_params)
@@ -756,10 +837,14 @@ class StrategyRegistry:
                     self.db.save_strategy_config(
                         strat.strategy_id,
                         enabled=True,
-                        version=1,
+                        version=strat.version,
                         params=strat.params,
-                        source="default",
-                        note="Initial baseline parameters",
+                        source="research_v3" if strat.version >= 3 else "default",
+                        note=(
+                            "Empirically validated v3 pullback/relative-strength defaults"
+                            if strat.version >= 3
+                            else "Initial baseline parameters"
+                        ),
                         record_version=True,
                     )
             self._strategies[strat.strategy_id] = strat

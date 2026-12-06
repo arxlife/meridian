@@ -83,7 +83,12 @@ export interface Position {
   take_profit_1?: number | null;
   partial_tp_taken?: boolean;
   bars_held?: number;
+  initial_risk_per_unit?: number | null;
+  trailing_atr?: number | null;
+  high_water_mark?: number | null;
+  low_water_mark?: number | null;
   breakeven_activated: boolean;
+  stop_mode?: string;
   strategy_id?: string | null;
   opened_at: string;
   updated_at: string;
@@ -131,6 +136,8 @@ export interface EngineStatus {
   market_data_mode?: "live" | "simulated";
   live_data_synced_at?: string | null;
   live_quotes_count?: number;
+  account_profile?: string;
+  portfolio_heat_pct?: number;
   build_sha?: string;
   build_time?: string | null;
 }
@@ -624,6 +631,9 @@ export interface AutonomyConfig {
   adaptive_sizing_enabled: boolean;
   partial_tp_enabled: boolean;
   loss_streak_breaker: boolean;
+  dynamic_stops_enabled?: boolean;
+  portfolio_heat_guard?: boolean;
+  drawdown_throttle_enabled?: boolean;
   auto_review_on_stop: boolean;
 }
 

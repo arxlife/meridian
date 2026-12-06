@@ -35,6 +35,9 @@ class AutonomyConfig(BaseModel):
     adaptive_sizing_enabled: bool = True
     partial_tp_enabled: bool = True
     loss_streak_breaker: bool = True
+    dynamic_stops_enabled: bool = True
+    portfolio_heat_guard: bool = True
+    drawdown_throttle_enabled: bool = True
     auto_review_on_stop: bool = True
 
 

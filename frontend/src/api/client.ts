@@ -338,6 +338,8 @@ export const api = {
     req<SnapshotFrame>("/api/paper/reset", { method: "POST", body: JSON.stringify(payload ?? {}) }),
   paperAdjustBalance: (payload: { amount: number; mode: "set" | "deposit" | "withdraw" }) =>
     req<SnapshotFrame>("/api/paper/balance", { method: "POST", body: JSON.stringify(payload) }),
+  applyAccountProfile: (payload: { profile: string; reset_balance?: boolean; clear_history?: boolean }) =>
+    req<SnapshotFrame>("/api/paper/profile", { method: "POST", body: JSON.stringify(payload) }),
   getOverviewAccounts: () => req<OverviewAccountsPayload>("/api/overview/accounts"),
   switchMode: (payload: { mode: "paper" | "live"; broker?: string | null }) =>
     req<SnapshotFrame>("/api/mode", { method: "POST", body: JSON.stringify(payload) }),

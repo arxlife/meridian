@@ -46,6 +46,9 @@ DEFAULT_UNIVERSE: tuple[SymbolSpec, ...] = (
     SymbolSpec("GC", AssetClass.FUTURES, 2_665.0, 0.17, 2.5, 100.0, 32_000.0, "CL", 121),
     SymbolSpec("CL", AssetClass.FUTURES, 70.40, 0.34, 3.5, 1000.0, 48_000.0, "GC", 132),
     SymbolSpec("EUR-USD", AssetClass.FOREX, 1.0580, 0.09, 1.2, 10_000.0, 120_000.0, None, 143),
+    SymbolSpec("AMD", AssetClass.EQUITY, 138.0, 0.44, 2.5, 1.0, 220_000.0, "QQQ", 154),
+    SymbolSpec("IWM", AssetClass.EQUITY, 228.0, 0.22, 2.0, 1.0, 185_000.0, "SPY", 165),
+    SymbolSpec("PLTR", AssetClass.EQUITY, 68.0, 0.56, 3.5, 1.0, 290_000.0, "QQQ", 176),
 )
 
 
@@ -106,12 +109,12 @@ class MarketDataHub:
             return
         self.db.upsert_watchlist(
             "wl-paper-core",
-            "Paper Core Universe",
+            "Small Account Core ($1K Fractional + Crypto)",
             "paper",
-            "Default multi-asset paper trading universe",
+            "Liquid fractional equities, ETFs, and 24/7 crypto pairs optimized for $1,000+ autonomous accounts",
         )
-        for s in DEFAULT_UNIVERSE:
-            self.db.add_watchlist_symbol("wl-paper-core", s.symbol)
+        for s in ("SPY", "QQQ", "AAPL", "NVDA", "MSFT", "AMD", "IWM", "PLTR", "BTC-USD", "ETH-USD", "SOL-USD"):
+            self.db.add_watchlist_symbol("wl-paper-core", s)
 
         self.db.upsert_watchlist(
             "wl-live-core",
@@ -119,7 +122,7 @@ class MarketDataHub:
             "live",
             "High-liquidity symbols approved for live broker routing",
         )
-        for s in ("SPY", "QQQ", "NVDA", "BTC-USD", "ES"):
+        for s in ("SPY", "QQQ", "NVDA", "AMD", "BTC-USD", "ES"):
             self.db.add_watchlist_symbol("wl-live-core", s)
 
         self.db.upsert_watchlist(
@@ -128,8 +131,17 @@ class MarketDataHub:
             "custom",
             "High-volatility intraday & 24/7 crypto scalping focus list",
         )
-        for s in ("NVDA", "BTC-USD", "SOL-USD", "ES", "NQ"):
+        for s in ("NVDA", "AMD", "PLTR", "BTC-USD", "SOL-USD", "ES", "NQ"):
             self.db.add_watchlist_symbol("wl-custom-scalp", s)
+
+        self.db.upsert_watchlist(
+            "wl-futures-fx",
+            "Futures & Forex Desk",
+            "custom",
+            "Whole-contract CME futures and FX pairs for larger capital tiers",
+        )
+        for s in ("ES", "NQ", "GC", "CL", "EUR-USD"):
+            self.db.add_watchlist_symbol("wl-futures-fx", s)
 
     def _generate_bars_for_spec(self, spec: SymbolSpec, n_bars: int, market_factor: Optional[np.ndarray] = None) -> list[Bar]:
         rng = np.random.default_rng(self._seed + spec.seed_offset)

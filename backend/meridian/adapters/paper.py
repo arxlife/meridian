@@ -247,6 +247,8 @@ class PaperAdapter(BrokerAdapter):
         partial_tp_taken: Optional[bool] = None,
         take_profit_1: Optional[float] = None,
         bars_held: Optional[int] = None,
+        trailing_atr: Optional[float] = None,
+        stop_mode: Optional[str] = None,
     ) -> Optional[Position]:
         with self._lock:
             pos = self._positions.get(symbol.upper())
@@ -263,6 +265,10 @@ class PaperAdapter(BrokerAdapter):
                 pos.take_profit_1 = take_profit_1
             if bars_held is not None:
                 pos.bars_held = int(bars_held)
+            if trailing_atr is not None:
+                pos.trailing_atr = float(trailing_atr)
+            if stop_mode is not None:
+                pos.stop_mode = str(stop_mode)
             pos.updated_at = _now_iso()
             if self.db:
                 self.db.save_position(pos)
@@ -624,7 +630,10 @@ class PaperAdapter(BrokerAdapter):
             if not pos:
                 return None
             frac = min(0.90, max(0.10, float(fraction)))
-            if pos.asset_class in {AssetClass.CRYPTO, AssetClass.FOREX}:
+            is_fractional = pos.asset_class in {AssetClass.CRYPTO, AssetClass.FOREX} or (
+                pos.asset_class == AssetClass.EQUITY and self.settings.allow_fractional_equities
+            )
+            if is_fractional:
                 close_qty = round(pos.qty * frac, 4)
                 if close_qty <= 0.0 or (pos.qty - close_qty) < 0.001:
                     return None
