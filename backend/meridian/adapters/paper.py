@@ -5,7 +5,7 @@ from __future__ import annotations
 import threading
 import uuid
 from datetime import datetime, timezone
-from typing import Any, Optional
+from typing import Any, Callable, Optional
 
 from meridian.adapters.base import BrokerAdapter
 from meridian.config import Settings
@@ -59,6 +59,7 @@ class PaperAdapter(BrokerAdapter):
         self.settings = settings
         self.market_data = market_data
         self.db = db
+        self.on_trade_closed: Optional[Callable[[dict[str, Any]], None]] = None
         self._lock = threading.RLock()
 
         saved_state = self.db.get_state("paper_account") if self.db else None
@@ -166,6 +167,56 @@ class PaperAdapter(BrokerAdapter):
             self._persist_account_state()
             return self._compute_snapshot()
 
+    def reset_account(self, initial_capital: Optional[float] = None, clear_history: bool = True) -> AccountSnapshot:
+        """Reset paper cash/positions (and active paper history) while keeping persistent trade_journal intact."""
+        with self._lock:
+            cap = float(initial_capital if initial_capital is not None else self.settings.initial_capital)
+            if cap <= 0.0:
+                raise ValueError("initial_capital must be positive")
+            self._positions.clear()
+            self._cash = cap
+            self._realized_pnl = 0.0
+            self._day_start_equity = cap
+            self._peak_equity = cap
+            if clear_history:
+                self._orders.clear()
+                self._fills.clear()
+                if self.db:
+                    self.db.clear_paper_trading_records()
+            elif self.db:
+                for p in list(self.db.list_positions(broker=self.adapter_id)):
+                    self.db.delete_position(p.symbol, self.adapter_id)
+            self._persist_account_state()
+            return self._compute_snapshot()
+
+    def adjust_balance(self, amount: float, mode: str = "set") -> AccountSnapshot:
+        """Manually adjust paper cash balance ('set' | 'deposit' | 'withdraw') and rebase drawdown cleanly."""
+        with self._lock:
+            m = mode.strip().lower()
+            amt = float(amount)
+            if m not in {"set", "deposit", "withdraw"}:
+                raise ValueError("mode must be 'set', 'deposit', or 'withdraw'")
+            if amt < 0.0 or (m == "set" and amt <= 0.0):
+                raise ValueError("Adjustment amount must be positive")
+
+            if m == "set":
+                self._cash = amt
+            elif m == "deposit":
+                self._cash += amt
+            else:
+                if amt > self._cash + 1e-9:
+                    raise ValueError(
+                        f"Withdraw amount (${amt:,.2f}) exceeds available paper cash (${self._cash:,.2f})"
+                    )
+                self._cash -= amt
+
+            snap = self._compute_snapshot()
+            new_eq = max(0.0, float(snap.equity))
+            self._day_start_equity = new_eq
+            self._peak_equity = new_eq
+            self._persist_account_state()
+            return self._compute_snapshot()
+
     async def get_account(self) -> AccountSnapshot:
         with self._lock:
             return self._compute_snapshot()
@@ -223,6 +274,8 @@ class PaperAdapter(BrokerAdapter):
         existing = self._positions.get(sym)
         realized = 0.0
         now = _now_iso()
+        closed_trade_record: Optional[dict[str, Any]] = None
+        orig_strategy = existing.strategy_id if existing else order.strategy_id
 
         order_dir = 1.0 if order.side == OrderSide.BUY else -1.0
 
@@ -277,6 +330,49 @@ class PaperAdapter(BrokerAdapter):
                 self._realized_pnl += realized
                 remaining = round(existing.qty - close_qty, 6)
 
+                try:
+                    hold_seconds = max(
+                        0.0,
+                        (datetime.fromisoformat(now) - datetime.fromisoformat(existing.opened_at)).total_seconds(),
+                    )
+                except Exception:
+                    hold_seconds = 0.0
+
+                unit_risk = float(existing.initial_risk_per_unit or 0.0)
+                risk_dollars = unit_risk * close_qty * mult
+                entry_comm = existing.avg_entry_price * close_qty * mult * comm_rate
+                exit_comm = fill_px * close_qty * mult * comm_rate
+                total_comm = entry_comm + exit_comm
+                net_trade_pnl = realized - total_comm
+                notional_entry = existing.avg_entry_price * close_qty * mult
+                ret_pct = (net_trade_pnl / notional_entry * 100.0) if notional_entry > 1e-6 else 0.0
+                r_mult = (net_trade_pnl / risk_dollars) if risk_dollars > 1e-6 else 0.0
+
+                closed_trade_record = {
+                    "trade_id": f"tr-{uuid.uuid4().hex[:12]}",
+                    "session_id": "paper-default",
+                    "broker": self.adapter_id,
+                    "mode": "paper",
+                    "symbol": sym,
+                    "asset_class": existing.asset_class.value,
+                    "strategy_id": existing.strategy_id or order.strategy_id or "manual",
+                    "side": existing.side,
+                    "qty": round(close_qty, 6),
+                    "entry_price": round(existing.avg_entry_price, 4),
+                    "exit_price": round(fill_px, 4),
+                    "gross_pnl": round(realized, 2),
+                    "commission": round(total_comm, 4),
+                    "net_pnl": round(net_trade_pnl, 2),
+                    "return_pct": round(ret_pct, 3),
+                    "r_multiple": round(r_mult, 3),
+                    "hold_seconds": round(hold_seconds, 2),
+                    "entry_reason": existing.strategy_id or "manual",
+                    "exit_reason": order.reason or "close",
+                    "regime": "unknown",
+                    "opened_at": existing.opened_at,
+                    "closed_at": now,
+                }
+
                 if remaining > 1e-8:
                     existing.qty = remaining
                     existing.realized_pnl = round(existing.realized_pnl + realized, 2)
@@ -326,6 +422,9 @@ class PaperAdapter(BrokerAdapter):
             order_id=order.order_id,
             broker=self.adapter_id,
             symbol=sym,
+            asset_class=order.asset_class,
+            strategy_id=orig_strategy,
+            reason=order.reason,
             side=order.side,
             qty=order.qty,
             price=fill_px,
@@ -338,6 +437,16 @@ class PaperAdapter(BrokerAdapter):
             self.db.save_order(order)
             self.db.save_fill(fill)
         self._persist_account_state()
+
+        if closed_trade_record is not None:
+            if self.on_trade_closed is not None:
+                try:
+                    self.on_trade_closed(closed_trade_record)
+                except Exception:
+                    if self.db:
+                        self.db.save_trade_journal_entry(closed_trade_record)
+            elif self.db:
+                self.db.save_trade_journal_entry(closed_trade_record)
 
     def _should_trigger(self, order: Order, price: float) -> bool:
         if order.order_type == OrderType.MARKET:

@@ -2,6 +2,8 @@ import type {
   AIHarnessInfo,
   AIHarnessTestResult,
   AIResponse,
+  AutonomyConfig,
+  AutonomyStatusPayload,
   BacktestConfig,
   BacktestJob,
   BacktestProgressEvent,
@@ -11,6 +13,7 @@ import type {
   BrokerAdapterInfo,
   CustomStrategyRules,
   DatasetInfo,
+  DeskSummary,
   EngineStatus,
   InstrumentLookupItem,
   NewsItem,
@@ -19,14 +22,17 @@ import type {
   Order,
   OrderSide,
   OrderType,
+  OverviewAccountsPayload,
   Quote,
   SentimentSummary,
+  SessionReview,
   SettingsPayload,
   SnapshotFrame,
   StrategyAIAssistResponse,
   StrategyInfo,
   StrategySignal,
   Timeframe,
+  TradeJournalPayload,
   WalkForwardResult,
   WatchlistInfo,
   WebhookEvent,
@@ -326,6 +332,41 @@ export const api = {
   getBacktestJob: (jobId: string) => req<BacktestJob>(`/api/backtest/jobs/${encodeURIComponent(jobId)}`),
   getBacktestRuns: (limit = 30) => req<BacktestRunSummary[]>(`/api/backtest/runs?limit=${limit}`),
   getBacktestRun: (runId: string) => req<BacktestRunSummary & { result?: BacktestResult | null }>(`/api/backtest/runs/${encodeURIComponent(runId)}`),
+
+  // Paper Account Controls & Multi-Broker Mode Switcher
+  paperReset: (payload?: { initial_capital?: number; clear_history?: boolean }) =>
+    req<SnapshotFrame>("/api/paper/reset", { method: "POST", body: JSON.stringify(payload ?? {}) }),
+  paperAdjustBalance: (payload: { amount: number; mode: "set" | "deposit" | "withdraw" }) =>
+    req<SnapshotFrame>("/api/paper/balance", { method: "POST", body: JSON.stringify(payload) }),
+  getOverviewAccounts: () => req<OverviewAccountsPayload>("/api/overview/accounts"),
+  switchMode: (payload: { mode: "paper" | "live"; broker?: string | null }) =>
+    req<SnapshotFrame>("/api/mode", { method: "POST", body: JSON.stringify(payload) }),
+
+  // Dynamic Trade-Type Desks & Autonomy Intelligence
+  getDeskSummary: (assetClass = "all", strategyId = "all") =>
+    req<DeskSummary>(
+      `/api/desks/summary?asset_class=${encodeURIComponent(assetClass)}&strategy_id=${encodeURIComponent(strategyId)}`
+    ),
+  getAutonomyConfig: () => req<AutonomyStatusPayload>("/api/autonomy/config"),
+  updateAutonomyConfig: (cfg: AutonomyConfig) =>
+    req<AutonomyStatusPayload>("/api/autonomy/config", { method: "PUT", body: JSON.stringify(cfg) }),
+  getTradeJournal: (params?: { asset_class?: string; strategy_id?: string; broker?: string; limit?: number }) => {
+    const q = new URLSearchParams();
+    if (params?.asset_class && params.asset_class !== "all") q.set("asset_class", params.asset_class);
+    if (params?.strategy_id && params.strategy_id !== "all") q.set("strategy_id", params.strategy_id);
+    if (params?.broker && params.broker !== "all") q.set("broker", params.broker);
+    if (params?.limit) q.set("limit", String(params.limit));
+    const qs = q.toString();
+    return req<TradeJournalPayload>(`/api/autonomy/journal${qs ? `?${qs}` : ""}`);
+  },
+  getSessionReviews: (limit = 50) => req<SessionReview[]>(`/api/autonomy/reviews?limit=${limit}`),
+  generateSessionReview: (payload?: { use_ai?: boolean; harness_id?: string | null }) =>
+    req<SessionReview>("/api/autonomy/review", { method: "POST", body: JSON.stringify(payload ?? {}) }),
+  applySessionReview: (reviewId: string) =>
+    req<{ review: SessionReview; applied_changes: string[]; autonomy_config: AutonomyConfig }>(
+      `/api/autonomy/reviews/${encodeURIComponent(reviewId)}/apply`,
+      { method: "POST" }
+    ),
 };
 
 export function createMeridianSocket(

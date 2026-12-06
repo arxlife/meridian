@@ -1,19 +1,19 @@
 :root {
-  /* Pitch-Black Obsidian Surface Hierarchy */
+  /* True OLED Pitch-Black Surface Hierarchy */
   --bg-canvas: #000000;
-  --bg-panel: #05070a;
-  --bg-elevated: #0b0e14;
-  --bg-hover: #131822;
-  --bg-inset: #030407;
+  --bg-panel: #000000;
+  --bg-elevated: #080808;
+  --bg-hover: #121212;
+  --bg-inset: #000000;
 
-  /* Hairline Borders */
-  --border-subtle: rgba(148, 163, 184, 0.14);
-  --border-strong: rgba(148, 163, 184, 0.28);
+  /* Hairline Neutral Borders */
+  --border-subtle: rgba(255, 255, 255, 0.11);
+  --border-strong: rgba(255, 255, 255, 0.22);
 
-  /* Typography Colors */
-  --text-primary: #f1f5f9;
-  --text-secondary: #94a3b8;
-  --text-muted: #64748b;
+  /* Crisp OLED Typography Colors */
+  --text-primary: #f5f5f5;
+  --text-secondary: #a1a1aa;
+  --text-muted: #71717a;
 
   /* Semantic Trading Accents */
   --accent-sky: #38bdf8;

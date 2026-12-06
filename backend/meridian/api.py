@@ -19,6 +19,7 @@ from meridian.adapters.tradingview import (
     WebhookDuplicateError,
     WebhookRiskError,
 )
+from meridian.autonomy.journal import AutonomyConfig, compute_attribution
 from meridian.backtest.engine import BacktestConfig
 from meridian.config import Settings
 from meridian.engine import MeridianEngine
@@ -168,6 +169,26 @@ class StrategyAIAssistPayload(BaseModel):
     strategy_id: Optional[str] = None
     harness_id: Optional[str] = None
     backtest_summary: Optional[dict[str, Any]] = None
+
+
+class PaperResetPayload(BaseModel):
+    initial_capital: Optional[float] = Field(default=None, gt=0.0)
+    clear_history: bool = True
+
+
+class PaperBalancePayload(BaseModel):
+    amount: float = Field(ge=0.0)
+    mode: str = "set"  # "set" | "deposit" | "withdraw"
+
+
+class ModeSwitchPayload(BaseModel):
+    mode: str  # "paper" | "live"
+    broker: Optional[str] = None
+
+
+class SessionReviewRequestPayload(BaseModel):
+    use_ai: bool = False
+    harness_id: Optional[str] = None
 
 
 
@@ -1000,6 +1021,159 @@ def create_app(
         live = payload.live_prompt if payload else False
         try:
             return await engine.ai.test_harness(harness_id, live_prompt=live)
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc))
+
+    # --- Paper Account Controls, Broker/Mode Overview & Trade Desks ---
+
+    @app.post("/api/paper/reset")
+    async def reset_paper_account(payload: Optional[PaperResetPayload] = Body(default=None)) -> dict[str, Any]:
+        try:
+            cap = payload.initial_capital if payload else None
+            clr = payload.clear_history if payload else True
+            return await engine.reset_paper_account(initial_capital=cap, clear_history=clr)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
+
+    @app.post("/api/paper/balance")
+    async def adjust_paper_balance(payload: PaperBalancePayload) -> dict[str, Any]:
+        try:
+            return await engine.adjust_paper_balance(amount=payload.amount, mode=payload.mode)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
+
+    @app.get("/api/overview/accounts")
+    async def overview_accounts() -> dict[str, Any]:
+        return await engine.get_overview_accounts()
+
+    @app.post("/api/mode")
+    async def switch_trading_mode(payload: ModeSwitchPayload) -> dict[str, Any]:
+        try:
+            return await engine.switch_mode(payload.mode, broker=payload.broker)
+        except (ValueError, KeyError) as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
+
+    @app.get("/api/desks/summary")
+    async def desk_summary(
+        asset_class: Optional[str] = Query(default=None),
+        strategy_id: Optional[str] = Query(default=None),
+    ) -> dict[str, Any]:
+        ac = asset_class.strip().lower() if asset_class and asset_class.lower() != "all" else None
+        sid = strategy_id.strip() if strategy_id and strategy_id.lower() != "all" else None
+
+        all_strats = [s.model_dump(mode="json") for s in engine.strategies.list_strategies()]
+        if ac:
+            compat_strats = [
+                s for s in all_strats if ac in [str(getattr(a, "value", a)).lower() for a in s["supported_assets"]]
+            ]
+        else:
+            compat_strats = all_strats
+
+        all_trades = engine.db.list_trade_journal(limit=1000)
+        full_attr = compute_attribution(all_trades)
+        strat_perf = full_attr.get("by_strategy", {})
+        for s in compat_strats:
+            s["attribution"] = strat_perf.get(
+                s["strategy_id"],
+                {"trade_count": 0, "win_rate": 0.0, "net_pnl": 0.0, "profit_factor": 1.0, "avg_r": 0.0},
+            )
+
+        all_quotes = [q.model_dump(mode="json") for q in engine.market_data.list_quotes()]
+        if ac == "options":
+            # Options strategies trade underlying equities & indices cleanly
+            filtered_quotes = [q for q in all_quotes if q["asset_class"] in {"equity", "options"}]
+        elif ac:
+            filtered_quotes = [q for q in all_quotes if q["asset_class"] == ac]
+        else:
+            filtered_quotes = all_quotes
+
+        adapter = engine.adapters.get()
+        try:
+            positions = [p.model_dump(mode="json") for p in await adapter.get_positions()]
+        except Exception:
+            positions = [p.model_dump(mode="json") for p in await engine.adapters.paper.get_positions()]
+
+        if ac:
+            positions = [p for p in positions if p["asset_class"] == ac]
+        if sid:
+            positions = [p for p in positions if (p.get("strategy_id") or "") == sid]
+
+        open_exposure = round(
+            sum(abs(float(p["qty"]) * float(p["market_price"]) * float(p["contract_multiplier"])) for p in positions),
+            2,
+        )
+
+        quote_ac_map = {q["symbol"]: q["asset_class"] for q in all_quotes}
+        signals = [s.model_dump(mode="json") for s in engine.db.list_signals(strategy_id=sid, limit=120)]
+        if ac:
+            signals = [s for s in signals if quote_ac_map.get(s["symbol"]) == ac or (ac == "options" and quote_ac_map.get(s["symbol"]) == "equity")]
+
+        filtered_trades = engine.db.list_trade_journal(limit=300, asset_class=ac, strategy_id=sid)
+        desk_attr = compute_attribution(filtered_trades)
+
+        return {
+            "asset_class": ac or "all",
+            "strategy_id": sid or "all",
+            "strategies": compat_strats,
+            "quotes": filtered_quotes,
+            "positions": positions,
+            "signals": signals[:60],
+            "trades": filtered_trades[:120],
+            "attribution": desk_attr,
+            "open_exposure": open_exposure,
+        }
+
+    # --- Autonomy Intelligence, Self-Reflection & Trade Journal ---
+
+    @app.get("/api/autonomy/config")
+    async def get_autonomy_config() -> dict[str, Any]:
+        return engine.autonomy_status()
+
+    @app.put("/api/autonomy/config")
+    async def update_autonomy_config(payload: AutonomyConfig) -> dict[str, Any]:
+        return engine.update_autonomy_config(payload)
+
+    @app.get("/api/autonomy/journal")
+    async def list_autonomy_journal(
+        asset_class: Optional[str] = None,
+        strategy_id: Optional[str] = None,
+        broker: Optional[str] = None,
+        limit: int = Query(default=250, ge=1, le=2000),
+    ) -> dict[str, Any]:
+        ac = asset_class.lower() if asset_class and asset_class.lower() != "all" else None
+        sid = strategy_id if strategy_id and strategy_id.lower() != "all" else None
+        brk = broker.lower() if broker and broker.lower() != "all" else None
+        trades = engine.db.list_trade_journal(limit=limit, broker=brk, asset_class=ac, strategy_id=sid)
+        return {"trades": trades, "attribution": compute_attribution(trades)}
+
+    @app.get("/api/autonomy/reviews")
+    async def list_autonomy_reviews(limit: int = Query(default=50, ge=1, le=200)) -> list[dict[str, Any]]:
+        return engine.db.list_session_reviews(limit=limit)
+
+    @app.post("/api/autonomy/review")
+    async def generate_autonomy_review(payload: Optional[SessionReviewRequestPayload] = Body(default=None)) -> dict[str, Any]:
+        return await engine.advisor.generate_review(
+            session_id=engine.session_id,
+            broker=engine.adapters.active_broker,
+            mode=engine.trading_mode,
+            autonomy_cfg=engine.autonomy_cfg,
+            use_ai=payload.use_ai if payload else False,
+            harness_id=payload.harness_id if payload else None,
+        )
+
+    @app.post("/api/autonomy/reviews/{review_id}/apply")
+    async def apply_autonomy_review(review_id: str) -> dict[str, Any]:
+        async def _update_risk_pct(val: float) -> None:
+            engine.vault.set_var("MERIDIAN_RISK_PER_TRADE_PCT", str(val), is_secret=False, category="risk")
+            await engine.reload_from_vault(changed_keys={"MERIDIAN_RISK_PER_TRADE_PCT"})
+
+        try:
+            return await engine.advisor.apply_review_actions(
+                review_id=review_id,
+                autonomy_cfg=engine.autonomy_cfg,
+                on_save_cfg=lambda c: engine.update_autonomy_config(c),
+                on_update_risk_pct=_update_risk_pct,
+            )
         except KeyError as exc:
             raise HTTPException(status_code=404, detail=str(exc))
 

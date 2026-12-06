@@ -175,14 +175,15 @@ class RiskManager:
                 be_active = True
                 sl = entry if sl is None else max(sl, entry)
 
-            # Trailing ratchet strictly upward (never widens stop)
-            candidate_sl = hwm - trail_dist
-            if be_active:
-                candidate_sl = max(candidate_sl, entry)
-            if sl is None:
-                sl = candidate_sl
-            else:
-                sl = max(sl, candidate_sl)
+            # Only tighten trailing stop after trade proves itself (+0.5R) or breakeven activates
+            if be_active or (hwm - entry) >= init_risk * 0.5:
+                candidate_sl = hwm - trail_dist
+                if be_active:
+                    candidate_sl = max(candidate_sl, entry)
+                if sl is None:
+                    sl = candidate_sl
+                else:
+                    sl = max(sl, candidate_sl)
 
         else:  # short
             if sl is not None and current_price >= sl:
@@ -195,14 +196,15 @@ class RiskManager:
                 be_active = True
                 sl = entry if sl is None else min(sl, entry)
 
-            # Trailing ratchet strictly downward (never widens stop)
-            candidate_sl = lwm + trail_dist
-            if be_active:
-                candidate_sl = min(candidate_sl, entry)
-            if sl is None:
-                sl = candidate_sl
-            else:
-                sl = min(sl, candidate_sl)
+            # Only tighten trailing stop after trade proves itself (+0.5R) or breakeven activates
+            if be_active or (entry - lwm) >= init_risk * 0.5:
+                candidate_sl = lwm + trail_dist
+                if be_active:
+                    candidate_sl = min(candidate_sl, entry)
+                if sl is None:
+                    sl = candidate_sl
+                else:
+                    sl = min(sl, candidate_sl)
 
         decimals = 4 if position.asset_class == AssetClass.FOREX else 2
         return TrailingUpdateResult(
@@ -223,6 +225,7 @@ class RiskManager:
         symbol: str,
         kill_switch_active: bool = False,
         sentiment_score: float = 0.0,
+        enforce_symbol_cap: bool = False,
     ) -> PreTradeRiskCheck:
         if kill_switch_active:
             return PreTradeRiskCheck(False, "Kill switch is active; new entries halted")
@@ -258,6 +261,12 @@ class RiskManager:
 
         if account.equity <= 0:
             return PreTradeRiskCheck(False, "Account equity <= 0")
+
+        if enforce_symbol_cap and abs(order_notional) > account.equity * self.settings.max_symbol_exposure_pct * 1.15:
+            return PreTradeRiskCheck(
+                False,
+                f"Single-symbol notional ${abs(order_notional):,.0f} exceeds max_symbol_exposure_pct cap",
+            )
 
         projected_gross = account.gross_exposure + abs(order_notional)
         projected_lev = projected_gross / account.equity

@@ -2,6 +2,8 @@ import React, { useCallback, useEffect, useState } from "react";
 import { api, createMeridianSocket } from "./api/client";
 import { AdaptersView } from "./components/AdaptersView";
 import { AIView } from "./components/AIView";
+import { AutonomyView } from "./components/AutonomyView";
+import { DesksView } from "./components/DesksView";
 import { NewsView } from "./components/NewsView";
 import { OptionsView } from "./components/OptionsView";
 import { SettingsView } from "./components/SettingsView";
@@ -159,10 +161,13 @@ export const App: React.FC = () => {
       <TopBar
         status={status}
         account={account}
+        adapters={adapters}
         wsConnected={wsConnected}
         onToggleAutonomous={handleToggleAutonomous}
         onStep={handleStep}
         onKillSwitch={handleKillSwitch}
+        onRefresh={refreshState}
+        onNotify={notify}
       />
 
       <Sidebar
@@ -210,6 +215,17 @@ export const App: React.FC = () => {
           />
         )}
 
+        {activeTab === "desks" && (
+          <DesksView
+            onSelectSymbolInTerminal={(sym) => {
+              setSelectedSymbol(sym);
+              setActiveTab("terminal");
+            }}
+            onOpenOptionsTab={() => setActiveTab("options")}
+            onNotify={notify}
+          />
+        )}
+        {activeTab === "autonomy" && <AutonomyView onRefresh={refreshState} onNotify={notify} />}
         {activeTab === "strategies" && <StrategiesLabView quotes={quotes} onNotify={notify} />}
         {activeTab === "backtest" && <BacktestView quotes={quotes} btProgress={btProgress} onNotify={notify} />}
 

@@ -1,13 +1,17 @@
-import React from "react";
-import type { AccountSnapshot, EngineStatus } from "../types/meridian";
+import React, { useState } from "react";
+import { api } from "../api/client";
+import type { AccountSnapshot, BrokerAdapterInfo, EngineStatus } from "../types/meridian";
 
 interface TopBarProps {
   status: EngineStatus | null;
   account: AccountSnapshot | null;
+  adapters: BrokerAdapterInfo[];
   wsConnected: boolean;
   onToggleAutonomous: () => void;
   onStep: () => void;
   onKillSwitch: () => void;
+  onRefresh: () => Promise<void>;
+  onNotify: (msg: string, isError?: boolean) => void;
 }
 
 const fmtCurrency = (v: number | undefined) =>
@@ -18,22 +22,126 @@ const fmtCurrency = (v: number | undefined) =>
 export const TopBar: React.FC<TopBarProps> = ({
   status,
   account,
+  adapters,
   wsConnected,
   onToggleAutonomous,
   onStep,
   onKillSwitch,
+  onRefresh,
+  onNotify,
 }) => {
+  const [showPaperMenu, setShowPaperMenu] = useState(false);
+  const [balMode, setBalMode] = useState<"set" | "deposit" | "withdraw">("set");
+  const [balAmount, setBalAmount] = useState("100000");
+  const [resetClearHistory, setResetClearHistory] = useState(true);
+  const [busy, setBusy] = useState(false);
+
   const dayPnl = account?.day_pnl ?? 0;
   const unrPnl = account?.unrealized_pnl ?? 0;
+  const activeMode = status?.trading_mode ?? (status?.active_broker === "paper" ? "paper" : "live");
+  const activeBroker = status?.active_broker ?? "paper";
+
+  const handleModeSwitch = async (mode: "paper" | "live", broker?: string | null) => {
+    setBusy(true);
+    try {
+      const snap = await api.switchMode({ mode, broker });
+      await onRefresh();
+      onNotify(
+        `Switched overview to ${snap.status.trading_mode?.toUpperCase() ?? mode.toUpperCase()} · ${snap.status.active_broker.toUpperCase()}`
+      );
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : "Failed to switch mode/broker", true);
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleAdjustBalance = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const num = Number(balAmount);
+    if (Number.isNaN(num) || num < 0) return;
+    setBusy(true);
+    try {
+      await api.paperAdjustBalance({ amount: num, mode: balMode });
+      await onRefresh();
+      setShowPaperMenu(false);
+      onNotify(`Paper balance updated (${balMode} $${num.toLocaleString()})`);
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : "Balance update failed", true);
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleResetPaper = async () => {
+    const cap = Number(balAmount);
+    setBusy(true);
+    try {
+      await api.paperReset({
+        initial_capital: !Number.isNaN(cap) && cap > 0 ? cap : undefined,
+        clear_history: resetClearHistory,
+      });
+      await onRefresh();
+      setShowPaperMenu(false);
+      onNotify(
+        `Paper account reset${!Number.isNaN(cap) && cap > 0 ? ` to $${cap.toLocaleString()}` : ""} (all-time learning journal preserved)`
+      );
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : "Paper reset failed", true);
+    } finally {
+      setBusy(false);
+    }
+  };
 
   return (
-    <header className="topbar">
+    <header className="topbar" style={{ position: "relative" }}>
       <div className="brand">
         <div className="brand-mark" aria-hidden="true">
           M
         </div>
-        <h1>Meridian Terminal</h1>
-        <span className="tag tag-sky">{status?.active_broker?.toUpperCase() ?? "PAPER"}</span>
+        <h1>Meridian</h1>
+
+        {/* Paper / Live Mode Segmented Switch */}
+        <div className="mode-switcher" role="group" aria-label="Trading Mode Switch">
+          <button
+            type="button"
+            className={`mode-btn ${activeMode === "paper" ? "active-paper" : ""}`}
+            disabled={busy}
+            onClick={() => handleModeSwitch("paper", "paper")}
+          >
+            PAPER
+          </button>
+          <button
+            type="button"
+            className={`mode-btn ${activeMode === "live" ? "active-live" : ""}`}
+            disabled={busy}
+            onClick={() => handleModeSwitch("live", activeBroker === "paper" ? null : activeBroker)}
+          >
+            LIVE
+          </button>
+        </div>
+
+        {/* Broker Overview Switcher */}
+        <select
+          aria-label="Active Broker Overview"
+          value={activeBroker}
+          disabled={busy}
+          onChange={(e) => {
+            const target = e.target.value;
+            void handleModeSwitch(target === "paper" ? "paper" : "live", target);
+          }}
+          style={{ width: 132, padding: "3px 6px", fontSize: 11.5 }}
+        >
+          {adapters.length === 0 ? (
+            <option value="paper">Meridian Paper</option>
+          ) : (
+            adapters.map((a) => (
+              <option key={a.adapter_id} value={a.adapter_id}>
+                {a.adapter_id.toUpperCase()} {a.configured ? "" : "(Setup)"}
+              </option>
+            ))
+          )}
+        </select>
       </div>
 
       <div className="topbar-metrics">
@@ -76,6 +184,16 @@ export const TopBar: React.FC<TopBarProps> = ({
           <span className={`status-dot ${wsConnected ? "online" : "offline"}`} />
           <span>{wsConnected ? "LIVE" : "SYNC"}</span>
         </div>
+        {activeBroker === "paper" && (
+          <button
+            id="btn-paper-balance"
+            type="button"
+            className={`btn btn-sm ${showPaperMenu ? "btn-primary" : ""}`}
+            onClick={() => setShowPaperMenu((v) => !v)}
+          >
+            Balance / Reset
+          </button>
+        )}
         <button id="btn-engine-step" className="btn btn-sm" onClick={onStep} title="Advance market & risk by 1 tick">
           Step Tick
         </button>
@@ -95,6 +213,62 @@ export const TopBar: React.FC<TopBarProps> = ({
           {status?.kill_switch_active ? "Reset Kill Switch" : "Kill Switch"}
         </button>
       </div>
+
+      {/* Paper Balance & Account Reset Popover */}
+      {showPaperMenu && activeBroker === "paper" && (
+        <div className="balance-popover">
+          <div className="row" style={{ justifyContent: "space-between" }}>
+            <strong className="panel-title">Paper Account Controls</strong>
+            <button type="button" className="btn btn-sm" onClick={() => setShowPaperMenu(false)}>
+              ×
+            </button>
+          </div>
+
+          <form onSubmit={handleAdjustBalance} style={{ display: "flex", flexDirection: "column", gap: 8 }}>
+            <div className="field-row" style={{ marginBottom: 0 }}>
+              <div className="field-group">
+                <label>Action</label>
+                <select value={balMode} onChange={(e) => setBalMode(e.target.value as "set" | "deposit" | "withdraw")}>
+                  <option value="set">Set Cash Balance</option>
+                  <option value="deposit">Deposit Cash (+)</option>
+                  <option value="withdraw">Withdraw Cash (-)</option>
+                </select>
+              </div>
+              <div className="field-group">
+                <label>Amount ($)</label>
+                <input
+                  type="number"
+                  step="any"
+                  min={0}
+                  value={balAmount}
+                  onChange={(e) => setBalAmount(e.target.value)}
+                  required
+                />
+              </div>
+            </div>
+            <button type="submit" className="btn btn-sm btn-emerald" disabled={busy}>
+              Apply Cash Adjustment
+            </button>
+          </form>
+
+          <div style={{ borderTop: "1px solid var(--border-subtle)", paddingTop: 8, display: "flex", flexDirection: "column", gap: 6 }}>
+            <label className="row" style={{ gap: 5, textTransform: "none", fontSize: 11.5 }}>
+              <input
+                type="checkbox"
+                checked={resetClearHistory}
+                onChange={(e) => setResetClearHistory(e.target.checked)}
+              />
+              Clear open positions & paper order/fill blotter
+            </label>
+            <button type="button" className="btn btn-sm btn-crimson" disabled={busy} onClick={handleResetPaper}>
+              Reset Paper Account ({balAmount ? `$${Number(balAmount).toLocaleString()}` : "Default"})
+            </button>
+            <span className="muted" style={{ fontSize: 10.5 }}>
+              Preserves all-time Trade Journal & Session Reviews for self-learning.
+            </span>
+          </div>
+        </div>
+      )}
     </header>
   );
 };

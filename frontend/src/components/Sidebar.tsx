@@ -1,6 +1,16 @@
 import React from "react";
 
-export type NavTab = "terminal" | "strategies" | "backtest" | "options" | "news" | "adapters" | "ai" | "settings";
+export type NavTab =
+  | "terminal"
+  | "desks"
+  | "strategies"
+  | "backtest"
+  | "autonomy"
+  | "options"
+  | "news"
+  | "adapters"
+  | "ai"
+  | "settings";
 
 interface SidebarProps {
   activeTab: NavTab;
@@ -12,8 +22,10 @@ interface SidebarProps {
 
 const NAV_ITEMS: Array<{ id: NavTab; label: string; badgeKey?: "pos" | "strat" | "const"; badgeText?: string }> = [
   { id: "terminal", label: "Execution Terminal", badgeKey: "pos" },
+  { id: "desks", label: "Trade Desks", badgeKey: "const", badgeText: "4+" },
   { id: "strategies", label: "Strategies & Lab", badgeKey: "strat" },
   { id: "backtest", label: "Backtest & Data", badgeKey: "const", badgeText: "SIM" },
+  { id: "autonomy", label: "Autonomy Journal", badgeKey: "const", badgeText: "LOG" },
   { id: "options", label: "Options & Greeks", badgeKey: "const", badgeText: "BSM" },
   { id: "news", label: "News & Sentiment", badgeKey: "const", badgeText: "NLP" },
   { id: "adapters", label: "Adapters & Webhooks", badgeKey: "const", badgeText: "7" },

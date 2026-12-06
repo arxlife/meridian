@@ -302,8 +302,63 @@ class Database:
                 completed_at TEXT
             );
             CREATE INDEX IF NOT EXISTS idx_backtest_runs_created ON backtest_runs(created_at DESC);
+
+            CREATE TABLE IF NOT EXISTS trade_journal (
+                trade_id TEXT PRIMARY KEY,
+                session_id TEXT NOT NULL,
+                broker TEXT NOT NULL,
+                mode TEXT NOT NULL DEFAULT 'paper',
+                symbol TEXT NOT NULL,
+                asset_class TEXT NOT NULL,
+                strategy_id TEXT,
+                side TEXT NOT NULL,
+                qty REAL NOT NULL,
+                entry_price REAL NOT NULL,
+                exit_price REAL NOT NULL,
+                gross_pnl REAL NOT NULL,
+                commission REAL NOT NULL,
+                net_pnl REAL NOT NULL,
+                return_pct REAL NOT NULL,
+                r_multiple REAL NOT NULL DEFAULT 0.0,
+                hold_seconds REAL NOT NULL DEFAULT 0.0,
+                entry_reason TEXT,
+                exit_reason TEXT,
+                regime TEXT,
+                opened_at TEXT NOT NULL,
+                closed_at TEXT NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_trade_journal_closed ON trade_journal(closed_at DESC);
+            CREATE INDEX IF NOT EXISTS idx_trade_journal_strat ON trade_journal(strategy_id);
+            CREATE INDEX IF NOT EXISTS idx_trade_journal_ac ON trade_journal(asset_class);
+
+            CREATE TABLE IF NOT EXISTS session_reviews (
+                review_id TEXT PRIMARY KEY,
+                session_id TEXT NOT NULL,
+                broker TEXT NOT NULL,
+                mode TEXT NOT NULL DEFAULT 'paper',
+                created_at TEXT NOT NULL,
+                trades_analyzed INTEGER NOT NULL,
+                lifetime_trades INTEGER NOT NULL,
+                session_net_pnl REAL NOT NULL,
+                lifetime_net_pnl REAL NOT NULL,
+                win_rate REAL NOT NULL,
+                profit_factor REAL NOT NULL,
+                summary_json TEXT NOT NULL,
+                applied INTEGER NOT NULL DEFAULT 0,
+                applied_at TEXT
+            );
+            CREATE INDEX IF NOT EXISTS idx_session_reviews_created ON session_reviews(created_at DESC);
             """
         )
+        for stmt in (
+            "ALTER TABLE fills ADD COLUMN asset_class TEXT NOT NULL DEFAULT 'equity'",
+            "ALTER TABLE fills ADD COLUMN strategy_id TEXT",
+            "ALTER TABLE fills ADD COLUMN reason TEXT",
+        ):
+            try:
+                self._conn.execute(stmt)
+            except sqlite3.OperationalError:
+                pass
         self._conn.commit()
 
     def close(self) -> None:
@@ -443,15 +498,18 @@ class Database:
             self._conn.execute(
                 """
                 INSERT OR REPLACE INTO fills (
-                    fill_id, order_id, broker, symbol, side, qty, price,
-                    commission, realized_pnl, timestamp
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    fill_id, order_id, broker, symbol, asset_class, strategy_id, reason,
+                    side, qty, price, commission, realized_pnl, timestamp
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     fill.fill_id,
                     fill.order_id,
                     fill.broker,
                     fill.symbol,
+                    fill.asset_class.value,
+                    fill.strategy_id,
+                    fill.reason,
                     fill.side.value,
                     fill.qty,
                     fill.price,
@@ -480,6 +538,9 @@ class Database:
                     order_id=r["order_id"],
                     broker=r["broker"],
                     symbol=r["symbol"],
+                    asset_class=AssetClass(r["asset_class"] or "equity") if "asset_class" in r.keys() else AssetClass.EQUITY,
+                    strategy_id=r["strategy_id"] if "strategy_id" in r.keys() else None,
+                    reason=r["reason"] if "reason" in r.keys() else None,
                     side=OrderSide(r["side"]),
                     qty=r["qty"],
                     price=r["price"],
@@ -1554,3 +1615,155 @@ class Database:
             return out
 
 
+
+    # --- Persistent All-Time Trade Journal & Session Reviews ---
+
+    def save_trade_journal_entry(self, entry: dict[str, Any]) -> None:
+        with self._lock:
+            self._conn.execute(
+                """
+                INSERT OR REPLACE INTO trade_journal (
+                    trade_id, session_id, broker, mode, symbol, asset_class, strategy_id,
+                    side, qty, entry_price, exit_price, gross_pnl, commission, net_pnl,
+                    return_pct, r_multiple, hold_seconds, entry_reason, exit_reason,
+                    regime, opened_at, closed_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    entry["trade_id"],
+                    entry.get("session_id", "default"),
+                    entry.get("broker", "paper"),
+                    entry.get("mode", "paper"),
+                    str(entry["symbol"]).upper(),
+                    str(getattr(entry.get("asset_class", "equity"), "value", entry.get("asset_class", "equity"))).lower(),
+                    entry.get("strategy_id") or "manual",
+                    str(entry.get("side", "long")),
+                    float(entry["qty"]),
+                    float(entry["entry_price"]),
+                    float(entry["exit_price"]),
+                    float(entry["gross_pnl"]),
+                    float(entry["commission"]),
+                    float(entry["net_pnl"]),
+                    float(entry["return_pct"]),
+                    float(entry.get("r_multiple", 0.0)),
+                    float(entry.get("hold_seconds", 0.0)),
+                    entry.get("entry_reason"),
+                    entry.get("exit_reason"),
+                    entry.get("regime"),
+                    entry["opened_at"],
+                    entry["closed_at"],
+                ),
+            )
+            self._conn.commit()
+
+    def list_trade_journal(
+        self,
+        limit: int = 500,
+        broker: Optional[str] = None,
+        asset_class: Optional[str] = None,
+        strategy_id: Optional[str] = None,
+        session_id: Optional[str] = None,
+    ) -> list[dict[str, Any]]:
+        clauses: list[str] = []
+        params: list[Any] = []
+        if broker:
+            clauses.append("broker = ?")
+            params.append(broker.lower())
+        if asset_class:
+            clauses.append("asset_class = ?")
+            params.append(asset_class.lower())
+        if strategy_id:
+            clauses.append("strategy_id = ?")
+            params.append(strategy_id)
+        if session_id:
+            clauses.append("session_id = ?")
+            params.append(session_id)
+        where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+        params.append(limit)
+        with self._lock:
+            rows = self._conn.execute(
+                f"SELECT * FROM trade_journal {where} ORDER BY closed_at DESC LIMIT ?",
+                params,
+            ).fetchall()
+            return [dict(r) for r in rows]
+
+    def save_session_review(self, review: dict[str, Any]) -> None:
+        with self._lock:
+            self._conn.execute(
+                """
+                INSERT OR REPLACE INTO session_reviews (
+                    review_id, session_id, broker, mode, created_at, trades_analyzed,
+                    lifetime_trades, session_net_pnl, lifetime_net_pnl, win_rate,
+                    profit_factor, summary_json, applied, applied_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    review["review_id"],
+                    review["session_id"],
+                    review.get("broker", "paper"),
+                    review.get("mode", "paper"),
+                    review["created_at"],
+                    int(review.get("trades_analyzed", 0)),
+                    int(review.get("lifetime_trades", 0)),
+                    float(review.get("session_net_pnl", 0.0)),
+                    float(review.get("lifetime_net_pnl", 0.0)),
+                    float(review.get("win_rate", 0.0)),
+                    float(review.get("profit_factor", 1.0)),
+                    json.dumps(review["summary"]),
+                    1 if review.get("applied") else 0,
+                    review.get("applied_at"),
+                ),
+            )
+            self._conn.commit()
+
+    def _row_to_review(self, r: sqlite3.Row) -> dict[str, Any]:
+        return {
+            "review_id": r["review_id"],
+            "session_id": r["session_id"],
+            "broker": r["broker"],
+            "mode": r["mode"],
+            "created_at": r["created_at"],
+            "trades_analyzed": r["trades_analyzed"],
+            "lifetime_trades": r["lifetime_trades"],
+            "session_net_pnl": r["session_net_pnl"],
+            "lifetime_net_pnl": r["lifetime_net_pnl"],
+            "win_rate": r["win_rate"],
+            "profit_factor": r["profit_factor"],
+            "summary": json.loads(r["summary_json"]),
+            "applied": bool(r["applied"]),
+            "applied_at": r["applied_at"],
+        }
+
+    def list_session_reviews(self, limit: int = 100) -> list[dict[str, Any]]:
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT * FROM session_reviews ORDER BY created_at DESC LIMIT ?",
+                (limit,),
+            ).fetchall()
+            return [self._row_to_review(r) for r in rows]
+
+    def get_session_review(self, review_id: str) -> Optional[dict[str, Any]]:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT * FROM session_reviews WHERE review_id = ?",
+                (review_id,),
+            ).fetchone()
+            return self._row_to_review(row) if row else None
+
+    def mark_session_review_applied(self, review_id: str) -> bool:
+        with self._lock:
+            cur = self._conn.execute(
+                "UPDATE session_reviews SET applied = 1, applied_at = ? WHERE review_id = ?",
+                (utc_now_iso(), review_id),
+            )
+            self._conn.commit()
+            return cur.rowcount > 0
+
+    def clear_paper_trading_records(self) -> None:
+        """Reset active paper orders/fills/positions/equity curve while keeping trade_journal & session_reviews."""
+        with self._lock:
+            self._conn.execute("DELETE FROM orders WHERE broker = 'paper'")
+            self._conn.execute("DELETE FROM fills WHERE broker = 'paper'")
+            self._conn.execute("DELETE FROM positions WHERE broker = 'paper'")
+            self._conn.execute("DELETE FROM equity_curve WHERE broker = 'paper'")
+            self._conn.commit()

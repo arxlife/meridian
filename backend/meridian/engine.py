@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import os
+import uuid
 from dataclasses import replace
 from datetime import datetime, timezone
 from typing import Any, Callable, Optional
@@ -14,6 +15,12 @@ from fastapi import WebSocket
 from meridian.adapters.registry import AdapterRegistry
 from meridian.adapters.tradingview import TradingViewWebhookHandler
 from meridian.ai.router import AIHarnessRouter
+from meridian.autonomy.journal import (
+    AutonomyAdvisor,
+    AutonomyConfig,
+    detect_market_regime,
+    regime_weight,
+)
 from meridian.config import Settings
 from meridian.db import Database
 from meridian.backtest.engine import BacktestEngine
@@ -129,6 +136,22 @@ class MeridianEngine:
         )
         self.ws_hub = WebSocketHub()
         self.backtester = BacktestEngine(self.strategies, self.market_data, self.db, self.ws_hub)
+        self.advisor = AutonomyAdvisor(self.db, self.strategies, self.settings, self.ai)
+
+        self.session_id = f"sess-{uuid.uuid4().hex[:8]}"
+        saved_mode = self.db.get_state("trading_mode")
+        self.trading_mode: str = (
+            saved_mode
+            if saved_mode in {"paper", "live"}
+            else ("paper" if self.adapters.active_broker == "paper" else "live")
+        )
+        saved_auto = self.db.get_state("autonomy_config")
+        self.autonomy_cfg = AutonomyConfig(**saved_auto) if isinstance(saved_auto, dict) else AutonomyConfig()
+
+        self._position_entry_tick: dict[str, int] = {}
+        self._symbol_cooldown_until: dict[str, int] = {}
+        self._symbol_regimes: dict[str, dict[str, Any]] = {}
+        self.adapters.paper.on_trade_closed = self._on_paper_trade_closed
 
         self._loop_task: Optional[asyncio.Task[None]] = None
         self._running = False
@@ -166,6 +189,7 @@ class MeridianEngine:
             last_tick_at=self.last_tick_at,
             enabled_strategies=self.strategies.enabled_ids(),
             universe_size=len(self.market_data.symbols()),
+            trading_mode=self.trading_mode,
             build_sha=self.build_sha,
             build_time=self.build_time,
         )
@@ -293,13 +317,27 @@ class MeridianEngine:
                 self.activate_kill_switch(
                     f"Auto kill-switch: daily drawdown {account.drawdown_pct:.2%} >= {self.settings.max_daily_drawdown_pct:.2%}"
                 )
+                if self.autonomy_cfg.auto_review_on_stop:
+                    try:
+                        if self.db.list_trade_journal(limit=1, session_id=self.session_id):
+                            asyncio.create_task(
+                                self.advisor.generate_review(
+                                    session_id=self.session_id,
+                                    broker=adapter.adapter_id,
+                                    mode=self.trading_mode,
+                                    autonomy_cfg=self.autonomy_cfg,
+                                    use_ai=False,
+                                )
+                            )
+                    except Exception:
+                        pass
 
             # 4) Evaluate enabled strategies if autonomous mode is enabled
             emitted_signals: list[dict[str, Any]] = []
             executed_orders: list[dict[str, Any]] = []
 
             if self.autonomous_enabled and not self.kill_switch_active:
-                target_cat = "paper" if self.adapters.active_broker == "paper" else "live"
+                target_cat = "paper" if self.trading_mode == "paper" else "live"
                 wls = self.db.list_watchlists(category=target_cat)
                 wl_symbols: list[str] = []
                 for wl in wls:
@@ -314,6 +352,10 @@ class MeridianEngine:
                     quote = self.market_data.get_quote(sym)
                     if not bars or not quote:
                         continue
+                    regime_info = detect_market_regime(bars)
+                    self._symbol_regimes[sym] = regime_info
+                    regime = str(regime_info["regime"])
+
                     bench_sym = self.market_data.get_pair_benchmark(sym)
                     ctx = (
                         {
@@ -325,7 +367,13 @@ class MeridianEngine:
                     )
                     sent = self.sentiment.get_symbol_sentiment(sym)
 
-                    best_signal = None
+                    buy_score = 0.0
+                    sell_score = 0.0
+                    best_buy = None
+                    best_buy_conf = 0.0
+                    best_sell = None
+                    best_sell_conf = 0.0
+
                     for sid in self.strategies.enabled_ids():
                         strat = self.strategies.get(sid)
                         if quote.asset_class not in strat.supported_assets:
@@ -334,10 +382,47 @@ class MeridianEngine:
                         if sig.action != SignalAction.HOLD:
                             self.db.save_signal(sig)
                             emitted_signals.append(sig.model_dump())
-                            if best_signal is None or sig.confidence > best_signal.confidence:
-                                best_signal = sig
 
-                    if best_signal is None or best_signal.confidence < 0.58:
+                            w_reg = regime_weight(sid, regime, enabled=self.autonomy_cfg.regime_filter_enabled)
+                            _, _, perf_mult = (
+                                self.advisor.strategy_performance_stats(sid)
+                                if self.autonomy_cfg.adaptive_sizing_enabled
+                                else (0.55, 1.6, 1.0)
+                            )
+                            eff_conf = min(0.99, sig.confidence * w_reg * max(0.65, perf_mult))
+
+                            if sig.action == SignalAction.BUY:
+                                buy_score += eff_conf
+                                if best_buy is None or eff_conf > best_buy_conf:
+                                    best_buy = sig
+                                    best_buy_conf = eff_conf
+                            else:
+                                sell_score += eff_conf
+                                if best_sell is None or eff_conf > best_sell_conf:
+                                    best_sell = sig
+                                    best_sell_conf = eff_conf
+
+                    if best_buy is None and best_sell is None:
+                        continue
+
+                    # Prevent whipsaw when opposing strategies conflict nearly equally
+                    if self.autonomy_cfg.consensus_required and buy_score > 0.0 and sell_score > 0.0:
+                        stronger = max(buy_score, sell_score)
+                        weaker = min(buy_score, sell_score)
+                        if weaker >= stronger * 0.60:
+                            continue
+
+                    if buy_score >= sell_score and best_buy is not None:
+                        best_signal = best_buy
+                        best_eff_conf = best_buy_conf
+                    elif best_sell is not None:
+                        best_signal = best_sell
+                        best_eff_conf = best_sell_conf
+                    else:
+                        continue
+
+                    req_conf = self.autonomy_cfg.min_confidence + (0.06 if regime == "high_vol" else 0.0)
+                    if best_eff_conf < req_conf:
                         continue
 
                     existing = pos_map.get(sym)
@@ -348,26 +433,61 @@ class MeridianEngine:
                         )
                         if same_dir:
                             continue
-                        # Close opposite position cleanly
+                        if sym not in self._position_entry_tick:
+                            self._position_entry_tick[sym] = self.tick_count
+                        ticks_held = self.tick_count - self._position_entry_tick[sym]
+                        if ticks_held < self.autonomy_cfg.min_hold_ticks:
+                            continue
+                        if best_eff_conf < self.autonomy_cfg.flip_confidence:
+                            continue
+
                         close_ord = await adapter.close_position(sym, reason=f"signal_flip:{best_signal.strategy_id}")
                         if close_ord:
                             executed_orders.append(close_ord.model_dump())
                             positions = await adapter.get_positions()
                             pos_map = {p.symbol: p for p in positions}
                             account = self.apply_drawdown_baseline(await adapter.get_account())
+                            self._position_entry_tick.pop(sym, None)
+                        continue
+
+                    # Respect post-loss cooldown before opening a new trade
+                    if self.tick_count < self._symbol_cooldown_until.get(sym, 0):
                         continue
 
                     mult = self.market_data.get_contract_multiplier(sym)
+                    win_rate, payoff_ratio, perf_mult = (
+                        self.advisor.strategy_performance_stats(best_signal.strategy_id)
+                        if self.autonomy_cfg.adaptive_sizing_enabled
+                        else (0.55, 1.6, 1.0)
+                    )
                     sizing = self.risk.size_position(
                         equity=account.equity,
                         entry_price=quote.last,
                         atr=quote.atr,
                         side=desired_side,
                         contract_multiplier=mult,
+                        win_rate=win_rate,
+                        avg_win_loss_ratio=payoff_ratio,
                         asset_class=quote.asset_class,
                         sentiment_score=sent,
                     )
-                    notional = sizing.final_qty * quote.last * mult
+
+                    # Never force 1 oversized whole contract when risk/notional caps dictate < 1 unit
+                    is_fractional = quote.asset_class in {quote.asset_class.CRYPTO, quote.asset_class.FOREX}
+                    if not is_fractional and (sizing.atr_qty < 1.0 or sizing.notional_cap_qty < 1.0):
+                        continue
+
+                    vol_mult = 0.65 if regime == "high_vol" else 1.0
+                    adj_qty = sizing.final_qty * vol_mult * min(1.2, perf_mult)
+                    if is_fractional:
+                        qty = round(max(0.001, adj_qty), 4)
+                    else:
+                        qty_int = int(round(adj_qty))
+                        if qty_int < 1:
+                            continue
+                        qty = float(qty_int)
+
+                    notional = qty * quote.last * mult
                     check = self.risk.check_pre_trade_risk(
                         account=account,
                         positions=positions,
@@ -376,6 +496,7 @@ class MeridianEngine:
                         symbol=sym,
                         kill_switch_active=self.kill_switch_active,
                         sentiment_score=sent,
+                        enforce_symbol_cap=True,
                     )
                     if not check.allowed:
                         continue
@@ -383,17 +504,18 @@ class MeridianEngine:
                     req = OrderRequest(
                         symbol=sym,
                         side=desired_side,
-                        qty=sizing.final_qty,
+                        qty=qty,
                         order_type=OrderType.MARKET,
                         asset_class=quote.asset_class,
                         broker=adapter.adapter_id,
                         strategy_id=best_signal.strategy_id,
                         stop_loss=best_signal.stop_loss or sizing.stop_loss,
                         take_profit=best_signal.take_profit or sizing.take_profit,
-                        meta={"reason": best_signal.reason, "confidence": best_signal.confidence},
+                        meta={"reason": f"{best_signal.reason} [{regime}]", "confidence": round(best_eff_conf, 3)},
                     )
                     order = await adapter.place_order(req)
                     executed_orders.append(order.model_dump())
+                    self._position_entry_tick[sym] = self.tick_count
                     positions = await adapter.get_positions()
                     pos_map = {p.symbol: p for p in positions}
                     account = self.apply_drawdown_baseline(await adapter.get_account())
@@ -508,3 +630,138 @@ class MeridianEngine:
         except Exception:
             pass
 
+    def _on_paper_trade_closed(self, record: dict[str, Any]) -> None:
+        sym = str(record.get("symbol", "")).upper()
+        enriched = {
+            **record,
+            "session_id": self.session_id,
+            "mode": self.trading_mode,
+            "regime": self._symbol_regimes.get(sym, {}).get("regime", record.get("regime", "unknown")),
+        }
+        self.db.save_trade_journal_entry(enriched)
+        if float(enriched.get("net_pnl", 0.0)) < 0.0:
+            self._symbol_cooldown_until[sym] = self.tick_count + self.autonomy_cfg.cooldown_ticks
+
+    def autonomy_status(self) -> dict[str, Any]:
+        active_cooldowns = {
+            sym: until_tick - self.tick_count
+            for sym, until_tick in self._symbol_cooldown_until.items()
+            if until_tick > self.tick_count
+        }
+        return {
+            "session_id": self.session_id,
+            "config": self.autonomy_cfg.model_dump(),
+            "regimes": self._symbol_regimes,
+            "cooldowns": active_cooldowns,
+            "tick_count": self.tick_count,
+        }
+
+    def update_autonomy_config(self, cfg: AutonomyConfig) -> dict[str, Any]:
+        self.autonomy_cfg = cfg
+        self.db.set_state("autonomy_config", cfg.model_dump())
+        return self.autonomy_status()
+
+    async def switch_mode(self, mode: str, broker: Optional[str] = None) -> dict[str, Any]:
+        m = mode.strip().lower()
+        if m not in {"paper", "live"}:
+            raise ValueError("mode must be 'paper' or 'live'")
+
+        target_broker = (broker or "").strip().lower()
+        if m == "paper":
+            chosen = target_broker or "paper"
+            if chosen != "paper":
+                adapter = self.adapters.get(chosen)
+                if not adapter.is_configured():
+                    raise ValueError(f"Broker '{chosen}' is not configured in Settings & Vault")
+            self.trading_mode = "paper"
+            self.adapters.set_active(chosen)
+        else:
+            if not target_broker or target_broker == "paper":
+                configured = [
+                    a["adapter_id"]
+                    for a in self.adapters.list_adapters()
+                    if a["adapter_id"] != "paper" and a.get("configured")
+                ]
+                if not configured:
+                    raise ValueError(
+                        "No live broker configured. Add broker credentials in Settings & Vault before enabling Live mode."
+                    )
+                chosen = configured[0]
+            else:
+                adapter = self.adapters.get(target_broker)
+                if not adapter.is_configured():
+                    raise ValueError(f"Live broker '{target_broker}' is not configured in Settings & Vault")
+                chosen = target_broker
+            self.trading_mode = "live"
+            self.adapters.set_active(chosen)
+
+        self.db.set_state("trading_mode", self.trading_mode)
+        snap = await self.snapshot_payload(extra={"event": "mode_switched"})
+        await self.ws_hub.broadcast(snap)
+        return snap
+
+    async def reset_paper_account(
+        self,
+        initial_capital: Optional[float] = None,
+        clear_history: bool = True,
+    ) -> dict[str, Any]:
+        async with self._step_lock:
+            snap_acct = self.adapters.paper.reset_account(initial_capital=initial_capital, clear_history=clear_history)
+            self._drawdown_baselines["paper"] = float(max(0.0, snap_acct.equity))
+            self.db.set_state("drawdown_baselines", self._drawdown_baselines)
+            self.kill_switch_active = False
+            self.kill_switch_reason = None
+            self.session_id = f"sess-{uuid.uuid4().hex[:8]}"
+            self._position_entry_tick.clear()
+            self._symbol_cooldown_until.clear()
+            self.db.append_equity_point(
+                timestamp=datetime.now(timezone.utc).isoformat(),
+                broker="paper",
+                equity=snap_acct.equity,
+                cash=snap_acct.cash,
+                unrealized_pnl=snap_acct.unrealized_pnl,
+                realized_pnl=snap_acct.realized_pnl,
+                drawdown_pct=0.0,
+            )
+        frame = await self.snapshot_payload(extra={"event": "paper_reset"})
+        await self.ws_hub.broadcast(frame)
+        return frame
+
+    async def adjust_paper_balance(self, amount: float, mode: str = "set") -> dict[str, Any]:
+        async with self._step_lock:
+            snap_acct = self.adapters.paper.adjust_balance(amount=amount, mode=mode)
+            self._drawdown_baselines["paper"] = float(max(0.0, snap_acct.equity))
+            self.db.set_state("drawdown_baselines", self._drawdown_baselines)
+            if self.adapters.active_broker == "paper":
+                self.kill_switch_active = False
+                self.kill_switch_reason = None
+            self.db.append_equity_point(
+                timestamp=datetime.now(timezone.utc).isoformat(),
+                broker="paper",
+                equity=snap_acct.equity,
+                cash=snap_acct.cash,
+                unrealized_pnl=snap_acct.unrealized_pnl,
+                realized_pnl=snap_acct.realized_pnl,
+                drawdown_pct=0.0,
+            )
+        frame = await self.snapshot_payload(extra={"event": "paper_balance_adjusted"})
+        await self.ws_hub.broadcast(frame)
+        return frame
+
+    async def get_overview_accounts(self) -> dict[str, Any]:
+        brokers: list[dict[str, Any]] = []
+        for meta in self.adapters.list_adapters():
+            aid = meta["adapter_id"]
+            item: dict[str, Any] = {**meta, "account": None}
+            if aid == "paper" or meta.get("configured"):
+                try:
+                    acct = self.apply_drawdown_baseline(await self.adapters.get(aid).get_account())
+                    item["account"] = acct.model_dump()
+                except Exception as exc:
+                    item["error"] = str(exc)
+            brokers.append(item)
+        return {
+            "trading_mode": self.trading_mode,
+            "active_broker": self.adapters.active_broker,
+            "brokers": brokers,
+        }

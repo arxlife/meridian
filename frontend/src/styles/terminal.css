@@ -7,7 +7,7 @@
 /* Seamless Built-In Ultra-Thin Scrollbars */
 * {
   scrollbar-width: thin;
-  scrollbar-color: rgba(148, 163, 184, 0.2) transparent;
+  scrollbar-color: rgba(255, 255, 255, 0.16) transparent;
 }
 
 *::-webkit-scrollbar {
@@ -20,12 +20,12 @@
 }
 
 *::-webkit-scrollbar-thumb {
-  background: rgba(148, 163, 184, 0.16);
+  background: rgba(255, 255, 255, 0.16);
   border-radius: 999px;
 }
 
 *:hover::-webkit-scrollbar-thumb {
-  background: rgba(148, 163, 184, 0.36);
+  background: rgba(255, 255, 255, 0.36);
 }
 
 *::-webkit-scrollbar-corner {
@@ -106,7 +106,7 @@ body,
   width: 24px;
   height: 24px;
   border-radius: var(--radius-sm);
-  background: linear-gradient(135deg, #131822, #030407);
+  background: linear-gradient(135deg, #141414, #000000);
   border: 1px solid var(--border-strong);
   display: grid;
   place-items: center;
@@ -479,7 +479,7 @@ th {
 
 td {
   padding: 7px 8px;
-  border-bottom: 1px solid rgba(148, 163, 184, 0.07);
+  border-bottom: 1px solid rgba(255, 255, 255, 0.07);
   white-space: nowrap;
 }
 
@@ -804,7 +804,121 @@ pre.code-block {
   color: #fecaca;
 }
 
+/* Mode / Broker Switcher & Paper Balance Popover */
+.mode-switcher {
+  display: inline-flex;
+  align-items: center;
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-sm);
+  background: var(--bg-elevated);
+  overflow: hidden;
+}
+
+.mode-btn {
+  padding: 3px 8px;
+  border: none;
+  background: transparent;
+  color: var(--text-secondary);
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.mode-btn:hover {
+  background: var(--bg-hover);
+  color: var(--text-primary);
+}
+
+.mode-btn.active-paper {
+  background: var(--accent-sky-soft);
+  color: var(--accent-sky);
+}
+
+.mode-btn.active-live {
+  background: var(--accent-crimson-soft);
+  color: var(--accent-crimson);
+}
+
+.balance-popover {
+  position: absolute;
+  top: 48px;
+  right: 16px;
+  z-index: 60;
+  width: 310px;
+  background: #000000;
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-md);
+  padding: 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+/* Trade Desks & Autonomy Session Reviews */
+.desk-banner {
+  padding: 10px 12px;
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-md);
+  background: var(--bg-elevated);
+  margin-bottom: 12px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.review-grid {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 12px;
+  margin-bottom: 12px;
+}
+
+.review-card {
+  padding: 12px;
+  border-radius: var(--radius-md);
+  border: 1px solid var(--border-subtle);
+  background: #000000;
+}
+
+.review-card ul {
+  margin: 6px 0 0;
+  padding-left: 16px;
+  color: var(--text-secondary);
+  font-size: 12px;
+}
+
+.review-card li {
+  margin-bottom: 5px;
+}
+
+.review-card-good {
+  border-color: rgba(16, 185, 129, 0.35);
+}
+
+.review-card-bad {
+  border-color: rgba(239, 68, 68, 0.35);
+}
+
+.review-card-plan {
+  border-color: rgba(56, 189, 248, 0.35);
+}
+
+.regime-pill {
+  display: inline-block;
+  padding: 1px 6px;
+  border-radius: var(--radius-sm);
+  font-family: var(--font-mono);
+  font-size: 10px;
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-elevated);
+}
+
 @media (max-width: 1180px) {
+  .review-grid {
+    grid-template-columns: 1fr;
+  }
   .terminal-grid {
     grid-template-columns: 1fr;
   }

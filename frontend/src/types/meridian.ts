@@ -54,6 +54,9 @@ export interface Fill {
   order_id: string;
   broker: string;
   symbol: string;
+  asset_class?: AssetClass;
+  strategy_id?: string | null;
+  reason?: string | null;
   side: OrderSide;
   qty: number;
   price: number;
@@ -119,6 +122,7 @@ export interface EngineStatus {
   last_tick_at?: string | null;
   enabled_strategies: string[];
   universe_size: number;
+  trading_mode?: "paper" | "live";
   build_sha?: string;
   build_time?: string | null;
 }
@@ -551,4 +555,120 @@ export interface BacktestProgressEvent {
   current_bar?: number;
   total_bars?: number;
   status: string;
+}
+
+export interface AttributionGroup {
+  trade_count: number;
+  wins: number;
+  losses: number;
+  win_rate: number;
+  gross_pnl: number;
+  commission: number;
+  net_pnl: number;
+  profit_factor: number;
+  avg_r: number;
+  expectancy: number;
+}
+
+export interface TradeJournalEntry {
+  trade_id: string;
+  session_id: string;
+  broker: string;
+  mode: string;
+  symbol: string;
+  asset_class: AssetClass;
+  strategy_id: string;
+  side: string;
+  qty: number;
+  entry_price: number;
+  exit_price: number;
+  gross_pnl: number;
+  commission: number;
+  net_pnl: number;
+  return_pct: number;
+  r_multiple: number;
+  hold_seconds: number;
+  entry_reason?: string | null;
+  exit_reason?: string | null;
+  regime?: string | null;
+  opened_at: string;
+  closed_at: string;
+}
+
+export interface TradeJournalPayload {
+  trades: TradeJournalEntry[];
+  attribution: {
+    overall: AttributionGroup;
+    by_asset_class: Record<string, AttributionGroup>;
+    by_strategy: Record<string, AttributionGroup>;
+    by_symbol: Record<string, AttributionGroup>;
+    by_exit_reason: Record<string, AttributionGroup>;
+  };
+}
+
+export interface AutonomyConfig {
+  min_confidence: number;
+  flip_confidence: number;
+  min_hold_ticks: number;
+  cooldown_ticks: number;
+  regime_filter_enabled: boolean;
+  consensus_required: boolean;
+  adaptive_sizing_enabled: boolean;
+  auto_review_on_stop: boolean;
+}
+
+export interface AutonomyStatusPayload {
+  session_id: string;
+  config: AutonomyConfig;
+  regimes: Record<string, { regime: string; adx: number; vol_ratio: number }>;
+  cooldowns: Record<string, number>;
+  tick_count: number;
+}
+
+export interface SessionReview {
+  review_id: string;
+  session_id: string;
+  broker: string;
+  mode: string;
+  created_at: string;
+  trades_analyzed: number;
+  lifetime_trades: number;
+  session_net_pnl: number;
+  lifetime_net_pnl: number;
+  win_rate: number;
+  profit_factor: number;
+  summary: {
+    what_went_well: string[];
+    what_went_wrong: string[];
+    prior_sessions_context: string;
+    changes_for_next_time: string[];
+    recommended_actions: Array<{
+      action: string;
+      target: string;
+      value: unknown;
+      reason: string;
+    }>;
+    ai_narrative?: string | null;
+    [key: string]: unknown;
+  };
+  applied: boolean;
+  applied_at?: string | null;
+}
+
+export interface DeskSummary {
+  asset_class: string;
+  strategy_id: string;
+  strategies: Array<StrategyInfo & { attribution?: AttributionGroup }>;
+  quotes: Quote[];
+  positions: Position[];
+  signals: StrategySignal[];
+  trades: TradeJournalEntry[];
+  attribution: TradeJournalPayload["attribution"];
+  open_exposure: number;
+}
+
+export interface OverviewAccountsPayload {
+  trading_mode: "paper" | "live";
+  active_broker: string;
+  brokers: Array<BrokerAdapterInfo & { account?: AccountSnapshot | null; error?: string }>;
 }

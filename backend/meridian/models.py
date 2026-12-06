@@ -116,6 +116,9 @@ class Fill(BaseModel):
     order_id: str
     broker: str
     symbol: str
+    asset_class: AssetClass = AssetClass.EQUITY
+    strategy_id: Optional[str] = None
+    reason: Optional[str] = None
     side: OrderSide
     qty: float
     price: float
@@ -364,5 +367,6 @@ class EngineStatus(BaseModel):
     last_tick_at: Optional[str] = None
     enabled_strategies: list[str]
     universe_size: int
+    trading_mode: str = "paper"
     build_sha: str = "dev"
     build_time: Optional[str] = None

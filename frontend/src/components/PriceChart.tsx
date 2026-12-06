@@ -1182,7 +1182,7 @@ export const PriceChart: React.FC<PriceChartProps> = ({
                     stroke="rgba(148,163,184,0.35)"
                     strokeDasharray="3 3"
                   />
-                  <rect x={svgW - padR + 2} y={hoverY - 8} width={58} height={16} fill="#131822" rx={2} />
+                  <rect x={svgW - padR + 2} y={hoverY - 8} width={58} height={16} fill="#0a0a0a" stroke="rgba(255,255,255,0.16)" rx={2} />
                   <text
                     x={svgW - padR + 6}
                     y={hoverY + 3}
