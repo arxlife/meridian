@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import asyncio
 from contextlib import asynccontextmanager
 from datetime import datetime, timezone
+import inspect
 from pathlib import Path
 from typing import Any, Optional
 import uuid
@@ -20,6 +22,7 @@ from meridian.adapters.tradingview import (
     WebhookDuplicateError,
     WebhookRiskError,
 )
+from meridian.auth import AuthManager, SESSION_COOKIE_NAME
 from meridian.autonomy.journal import AutonomyConfig, compute_attribution
 from meridian.backtest.engine import BacktestConfig
 from meridian.config import Settings
@@ -274,6 +277,21 @@ class BlackoutWindowPayload(BaseModel):
     reason: str = ""
 
 
+class AuthLoginPayload(BaseModel):
+    password: str = ""
+
+
+class BatchBenchmarkPayload(BaseModel):
+    symbols: Optional[list[str]] = None
+    strategy_ids: Optional[list[str]] = None
+    timeframe: str = "1h"
+    bars_limit: int = 340
+    n_folds: int = 3
+    auto_prune: bool = False
+    auto_promote: bool = False
+    watchlist_category: Optional[str] = None
+    watchlist_id: Optional[str] = None
+
 
 def _resolve_frontend_dist() -> Optional[Path]:
     candidates = [
@@ -311,6 +329,34 @@ def create_app(
     )
     app.state.engine = engine
 
+    def _current_engine() -> Any:
+        return getattr(app.state, "engine", engine)
+
+    def _current_auth() -> Optional[Any]:
+        return getattr(_current_engine(), "auth", None)
+
+    _public_api_paths = frozenset(
+        {
+            "/api/health",
+            "/api/auth/status",
+            "/api/auth/login",
+            "/api/auth/logout",
+            "/api/webhooks/tradingview",
+        }
+    )
+
+    @app.middleware("http")
+    async def operator_auth_middleware(request: Request, call_next: Any) -> Response:
+        if request.method != "OPTIONS":
+            path = request.url.path
+            norm_path = path.rstrip("/") if len(path) > 1 else path
+            if path.startswith("/api/") and norm_path not in _public_api_paths:
+                auth = _current_auth()
+                if auth is not None and bool(getattr(auth, "enabled", False)):
+                    if not auth.authenticate_request(request):
+                        return JSONResponse({"detail": "Authentication required"}, status_code=401)
+        return await call_next(request)
+
     app.add_middleware(
         CORSMiddleware,
         allow_origins=["*"],
@@ -345,6 +391,80 @@ def create_app(
             "build_sha": st.build_sha,
             "build_time": st.build_time,
         }
+
+    # --- Operator Authentication ---
+
+    @app.get("/api/auth/status")
+    async def get_auth_status(request: Request) -> dict[str, Any]:
+        auth = _current_auth()
+        if auth is None:
+            return {
+                "enabled": False,
+                "password_configured": False,
+                "token_configured": False,
+                "authenticated": True,
+            }
+        enabled = bool(getattr(auth, "enabled", False))
+        password_configured = bool(getattr(auth, "password_configured", False))
+        token_configured = bool(getattr(auth, "token_configured", False))
+        authenticated = (
+            bool(auth.authenticate_request(request))
+            if hasattr(auth, "authenticate_request")
+            else not enabled
+        )
+        return {
+            "enabled": enabled,
+            "password_configured": password_configured,
+            "token_configured": token_configured,
+            "authenticated": authenticated,
+        }
+
+    @app.post("/api/auth/login")
+    async def login_auth(
+        request: Request,
+        response: Response,
+        payload: Optional[AuthLoginPayload] = Body(default=None),
+    ) -> dict[str, Any]:
+        auth = _current_auth()
+        if auth is None or not bool(getattr(auth, "enabled", False)):
+            return {"authenticated": True, "enabled": False}
+
+        client_ip = AuthManager.client_ip_from_request(request)
+        candidate = payload.password if payload is not None else ""
+        ok, detail = auth.verify_password(candidate, client_ip=client_ip)
+        if not ok:
+            locked = bool(auth.is_locked_out(client_ip)) if hasattr(auth, "is_locked_out") else False
+            status_code = 429 if locked else 401
+            raise HTTPException(
+                status_code=status_code,
+                detail=detail or ("Too many failed login attempts." if locked else "Invalid password."),
+            )
+
+        session_cookie = auth.issue_session_cookie()
+        max_age = int(getattr(auth, "session_ttl_sec", 7 * 24 * 3600))
+        response.set_cookie(
+            key=SESSION_COOKIE_NAME,
+            value=session_cookie,
+            max_age=max_age,
+            httponly=True,
+            samesite="lax",
+            secure=request.url.scheme == "https",
+            path="/",
+        )
+        return {"authenticated": True, "enabled": True}
+
+    @app.post("/api/auth/logout")
+    async def logout_auth(request: Request, response: Response) -> dict[str, Any]:
+        auth = _current_auth()
+        enabled = bool(getattr(auth, "enabled", False)) if auth is not None else False
+        response.delete_cookie(
+            key=SESSION_COOKIE_NAME,
+            path="/",
+            httponly=True,
+            samesite="lax",
+            secure=request.url.scheme == "https",
+        )
+        return {"authenticated": False, "enabled": enabled}
 
     @app.get("/api/status")
     async def get_status() -> dict[str, Any]:
@@ -1115,6 +1235,94 @@ def create_app(
             return res.model_dump()
         except ValueError as exc:
             raise HTTPException(status_code=404, detail=str(exc))
+
+    @app.post("/api/lab/benchmark")
+    async def run_lab_benchmark(
+        payload: Optional[BatchBenchmarkPayload] = Body(default=None),
+    ) -> dict[str, Any]:
+        req = payload or BatchBenchmarkPayload()
+        if req.n_folds < 1:
+            raise HTTPException(status_code=400, detail="n_folds must be >= 1")
+        if req.bars_limit < 1:
+            raise HTTPException(status_code=400, detail="bars_limit must be >= 1")
+
+        cur_engine = _current_engine()
+        kwargs: dict[str, Any] = {
+            "symbols": req.symbols,
+            "strategy_ids": req.strategy_ids,
+            "timeframe": req.timeframe,
+            "bars_limit": req.bars_limit,
+            "n_folds": req.n_folds,
+            "auto_prune": req.auto_prune,
+            "auto_promote": req.auto_promote,
+            "watchlist_category": req.watchlist_category,
+            "watchlist_id": req.watchlist_id,
+        }
+        try:
+            if hasattr(cur_engine, "run_watchlist_benchmark"):
+                res = cur_engine.run_watchlist_benchmark(**kwargs)
+                report = await res if inspect.isawaitable(res) else res
+            else:
+                wf = getattr(cur_engine, "walk_forward", None) or getattr(cur_engine, "lab", None)
+                if wf is None or not hasattr(wf, "run_batch_benchmark"):
+                    raise HTTPException(status_code=501, detail="Batch walk-forward benchmark is unavailable")
+                fb_kwargs = dict(kwargs)
+                try:
+                    sig = inspect.signature(wf.run_batch_benchmark)
+                    if (
+                        getattr(wf, "market_data", None) is None
+                        and getattr(cur_engine, "market_data", None) is not None
+                        and "market_data" in sig.parameters
+                    ):
+                        fb_kwargs["market_data"] = cur_engine.market_data
+                except (TypeError, ValueError):
+                    pass
+                if inspect.iscoroutinefunction(wf.run_batch_benchmark):
+                    report = await wf.run_batch_benchmark(**fb_kwargs)
+                else:
+                    res = await asyncio.to_thread(wf.run_batch_benchmark, **fb_kwargs)
+                    report = await res if inspect.isawaitable(res) else res
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc))
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
+
+        if not isinstance(report, dict):
+            raise HTTPException(status_code=500, detail="Invalid benchmark report payload")
+        return {**report, "available": True}
+
+    @app.get("/api/lab/benchmark/latest")
+    async def get_latest_lab_benchmark() -> dict[str, Any]:
+        cur_engine = _current_engine()
+        report: Any = None
+        if hasattr(cur_engine, "get_latest_benchmark"):
+            res = cur_engine.get_latest_benchmark()
+            report = await res if inspect.isawaitable(res) else res
+        else:
+            wf = getattr(cur_engine, "walk_forward", None) or getattr(cur_engine, "lab", None)
+            if wf is not None and hasattr(wf, "get_last_benchmark"):
+                res = wf.get_last_benchmark()
+                report = await res if inspect.isawaitable(res) else res
+            if report is None:
+                db = getattr(cur_engine, "db", None)
+                if db is not None:
+                    if hasattr(db, "get_state"):
+                        report = db.get_state("last_wf_benchmark")
+                    elif hasattr(db, "get_engine_state"):
+                        report = db.get_engine_state("last_wf_benchmark")
+
+        if isinstance(report, dict):
+            return {**report, "available": True}
+        return {
+            "available": False,
+            "leaderboard": [],
+            "pair_results": [],
+            "symbols_tested": [],
+            "symbols_skipped": [],
+            "skipped_symbols": [],
+            "failures": [],
+            "pruned_strategies": [],
+        }
 
     # --- Options & Black-Scholes Greeks ---
 
@@ -2009,6 +2217,11 @@ def create_app(
 
     @app.websocket("/ws")
     async def websocket_endpoint(ws: WebSocket) -> None:
+        auth = _current_auth()
+        if auth is not None and bool(getattr(auth, "enabled", False)) and not auth.authenticate_websocket(ws):
+            await ws.accept()
+            await ws.close(code=4401, reason="Authentication required")
+            return
         await engine.ws_hub.connect(ws)
         try:
             initial = await engine.snapshot_payload(extra={"event": "connected"})

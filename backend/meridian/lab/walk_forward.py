@@ -3,17 +3,19 @@
 from __future__ import annotations
 
 import itertools
+import logging
 import math
+import time
 import uuid
 from dataclasses import dataclass
 from datetime import datetime, timezone
-from typing import Any, Optional
+from typing import Any, Optional, Sequence
 
 import numpy as np
 
 from meridian.config import Settings
 from meridian.db import Database
-from meridian.market_data import infer_asset_class
+from meridian.market_data import DEFAULT_UNIVERSE, infer_asset_class
 from meridian.models import (
     AssetClass,
     Bar,
@@ -28,6 +30,113 @@ from meridian.risk.asset_rules import get_futures_spec, round_price_for_asset, r
 from meridian.risk.manager import RiskManager
 from meridian.strategies.base import Strategy
 from meridian.strategies.implementations import StrategyRegistry
+
+logger = logging.getLogger("meridian.lab.walk_forward")
+
+_BATCH_SAFETY_FLOOR_ENABLED = 2
+_DEFAULT_BENCHMARK_MIN_BARS = 120
+_UNIVERSE_SPEC_MAP = {spec.symbol.upper(): spec for spec in DEFAULT_UNIVERSE}
+
+
+def _clean_float(value: Any, digits: int = 4, default: float = 0.0) -> float:
+    try:
+        num = float(value)
+    except (TypeError, ValueError):
+        return float(default)
+    if not math.isfinite(num):
+        return float(default)
+    return round(num, digits)
+
+
+def _wf_field(res: Any, key: str, default: Any = None) -> Any:
+    if isinstance(res, dict):
+        return res.get(key, default)
+    return getattr(res, key, default)
+
+
+def _dedupe_upper(values: Sequence[str]) -> list[str]:
+    out: list[str] = []
+    seen: set[str] = set()
+    for raw in values:
+        item = str(raw or "").strip().upper()
+        if item and item not in seen:
+            seen.add(item)
+            out.append(item)
+    return out
+
+
+def _dedupe_str(values: Sequence[str]) -> list[str]:
+    out: list[str] = []
+    seen: set[str] = set()
+    for raw in values:
+        item = str(raw or "").strip()
+        if item and item not in seen:
+            seen.add(item)
+            out.append(item)
+    return out
+
+
+def _score_and_verdict(
+    *,
+    tested_count: int,
+    pass_rate: float,
+    avg_sharpe: float,
+    avg_return_pct: float,
+    avg_win_rate: float,
+    avg_profit_factor: float,
+    max_drawdown_pct: float,
+    avg_drawdown_pct: float,
+    total_trades: int,
+) -> tuple[float, str, str]:
+    if tested_count <= 0:
+        return 0.0, "watch", "No compatible symbols with sufficient bars completed evaluation"
+
+    sharpe_term = max(-4.0, min(4.0, avg_sharpe)) * 8.0 + avg_sharpe * 0.25
+    ret_term = max(-30.0, min(30.0, avg_return_pct)) * 0.8 + avg_return_pct * 0.05
+    pf_term = (min(3.5, max(0.0, avg_profit_factor)) - 1.0) * 10.0 if total_trades > 0 else -5.0
+    wr_term = (avg_win_rate - 0.45) * 20.0 if total_trades > 0 else 0.0
+    pass_term = (pass_rate - 0.5) * 20.0
+    dd_penalty = max(0.0, max_drawdown_pct - 10.0) * 0.5 + max(0.0, avg_drawdown_pct) * 0.25
+    activity_term = 3.0 if total_trades >= max(1, tested_count) else (-12.0 if total_trades == 0 else 0.0)
+
+    composite = round(
+        float(sharpe_term + ret_term + pf_term + wr_term + pass_term - dd_penalty + activity_term),
+        3,
+    )
+
+    if (
+        (avg_sharpe < -0.25 and avg_return_pct < 0.0 and composite < 0.0)
+        or (pass_rate == 0.0 and avg_return_pct < 0.0 and (avg_sharpe < 0.0 or avg_profit_factor < 1.0))
+        or (max_drawdown_pct > 25.0 and avg_return_pct <= 0.0)
+        or (composite <= -15.0 and avg_return_pct < 0.0)
+    ):
+        verdict = "prune"
+        reason = (
+            f"Underperforming OOS profile (avg Sharpe {avg_sharpe:.2f}, "
+            f"mean ret {avg_return_pct:+.2f}%, pass rate {pass_rate:.0%}, max DD {max_drawdown_pct:.2f}%)"
+        )
+    elif (
+        composite >= 15.0
+        and pass_rate >= 0.5
+        and avg_sharpe > 0.0
+        and avg_return_pct > 0.0
+        and max_drawdown_pct <= 25.0
+    ):
+        verdict = "keep"
+        reason = (
+            f"Strong OOS consistency (avg Sharpe {avg_sharpe:.2f}, "
+            f"mean ret {avg_return_pct:+.2f}%, pass rate {pass_rate:.0%})"
+        )
+    elif total_trades == 0:
+        verdict = "watch"
+        reason = "Insufficient OOS trades across tested symbols; monitor before weighting"
+    else:
+        verdict = "watch"
+        reason = (
+            f"Mixed/borderline OOS edge (avg Sharpe {avg_sharpe:.2f}, "
+            f"mean ret {avg_return_pct:+.2f}%, pass rate {pass_rate:.0%})"
+        )
+    return composite, verdict, reason
 
 
 @dataclass
@@ -582,10 +691,12 @@ class WalkForwardLab:
         registry: StrategyRegistry,
         db: Optional[Database] = None,
         settings: Optional[Settings] = None,
+        market_data: Optional[Any] = None,
     ) -> None:
         self.registry = registry
         self.db = db
         self.settings = settings
+        self.market_data = market_data
 
     def run_walk_forward(
         self,
@@ -831,3 +942,630 @@ class WalkForwardLab:
                 created_at=res.created_at,
             )
         return res
+
+    def get_last_benchmark(self) -> Optional[dict[str, Any]]:
+        """Retrieve the most recently persisted batch benchmark report from engine_state."""
+        if self.db is None:
+            return None
+        try:
+            if hasattr(self.db, "get_state"):
+                data = self.db.get_state("last_wf_benchmark")
+            elif hasattr(self.db, "get_engine_state"):
+                data = self.db.get_engine_state("last_wf_benchmark")
+            else:
+                return None
+            return data if isinstance(data, dict) else None
+        except Exception as exc:
+            logger.warning("Failed to load last walk-forward benchmark state: %s", exc)
+            return None
+
+    def _enabled_strategy_ids(self) -> list[str]:
+        if hasattr(self.registry, "enabled_ids"):
+            return list(self.registry.enabled_ids())
+        if hasattr(self.registry, "list_strategies"):
+            return [s.strategy_id for s in self.registry.list_strategies() if getattr(s, "enabled", True)]
+        if hasattr(self.registry, "_strategies"):
+            return [sid for sid, st in self.registry._strategies.items() if getattr(st, "enabled", True)]
+        return []
+
+    def _registered_strategy_ids(self, include_disabled: bool = True) -> list[str]:
+        if hasattr(self.registry, "list_strategies"):
+            return [
+                s.strategy_id
+                for s in self.registry.list_strategies()
+                if include_disabled or getattr(s, "enabled", True)
+            ]
+        if hasattr(self.registry, "_strategies"):
+            return [
+                sid
+                for sid, st in self.registry._strategies.items()
+                if include_disabled or getattr(st, "enabled", True)
+            ]
+        return self._enabled_strategy_ids()
+
+    def _load_db_instruments(self) -> dict[str, dict[str, Any]]:
+        if self.db is None or not hasattr(self.db, "list_instruments"):
+            return {}
+        try:
+            rows = self.db.list_instruments() or []
+            return {
+                str(r.get("symbol", "")).strip().upper(): r
+                for r in rows
+                if isinstance(r, dict) and r.get("symbol")
+            }
+        except Exception:
+            return {}
+
+    @staticmethod
+    def _resolve_asset_class(
+        symbol: str,
+        md: Optional[Any],
+        db_instruments: dict[str, dict[str, Any]],
+    ) -> AssetClass:
+        sym = symbol.upper()
+        if md is not None and hasattr(md, "get_asset_class"):
+            try:
+                raw_ac = md.get_asset_class(sym)
+                if isinstance(raw_ac, AssetClass):
+                    return raw_ac
+                return AssetClass(str(raw_ac).strip().lower())
+            except Exception:
+                pass
+        inst = db_instruments.get(sym)
+        if inst and inst.get("asset_class"):
+            try:
+                return AssetClass(str(inst["asset_class"]).strip().lower())
+            except ValueError:
+                pass
+        spec = _UNIVERSE_SPEC_MAP.get(sym)
+        if spec is not None:
+            return spec.asset_class
+        return infer_asset_class(sym)
+
+    @staticmethod
+    def _resolve_pair_benchmark(
+        symbol: str,
+        md: Optional[Any],
+        db_instruments: dict[str, dict[str, Any]],
+    ) -> Optional[str]:
+        sym = symbol.upper()
+        if md is not None and hasattr(md, "get_pair_benchmark"):
+            try:
+                bench = md.get_pair_benchmark(sym)
+                if bench:
+                    return str(bench).strip().upper()
+            except Exception:
+                pass
+        inst = db_instruments.get(sym)
+        if inst and inst.get("pair_benchmark"):
+            return str(inst["pair_benchmark"]).strip().upper()
+        spec = _UNIVERSE_SPEC_MAP.get(sym)
+        return spec.pair_benchmark if spec is not None else None
+
+    def _load_symbol_bars(
+        self,
+        symbol: str,
+        timeframe: str,
+        limit: int,
+        norm_bars_map: Optional[dict[str, list[Bar]]],
+        md: Optional[Any],
+    ) -> list[Bar]:
+        sym = symbol.upper()
+        if norm_bars_map is not None and sym in norm_bars_map:
+            return list(norm_bars_map[sym] or [])
+        if md is not None and hasattr(md, "get_bars"):
+            try:
+                res = md.get_bars(sym, limit=limit, timeframe=timeframe)
+                return list(res or [])
+            except TypeError:
+                try:
+                    res = md.get_bars(sym, limit)
+                    return list(res or [])
+                except TypeError:
+                    res = md.get_bars(sym)
+                    return list(res or [])
+        if self.db is not None and hasattr(self.db, "list_market_bars"):
+            try:
+                return list(self.db.list_market_bars(sym, timeframe=timeframe, limit=limit) or [])
+            except TypeError:
+                return list(self.db.list_market_bars(sym, timeframe, limit=limit) or [])
+        return []
+
+    def _resolve_target_symbols(
+        self,
+        symbols: Optional[Sequence[str]],
+        norm_bars_map: Optional[dict[str, list[Bar]]],
+        md: Optional[Any],
+        watchlist_category: Optional[str],
+        watchlist_id: Optional[str],
+    ) -> list[str]:
+        if symbols is not None:
+            return _dedupe_upper(symbols)
+        if norm_bars_map is not None:
+            return _dedupe_upper(list(norm_bars_map.keys()))
+
+        wl_syms: list[str] = []
+        if self.db is not None:
+            if watchlist_id and hasattr(self.db, "get_watchlist"):
+                try:
+                    wl = self.db.get_watchlist(watchlist_id)
+                    if isinstance(wl, dict):
+                        wl_syms.extend(wl.get("symbols") or [])
+                except Exception:
+                    pass
+            elif hasattr(self.db, "list_watchlists"):
+                try:
+                    wls = (
+                        self.db.list_watchlists(category=watchlist_category)
+                        if watchlist_category is not None
+                        else self.db.list_watchlists()
+                    )
+                    for wl in wls or []:
+                        if isinstance(wl, dict):
+                            wl_syms.extend(wl.get("symbols") or [])
+                except Exception:
+                    pass
+        if wl_syms:
+            return _dedupe_upper(wl_syms)
+
+        if md is not None and hasattr(md, "symbols"):
+            try:
+                return _dedupe_upper(md.symbols() or [])
+            except Exception:
+                pass
+
+        if self.db is not None and hasattr(self.db, "list_datasets"):
+            try:
+                ds_syms = [
+                    str(row.get("symbol", ""))
+                    for row in (self.db.list_datasets() or [])
+                    if isinstance(row, dict)
+                ]
+                deduped = _dedupe_upper(ds_syms)
+                if deduped:
+                    return deduped
+            except Exception:
+                pass
+
+        return []
+
+    def run_batch_benchmark(
+        self,
+        symbols: Optional[Sequence[str]] = None,
+        strategy_ids: Optional[Sequence[str]] = None,
+        bars_by_symbol: Optional[dict[str, list[Bar]]] = None,
+        market_data: Optional[Any] = None,
+        timeframe: Optional[str] = None,
+        n_folds: int = 3,
+        train_ratio: float = 0.7,
+        embargo_bars: int = 2,
+        initial_capital: Optional[float] = None,
+        bars_limit: int = 340,
+        min_bars: int = _DEFAULT_BENCHMARK_MIN_BARS,
+        auto_prune: bool = False,
+        auto_promote: bool = False,
+        include_disabled: bool = True,
+        watchlist_category: Optional[str] = None,
+        watchlist_id: Optional[str] = None,
+        context_by_symbol: Optional[dict[str, dict[str, Any]]] = None,
+        persist: bool = True,
+    ) -> dict[str, Any]:
+        """Run Walk-Forward OOS benchmark across compatible watchlist symbols and strategies.
+
+        Each (strategy_id, symbol) evaluation is isolated so individual failures or
+        insufficient bar histories never abort the batch. Returns an aggregated
+        leaderboard, per-pair results, failure diagnostics, optional auto-prune
+        outcomes (respecting a strict >= 2 enabled strategy safety floor), and
+        persists the report to engine_state['last_wf_benchmark'] when DB is present.
+        """
+        t_start = time.perf_counter()
+        timestamp = datetime.now(timezone.utc).isoformat()
+        benchmark_id = f"wfb-{uuid.uuid4().hex[:10]}"
+
+        md = market_data if market_data is not None else self.market_data
+        raw_tf = (
+            timeframe
+            or (getattr(md, "bar_timeframe", None) if md is not None else None)
+            or (getattr(self.settings, "bar_timeframe", None) if self.settings is not None else None)
+            or "1h"
+        )
+        tf = str(raw_tf).strip().lower() or "1h"
+
+        if initial_capital is not None:
+            cap = max(1.0, float(initial_capital))
+        elif self.settings is not None:
+            cap = max(1.0, float(self.settings.initial_capital))
+        else:
+            cap = 100_000.0
+
+        req_min_bars = max(1, int(min_bars))
+        norm_bars_map: Optional[dict[str, list[Bar]]] = (
+            {str(k).strip().upper(): list(v or []) for k, v in bars_by_symbol.items() if str(k).strip()}
+            if bars_by_symbol is not None
+            else None
+        )
+        norm_ctx_map: dict[str, dict[str, Any]] = (
+            {str(k).strip().upper(): dict(v) for k, v in context_by_symbol.items() if str(k).strip() and isinstance(v, dict)}
+            if context_by_symbol
+            else {}
+        )
+
+        symbols_requested = self._resolve_target_symbols(
+            symbols=symbols,
+            norm_bars_map=norm_bars_map,
+            md=md,
+            watchlist_category=watchlist_category,
+            watchlist_id=watchlist_id,
+        )
+        target_strategies = (
+            _dedupe_str(strategy_ids)
+            if strategy_ids is not None
+            else self._registered_strategy_ids(include_disabled=include_disabled)
+        )
+
+        db_instruments = self._load_db_instruments()
+
+        loaded_bars: dict[str, list[Bar]] = {}
+        asset_classes: dict[str, AssetClass] = {}
+        symbols_tested: list[str] = []
+        skipped_symbols: list[dict[str, Any]] = []
+
+        for sym in symbols_requested:
+            try:
+                sym_bars = self._load_symbol_bars(
+                    symbol=sym,
+                    timeframe=tf,
+                    limit=max(req_min_bars, int(bars_limit)),
+                    norm_bars_map=norm_bars_map,
+                    md=md,
+                )
+            except Exception as exc:
+                skipped_symbols.append(
+                    {
+                        "symbol": sym,
+                        "bar_count": 0,
+                        "required_bars": req_min_bars,
+                        "reason": f"Failed loading bars: {exc}",
+                    }
+                )
+                continue
+
+            if len(sym_bars) < req_min_bars:
+                skipped_symbols.append(
+                    {
+                        "symbol": sym,
+                        "bar_count": len(sym_bars),
+                        "required_bars": req_min_bars,
+                        "reason": f"Insufficient history ({len(sym_bars)} < {req_min_bars} bars)",
+                    }
+                )
+                continue
+
+            loaded_bars[sym] = sym_bars
+            asset_classes[sym] = self._resolve_asset_class(sym, md, db_instruments)
+            symbols_tested.append(sym)
+
+        bench_cache: dict[str, list[Bar]] = {}
+        pair_results: list[dict[str, Any]] = []
+        failures: list[dict[str, Any]] = []
+        pairs_attempted = 0
+        pairs_incompatible = 0
+
+        strategy_meta: dict[str, dict[str, Any]] = {}
+        by_strategy_ok: dict[str, list[dict[str, Any]]] = {sid: [] for sid in target_strategies}
+        by_strategy_fail: dict[str, list[dict[str, Any]]] = {sid: [] for sid in target_strategies}
+
+        for sid in target_strategies:
+            try:
+                strat = self.registry.get(sid)
+            except Exception as exc:
+                err_rec = {
+                    "strategy_id": sid,
+                    "symbol": "*",
+                    "asset_class": "unknown",
+                    "error": str(exc),
+                    "error_type": type(exc).__name__,
+                }
+                failures.append(err_rec)
+                by_strategy_fail[sid].append(err_rec)
+                strategy_meta[sid] = {
+                    "strategy_name": sid,
+                    "category": "Unknown",
+                    "enabled": False,
+                }
+                continue
+
+            strategy_meta[sid] = {
+                "strategy_name": str(getattr(strat, "name", sid)),
+                "category": str(getattr(strat, "category", "Quantitative")),
+                "enabled": bool(getattr(strat, "enabled", True)),
+            }
+            supported_raw = getattr(strat, "supported_assets", None) or []
+            supported_ac = {
+                str(getattr(ac, "value", ac)).strip().lower()
+                for ac in supported_raw
+            }
+
+            for sym in symbols_tested:
+                ac = asset_classes[sym]
+                if supported_ac and ac.value.lower() not in supported_ac:
+                    pairs_incompatible += 1
+                    continue
+
+                pairs_attempted += 1
+                bars = loaded_bars[sym]
+
+                pair_ctx: Optional[dict[str, Any]] = dict(norm_ctx_map[sym]) if sym in norm_ctx_map else None
+                if pair_ctx is None:
+                    bench_sym = self._resolve_pair_benchmark(sym, md, db_instruments)
+                    if bench_sym:
+                        if bench_sym not in bench_cache:
+                            if bench_sym in loaded_bars:
+                                bench_cache[bench_sym] = loaded_bars[bench_sym]
+                            else:
+                                try:
+                                    bench_cache[bench_sym] = self._load_symbol_bars(
+                                        symbol=bench_sym,
+                                        timeframe=tf,
+                                        limit=max(len(bars), int(bars_limit)),
+                                        norm_bars_map=norm_bars_map,
+                                        md=md,
+                                    )
+                                except Exception:
+                                    bench_cache[bench_sym] = []
+                        b_bars = bench_cache[bench_sym]
+                        if len(b_bars) >= 55:
+                            pair_ctx = {
+                                "benchmark_symbol": bench_sym,
+                                "benchmark_bars": b_bars[-len(bars) :] if len(b_bars) >= len(bars) else b_bars,
+                            }
+
+                try:
+                    wf_res = self.run_walk_forward(
+                        strategy_id=sid,
+                        symbol=sym,
+                        bars=bars,
+                        n_folds=n_folds,
+                        train_ratio=train_ratio,
+                        embargo_bars=embargo_bars,
+                        auto_promote=auto_promote,
+                        initial_capital=cap,
+                        context=pair_ctx,
+                    )
+                    pair_entry = {
+                        "run_id": str(_wf_field(wf_res, "run_id", "")),
+                        "strategy_id": sid,
+                        "symbol": sym,
+                        "asset_class": ac.value,
+                        "bar_count": len(bars),
+                        "n_folds": int(_wf_field(wf_res, "n_folds", n_folds)),
+                        "oos_sharpe": _clean_float(_wf_field(wf_res, "oos_sharpe", 0.0), 4),
+                        "oos_sortino": _clean_float(_wf_field(wf_res, "oos_sortino", 0.0), 4),
+                        "oos_return_pct": _clean_float(_wf_field(wf_res, "oos_return_pct", 0.0), 4),
+                        "oos_max_drawdown_pct": _clean_float(_wf_field(wf_res, "oos_max_drawdown_pct", 0.0), 4),
+                        "oos_win_rate": _clean_float(_wf_field(wf_res, "oos_win_rate", 0.0), 4),
+                        "oos_profit_factor": _clean_float(_wf_field(wf_res, "oos_profit_factor", 1.0), 4, 1.0),
+                        "oos_trade_count": int(_wf_field(wf_res, "oos_trade_count", 0) or 0),
+                        "wfe": _clean_float(_wf_field(wf_res, "wfe", 0.0), 4),
+                        "profitable_folds": int(_wf_field(wf_res, "profitable_folds", 0) or 0),
+                        "passes_gate": bool(_wf_field(wf_res, "passes_gate", False)),
+                        "gate_reasons": list(_wf_field(wf_res, "gate_reasons", []) or []),
+                        "promoted": bool(_wf_field(wf_res, "promoted", False)),
+                        "recommended_params": dict(_wf_field(wf_res, "recommended_params", {}) or {}),
+                        "status": "ok",
+                    }
+                    pair_results.append(pair_entry)
+                    by_strategy_ok[sid].append(pair_entry)
+                except Exception as exc:
+                    err_rec = {
+                        "strategy_id": sid,
+                        "symbol": sym,
+                        "asset_class": ac.value,
+                        "error": str(exc),
+                        "error_type": type(exc).__name__,
+                    }
+                    failures.append(err_rec)
+                    by_strategy_fail[sid].append(err_rec)
+
+        leaderboard: list[dict[str, Any]] = []
+        for sid in target_strategies:
+            ok_rows = by_strategy_ok[sid]
+            fail_rows = by_strategy_fail[sid]
+            meta = strategy_meta.get(
+                sid,
+                {"strategy_name": sid, "category": "Quantitative", "enabled": False},
+            )
+            tested_cnt = len(ok_rows)
+            fail_cnt = len(fail_rows)
+            pass_cnt = sum(1 for r in ok_rows if r["passes_gate"])
+            pass_rate = round(pass_cnt / tested_cnt, 4) if tested_cnt > 0 else 0.0
+
+            if tested_cnt > 0:
+                sharpes = [float(r["oos_sharpe"]) for r in ok_rows]
+                sortinos = [float(r["oos_sortino"]) for r in ok_rows]
+                rets = [float(r["oos_return_pct"]) for r in ok_rows]
+                wrs = [float(r["oos_win_rate"]) for r in ok_rows]
+                pfs = [float(r["oos_profit_factor"]) for r in ok_rows]
+                dds = [float(r["oos_max_drawdown_pct"]) for r in ok_rows]
+                wfes = [float(r["wfe"]) for r in ok_rows]
+                total_trades = sum(int(r["oos_trade_count"]) for r in ok_rows)
+
+                avg_sharpe = _clean_float(sum(sharpes) / tested_cnt, 4)
+                total_sharpe = _clean_float(sum(sharpes), 4)
+                avg_sortino = _clean_float(sum(sortinos) / tested_cnt, 4)
+                avg_ret = _clean_float(sum(rets) / tested_cnt, 4)
+                total_ret = _clean_float(sum(rets), 4)
+                avg_wr = _clean_float(sum(wrs) / tested_cnt, 4)
+                avg_pf = _clean_float(sum(pfs) / tested_cnt, 4, 1.0)
+                max_dd = _clean_float(max(dds), 4)
+                avg_dd = _clean_float(sum(dds) / tested_cnt, 4)
+                avg_wfe = _clean_float(sum(wfes) / tested_cnt, 4)
+            else:
+                avg_sharpe = 0.0
+                total_sharpe = 0.0
+                avg_sortino = 0.0
+                avg_ret = 0.0
+                total_ret = 0.0
+                avg_wr = 0.0
+                avg_pf = 1.0 if fail_cnt == 0 else 0.0
+                max_dd = 0.0
+                avg_dd = 0.0
+                avg_wfe = 0.0
+                total_trades = 0
+
+            composite_score, verdict, verdict_reason = _score_and_verdict(
+                tested_count=tested_cnt,
+                pass_rate=pass_rate,
+                avg_sharpe=avg_sharpe,
+                avg_return_pct=avg_ret,
+                avg_win_rate=avg_wr,
+                avg_profit_factor=avg_pf,
+                max_drawdown_pct=max_dd,
+                avg_drawdown_pct=avg_dd,
+                total_trades=total_trades,
+            )
+
+            leaderboard.append(
+                {
+                    "rank": 0,
+                    "strategy_id": sid,
+                    "strategy_name": meta["strategy_name"],
+                    "category": meta["category"],
+                    "enabled": bool(meta["enabled"]),
+                    "tested_count": tested_cnt,
+                    "pass_count": pass_cnt,
+                    "fail_count": fail_cnt,
+                    "pass_rate": pass_rate,
+                    "avg_oos_sharpe": avg_sharpe,
+                    "total_oos_sharpe": total_sharpe,
+                    "avg_oos_sortino": avg_sortino,
+                    "avg_oos_return_pct": avg_ret,
+                    "total_oos_return_pct": total_ret,
+                    "avg_oos_win_rate": avg_wr,
+                    "avg_oos_profit_factor": avg_pf,
+                    "max_oos_drawdown_pct": max_dd,
+                    "avg_oos_drawdown_pct": avg_dd,
+                    "avg_wfe": avg_wfe,
+                    "total_oos_trades": total_trades,
+                    "composite_score": composite_score,
+                    "verdict": verdict,
+                    "verdict_reason": verdict_reason,
+                    "pruned": False,
+                    "prune_blocked_by_floor": False,
+                    "symbols": [r["symbol"] for r in ok_rows],
+                    "failed_symbols": [f["symbol"] for f in fail_rows],
+                }
+            )
+
+        leaderboard.sort(
+            key=lambda row: (
+                row["tested_count"] > 0,
+                row["composite_score"],
+                row["pass_rate"],
+                row["avg_oos_sharpe"],
+                row["total_oos_return_pct"],
+                -row["max_oos_drawdown_pct"],
+            ),
+            reverse=True,
+        )
+        for idx, row in enumerate(leaderboard, start=1):
+            row["rank"] = idx
+
+        pruned_strategies: list[str] = []
+        prune_actions: list[dict[str, Any]] = []
+        enabled_set = set(self._enabled_strategy_ids())
+
+        if auto_prune:
+            prune_candidates = sorted(
+                [r for r in leaderboard if r["verdict"] == "prune" and r["strategy_id"] in enabled_set],
+                key=lambda r: (r["composite_score"], r["avg_oos_sharpe"], r["total_oos_return_pct"]),
+            )
+            for row in prune_candidates:
+                sid = row["strategy_id"]
+                if len(enabled_set) <= _BATCH_SAFETY_FLOOR_ENABLED:
+                    row["prune_blocked_by_floor"] = True
+                    continue
+                try:
+                    if hasattr(self.registry, "toggle"):
+                        self.registry.toggle(sid, enabled=False)
+                    else:
+                        strat_obj = self.registry.get(sid)
+                        strat_obj.enabled = False
+                    enabled_set.discard(sid)
+                    row["enabled"] = False
+                    row["pruned"] = True
+                    pruned_strategies.append(sid)
+                    prune_actions.append(
+                        {
+                            "strategy_id": sid,
+                            "action": "disabled",
+                            "composite_score": row["composite_score"],
+                            "verdict": row["verdict"],
+                            "reason": row["verdict_reason"],
+                        }
+                    )
+                except Exception as exc:
+                    failures.append(
+                        {
+                            "strategy_id": sid,
+                            "symbol": "*",
+                            "asset_class": "unknown",
+                            "error": f"Auto-prune toggle failed: {exc}",
+                            "error_type": type(exc).__name__,
+                        }
+                    )
+
+        enabled_after = self._enabled_strategy_ids()
+        duration_seconds = round(time.perf_counter() - t_start, 3)
+
+        can_persist = bool(
+            persist
+            and self.db is not None
+            and (hasattr(self.db, "set_state") or hasattr(self.db, "set_engine_state"))
+        )
+        report: dict[str, Any] = {
+            "benchmark_id": benchmark_id,
+            "timestamp": timestamp,
+            "timeframe": tf,
+            "n_folds": int(n_folds),
+            "train_ratio": float(train_ratio),
+            "embargo_bars": int(embargo_bars),
+            "min_bars": req_min_bars,
+            "initial_capital": round(cap, 2),
+            "auto_prune": bool(auto_prune),
+            "auto_promote": bool(auto_promote),
+            "symbols_requested": symbols_requested,
+            "symbols_tested": symbols_tested,
+            "symbols_tested_count": len(symbols_tested),
+            "symbols_skipped": [item["symbol"] for item in skipped_symbols],
+            "skipped_symbols": skipped_symbols,
+            "strategies_tested": target_strategies,
+            "strategies_tested_count": len(target_strategies),
+            "pairs_attempted": pairs_attempted,
+            "pairs_succeeded": len(pair_results),
+            "pairs_failed": len(failures),
+            "pairs_incompatible": pairs_incompatible,
+            "failures": failures,
+            "leaderboard": leaderboard,
+            "pair_results": pair_results,
+            "pruned_strategies": pruned_strategies,
+            "prune_actions": prune_actions,
+            "safety_floor_min_enabled": _BATCH_SAFETY_FLOOR_ENABLED,
+            "enabled_strategies_after": enabled_after,
+            "enabled_count_after": len(enabled_after),
+            "duration_seconds": duration_seconds,
+            "persisted": can_persist,
+        }
+
+        if can_persist and self.db is not None:
+            try:
+                if hasattr(self.db, "set_state"):
+                    self.db.set_state("last_wf_benchmark", report)
+                else:
+                    self.db.set_engine_state("last_wf_benchmark", report)
+            except Exception as exc:
+                logger.warning("Failed to persist last_wf_benchmark to engine_state: %s", exc)
+                report["persisted"] = False
+
+        return report
+

@@ -2,6 +2,8 @@ import type {
   AIHarnessInfo,
   AIHarnessTestResult,
   AIResponse,
+  AuthLoginResponse,
+  AuthStatus,
   AutonomyConfig,
   AutonomyStatusPayload,
   BacktestConfig,
@@ -10,6 +12,8 @@ import type {
   BacktestResult,
   BacktestRunSummary,
   Bar,
+  BatchBenchmarkReport,
+  BatchBenchmarkRequest,
   BlackoutWindow,
   BrokerAdapterInfo,
   CustomStrategyRules,
@@ -57,8 +61,26 @@ import type {
   WebhookEvent,
 } from "../types/meridian";
 
+export const UNAUTHORIZED_EVENT = "meridian:unauthorized";
+
+let unauthorizedHandler: ((detail?: { path?: string; code?: number }) => void) | null = null;
+
+export function setUnauthorizedHandler(
+  handler: ((detail?: { path?: string; code?: number }) => void) | null
+): void {
+  unauthorizedHandler = handler;
+}
+
+function notifyUnauthorized(detail?: { path?: string; code?: number }): void {
+  if (typeof window !== "undefined") {
+    window.dispatchEvent(new CustomEvent(UNAUTHORIZED_EVENT, { detail }));
+  }
+  unauthorizedHandler?.(detail);
+}
+
 async function req<T>(path: string, init?: RequestInit): Promise<T> {
   const res = await fetch(path, {
+    credentials: init?.credentials ?? "include",
     ...init,
     headers: {
       "Content-Type": "application/json",
@@ -67,6 +89,9 @@ async function req<T>(path: string, init?: RequestInit): Promise<T> {
   });
   const rawText = await res.text();
   if (!res.ok) {
+    if (res.status === 401 && !path.startsWith("/api/auth/login")) {
+      notifyUnauthorized({ path });
+    }
     let msg = `HTTP ${res.status} (${path})`;
     if (rawText) {
       try {
@@ -85,6 +110,26 @@ async function req<T>(path: string, init?: RequestInit): Promise<T> {
   }
   return (rawText ? JSON.parse(rawText) : null) as T;
 }
+
+export const getAuthStatus = (): Promise<AuthStatus> => req<AuthStatus>("/api/auth/status");
+
+export const loginAuth = (password: string): Promise<AuthLoginResponse> =>
+  req<AuthLoginResponse>("/api/auth/login", {
+    method: "POST",
+    body: JSON.stringify({ password }),
+  });
+
+export const logoutAuth = (): Promise<AuthLoginResponse> =>
+  req<AuthLoginResponse>("/api/auth/logout", { method: "POST" });
+
+export const runBatchBenchmark = (payload: BatchBenchmarkRequest): Promise<BatchBenchmarkReport> =>
+  req<BatchBenchmarkReport>("/api/lab/benchmark", {
+    method: "POST",
+    body: JSON.stringify(payload),
+  });
+
+export const getLatestBenchmark = (): Promise<BatchBenchmarkReport> =>
+  req<BatchBenchmarkReport>("/api/lab/benchmark/latest");
 
 export const api = {
   getStatus: () => req<EngineStatus>("/api/status"),
@@ -524,12 +569,21 @@ export const api = {
     notify_scheduled_reviews?: boolean;
     cooldown_sec?: number;
   }) => req<NotificationStatus>("/api/notifications/rules", { method: "PUT", body: JSON.stringify(payload) }),
+
+  // Operator Auth & Batch Walk-Forward Benchmark
+  getAuthStatus,
+  loginAuth,
+  logoutAuth,
+  runBatchBenchmark,
+  getLatestBenchmark,
 };
 
 export function createMeridianSocket(
   onFrame: (frame: SnapshotFrame) => void,
   onStatusChange: (connected: boolean) => void,
-  onProgress?: (msg: BacktestProgressEvent) => void
+  onProgress?: (msg: BacktestProgressEvent) => void,
+  onUnauthorizedClose?: (ev: CloseEvent) => void,
+  onQuotes?: (quotes: Quote[]) => void
 ): () => void {
   let closedByCaller = false;
   let ws: WebSocket | null = null;
@@ -538,6 +592,10 @@ export function createMeridianSocket(
 
   const connect = () => {
     if (closedByCaller) return;
+    if (retryTimer) {
+      clearTimeout(retryTimer);
+      retryTimer = null;
+    }
     const proto = window.location.protocol === "https:" ? "wss" : "ws";
     const url = `${proto}://${window.location.host}/ws`;
     ws = new WebSocket(url);
@@ -554,8 +612,10 @@ export function createMeridianSocket(
     ws.onmessage = (ev) => {
       try {
         const data = JSON.parse(ev.data);
-        if (data && data.type === "snapshot") {
+        if (data && (data.type === "snapshot" || data.type === "connected")) {
           onFrame(data as SnapshotFrame);
+        } else if (data && data.type === "quotes" && Array.isArray(data.quotes) && onQuotes) {
+          onQuotes(data.quotes as Quote[]);
         } else if (data && data.type === "backtest_progress" && onProgress) {
           onProgress(data as BacktestProgressEvent);
         }
@@ -564,11 +624,21 @@ export function createMeridianSocket(
       }
     };
 
-    ws.onclose = () => {
+    ws.onclose = (ev) => {
       onStatusChange(false);
       if (pingTimer) {
         clearInterval(pingTimer);
         pingTimer = null;
+      }
+      if (ev.code === 4401) {
+        closedByCaller = true;
+        if (retryTimer) {
+          clearTimeout(retryTimer);
+          retryTimer = null;
+        }
+        notifyUnauthorized({ path: "/ws", code: 4401 });
+        onUnauthorizedClose?.(ev);
+        return;
       }
       if (!closedByCaller) {
         retryTimer = window.setTimeout(connect, 2500);
@@ -576,7 +646,9 @@ export function createMeridianSocket(
     };
 
     ws.onerror = () => {
-      ws?.close();
+      if (ws && (ws.readyState === WebSocket.OPEN || ws.readyState === WebSocket.CONNECTING)) {
+        ws.close();
+      }
     };
   };
 

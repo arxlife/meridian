@@ -16,6 +16,9 @@ interface TopBarProps {
   onKillSwitch: () => void;
   onRefresh: () => Promise<void>;
   onNotify: (msg: string, isError?: boolean) => void;
+  authEnabled?: boolean;
+  authenticated?: boolean;
+  onLogout?: () => Promise<void> | void;
 }
 
 const fmtCurrency = (v: number | undefined) =>
@@ -36,6 +39,9 @@ export const TopBar: React.FC<TopBarProps> = ({
   onKillSwitch,
   onRefresh,
   onNotify,
+  authEnabled,
+  authenticated,
+  onLogout,
 }) => {
   const [showPaperMenu, setShowPaperMenu] = useState(false);
   const [mobileControlsOpen, setMobileControlsOpen] = useState(false);
@@ -385,6 +391,42 @@ export const TopBar: React.FC<TopBarProps> = ({
             <span className="hide-xs">{status?.kill_switch_active ? "Reset Kill Switch" : "Kill Switch"}</span>
             <span className="show-xs">{status?.kill_switch_active ? "Reset KS" : "Kill"}</span>
           </button>
+
+          {authEnabled && authenticated && (
+            <button
+              id="btn-auth-logout"
+              type="button"
+              className="btn btn-sm btn-lock"
+              disabled={busy}
+              onClick={async () => {
+                if (!onLogout) return;
+                setBusy(true);
+                try {
+                  await onLogout();
+                } finally {
+                  setBusy(false);
+                }
+              }}
+              title="Lock terminal & sign out"
+              aria-label="Lock terminal and sign out"
+            >
+              <svg
+                width="12"
+                height="12"
+                viewBox="0 0 24 24"
+                fill="none"
+                stroke="currentColor"
+                strokeWidth="2"
+                strokeLinecap="round"
+                strokeLinejoin="round"
+                aria-hidden="true"
+              >
+                <rect x="3" y="11" width="18" height="11" rx="2" ry="2" />
+                <path d="M7 11V7a5 5 0 0 1 10 0v4" />
+              </svg>
+              <span className="hide-xs">Lock</span>
+            </button>
+          )}
         </div>
       </div>
 

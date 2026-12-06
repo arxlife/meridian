@@ -1,9 +1,17 @@
-import React, { useCallback, useEffect, useState } from "react";
-import { api, createMeridianSocket } from "./api/client";
+import React, { useCallback, useEffect, useRef, useState } from "react";
+import {
+  UNAUTHORIZED_EVENT,
+  api,
+  createMeridianSocket,
+  getAuthStatus,
+  loginAuth,
+  logoutAuth,
+} from "./api/client";
 import { AdaptersView } from "./components/AdaptersView";
 import { AIView } from "./components/AIView";
 import { AutonomyView } from "./components/AutonomyView";
 import { DesksView } from "./components/DesksView";
+import { LoginOverlay } from "./components/LoginOverlay";
 import { NewsView } from "./components/NewsView";
 import { OptionsView } from "./components/OptionsView";
 import { SettingsView } from "./components/SettingsView";
@@ -15,6 +23,7 @@ import { TerminalView } from "./components/TerminalView";
 import { TopBar } from "./components/TopBar";
 import type {
   AccountSnapshot,
+  AuthStatus,
   BacktestProgressEvent,
   Bar,
   BrokerAdapterInfo,
@@ -24,12 +33,19 @@ import type {
   Order,
   Position,
   Quote,
+  SnapshotFrame,
   StrategySignal,
   Timeframe,
   WatchlistInfo,
 } from "./types/meridian";
+import { patchBarsWithQuote } from "./utils/barStream";
 
 export const App: React.FC = () => {
+  const [authStatus, setAuthStatus] = useState<AuthStatus | null>(null);
+  const [authChecked, setAuthChecked] = useState(false);
+  const [authError, setAuthError] = useState<string | null>(null);
+  const [authLoading, setAuthLoading] = useState(false);
+
   const [activeTab, setActiveTab] = useState<NavTab>("terminal");
   const [mobileNavOpen, setMobileNavOpen] = useState(false);
   const [wsConnected, setWsConnected] = useState(false);
@@ -50,6 +66,27 @@ export const App: React.FC = () => {
   const [focusedTradeId, setFocusedTradeId] = useState<string | null>(null);
   const [notice, setNotice] = useState<{ text: string; isError: boolean } | null>(null);
 
+  const selectedSymbolRef = useRef(selectedSymbol);
+  const timeframeRef = useRef(timeframe);
+  const barsContextRef = useRef<{ symbol: string; timeframe: Timeframe } | null>(null);
+  const barsReqIdRef = useRef(0);
+  const wasAuthenticatedRef = useRef(false);
+
+  useEffect(() => {
+    selectedSymbolRef.current = selectedSymbol;
+  }, [selectedSymbol]);
+
+  useEffect(() => {
+    timeframeRef.current = timeframe;
+  }, [timeframe]);
+
+  useEffect(() => {
+    wasAuthenticatedRef.current = Boolean(authStatus?.authenticated);
+  }, [authStatus?.authenticated]);
+
+  const authLocked = Boolean(authStatus?.enabled && !authStatus?.authenticated);
+  const canAccessTerminal = authChecked && !authLocked;
+
   const activeTabLabel = NAV_ITEMS.find((i) => i.id === activeTab)?.shortLabel ?? "Terminal";
 
   const notify = useCallback((text: string, isError = false) => {
@@ -68,6 +105,99 @@ export const App: React.FC = () => {
   }, []);
 
   useEffect(() => {
+    let active = true;
+    void (async () => {
+      try {
+        const st = await getAuthStatus();
+        if (!active) return;
+        setAuthStatus(st);
+        setAuthError(null);
+      } catch {
+        if (!active) return;
+        setAuthStatus({
+          enabled: false,
+          password_configured: false,
+          token_configured: false,
+          authenticated: true,
+        });
+      } finally {
+        if (active) setAuthChecked(true);
+      }
+    })();
+    return () => {
+      active = false;
+    };
+  }, []);
+
+  useEffect(() => {
+    const onUnauthorized = (ev: Event) => {
+      const detail = (ev as CustomEvent<{ path?: string; code?: number }>).detail;
+      setWsConnected(false);
+      if (wasAuthenticatedRef.current) {
+        setAuthError(
+          detail?.code === 4401
+            ? "WebSocket session requires authentication. Unlock to resume live stream."
+            : "Session expired or unauthorized. Please unlock the terminal."
+        );
+      }
+      setAuthStatus((prev) => ({
+        enabled: true,
+        password_configured: prev?.password_configured ?? true,
+        token_configured: prev?.token_configured ?? false,
+        authenticated: false,
+      }));
+      setAuthChecked(true);
+    };
+    window.addEventListener(UNAUTHORIZED_EVENT, onUnauthorized);
+    return () => window.removeEventListener(UNAUTHORIZED_EVENT, onUnauthorized);
+  }, []);
+
+  const handleLogin = useCallback(async (password: string) => {
+    setAuthLoading(true);
+    setAuthError(null);
+    try {
+      const loginRes = await loginAuth(password);
+      try {
+        const nextStatus = await getAuthStatus();
+        setAuthStatus(nextStatus);
+        if (!nextStatus.authenticated && nextStatus.enabled) {
+          setAuthError("Session cookie was not accepted. Verify browser cookie settings.");
+        }
+      } catch {
+        setAuthStatus((prev) => ({
+          enabled: loginRes.enabled,
+          password_configured: prev?.password_configured ?? true,
+          token_configured: prev?.token_configured ?? false,
+          authenticated: loginRes.authenticated,
+        }));
+      }
+      setAuthChecked(true);
+    } catch (err) {
+      setAuthError(err instanceof Error ? err.message : "Authentication failed");
+    } finally {
+      setAuthLoading(false);
+    }
+  }, []);
+
+  const handleLogout = useCallback(async () => {
+    try {
+      await logoutAuth();
+    } catch {
+      // ignore network errors on logout and lock local UI state
+    } finally {
+      setWsConnected(false);
+      setAuthError(null);
+      setMobileNavOpen(false);
+      setAuthStatus((prev) => ({
+        enabled: prev?.enabled ?? true,
+        password_configured: prev?.password_configured ?? true,
+        token_configured: prev?.token_configured ?? false,
+        authenticated: false,
+      }));
+    }
+  }, []);
+
+  useEffect(() => {
     if (!mobileNavOpen) return;
     const prevOverflow = document.body.style.overflow;
     document.body.style.overflow = "hidden";
@@ -81,7 +211,38 @@ export const App: React.FC = () => {
     };
   }, [mobileNavOpen]);
 
+  const applyQuotePatch = useCallback((incomingQuotes: Quote[] | undefined) => {
+    if (!Array.isArray(incomingQuotes) || incomingQuotes.length === 0) return;
+    const sym = selectedSymbolRef.current;
+    const tf = timeframeRef.current;
+    const ctx = barsContextRef.current;
+    if (!ctx || ctx.symbol.toUpperCase() !== sym.toUpperCase() || ctx.timeframe !== tf) {
+      return;
+    }
+    const matchingQuote = incomingQuotes.find((q) => q.symbol.toUpperCase() === sym.toUpperCase());
+    if (!matchingQuote) return;
+    setBars((prevBars) => patchBarsWithQuote(prevBars, matchingQuote, tf));
+  }, []);
+
+  const applySnapshotFrame = useCallback(
+    (frame: SnapshotFrame) => {
+      setStatus(frame.status);
+      setAccount(frame.account);
+      setQuotes(frame.quotes);
+      setPositions(frame.positions);
+      setOrders(frame.orders);
+      setFills(frame.fills);
+      setEquityCurve(frame.equity_curve);
+      if (Array.isArray(frame.recent_signals)) {
+        setRecentSignals(frame.recent_signals);
+      }
+      applyQuotePatch(frame.quotes);
+    },
+    [applyQuotePatch]
+  );
+
   const refreshState = useCallback(async () => {
+    if (!canAccessTerminal) return;
     try {
       const [st, port, qs, adps] = await Promise.all([
         api.getStatus(),
@@ -100,11 +261,14 @@ export const App: React.FC = () => {
     } catch (err) {
       notify(err instanceof Error ? err.message : "Failed to load terminal state", true);
     }
-  }, [notify]);
+  }, [canAccessTerminal, notify]);
 
   const refreshBars = useCallback(async (sym: string, tf: Timeframe = "1h") => {
+    const reqId = ++barsReqIdRef.current;
     try {
       const data = await api.getBars(sym, 240, tf);
+      if (reqId !== barsReqIdRef.current) return;
+      barsContextRef.current = { symbol: sym, timeframe: tf };
       setBars(data);
     } catch {
       // ignore missing symbol while switching
@@ -112,42 +276,56 @@ export const App: React.FC = () => {
   }, []);
 
   const refreshWatchlists = useCallback(async () => {
+    if (!canAccessTerminal) return;
     try {
       const wls = await api.getWatchlists();
       setWatchlists(wls);
     } catch {
       // ignore initial boot race
     }
-  }, []);
+  }, [canAccessTerminal]);
 
   useEffect(() => {
+    if (!canAccessTerminal) return;
     void refreshState();
     void refreshWatchlists();
-  }, [refreshState, refreshWatchlists]);
+  }, [canAccessTerminal, refreshState, refreshWatchlists]);
 
   useEffect(() => {
+    if (!canAccessTerminal) {
+      barsContextRef.current = null;
+      return;
+    }
+    barsContextRef.current = null;
     void refreshBars(selectedSymbol, timeframe);
-  }, [selectedSymbol, timeframe, status?.tick_count, refreshBars]);
+  }, [canAccessTerminal, selectedSymbol, timeframe, refreshBars]);
 
   useEffect(() => {
+    if (!canAccessTerminal) {
+      setWsConnected(false);
+      return;
+    }
     const disconnect = createMeridianSocket(
-      (frame) => {
-        setStatus(frame.status);
-        setAccount(frame.account);
-        setQuotes(frame.quotes);
-        setPositions(frame.positions);
-        setOrders(frame.orders);
-        setFills(frame.fills);
-        setEquityCurve(frame.equity_curve);
-        if (Array.isArray(frame.recent_signals)) {
-          setRecentSignals(frame.recent_signals);
-        }
-      },
+      applySnapshotFrame,
       (connected) => setWsConnected(connected),
-      (prog) => setBtProgress(prog)
+      (prog) => setBtProgress(prog),
+      () => {
+        setWsConnected(false);
+        setAuthError("WebSocket stream closed (4401): operator authentication required.");
+        setAuthStatus((prev) => ({
+          enabled: true,
+          password_configured: prev?.password_configured ?? true,
+          token_configured: prev?.token_configured ?? false,
+          authenticated: false,
+        }));
+      },
+      (incomingQuotes) => {
+        setQuotes(incomingQuotes);
+        applyQuotePatch(incomingQuotes);
+      }
     );
     return disconnect;
-  }, []);
+  }, [canAccessTerminal, applySnapshotFrame, applyQuotePatch]);
 
   const handleToggleAutonomous = async () => {
     try {
@@ -162,16 +340,7 @@ export const App: React.FC = () => {
   const handleStep = async () => {
     try {
       const frame = await api.stepEngine();
-      setStatus(frame.status);
-      setAccount(frame.account);
-      setQuotes(frame.quotes);
-      setPositions(frame.positions);
-      setOrders(frame.orders);
-      setFills(frame.fills);
-      setEquityCurve(frame.equity_curve);
-      if (Array.isArray(frame.recent_signals)) {
-        setRecentSignals(frame.recent_signals);
-      }
+      applySnapshotFrame(frame);
     } catch (err) {
       notify(err instanceof Error ? err.message : "Step tick failed", true);
     }
@@ -194,6 +363,37 @@ export const App: React.FC = () => {
     }
   };
 
+  if (!authChecked) {
+    return (
+      <div className="login-overlay" aria-busy="true" aria-label="Checking terminal authentication">
+        <div className="login-card login-checking">
+          <div className="brand">
+            <div className="brand-mark" aria-hidden="true">
+              M
+            </div>
+            <h1>Meridian</h1>
+          </div>
+          <p className="muted mono" style={{ margin: "10px 0 0", fontSize: 12 }}>
+            Verifying operator session...
+          </p>
+        </div>
+      </div>
+    );
+  }
+
+  if (authLocked) {
+    return (
+      <LoginOverlay
+        passwordConfigured={Boolean(authStatus?.password_configured ?? true)}
+        tokenConfigured={Boolean(authStatus?.token_configured)}
+        error={authError}
+        loading={authLoading}
+        onSubmit={handleLogin}
+        onClearError={() => setAuthError(null)}
+      />
+    );
+  }
+
   return (
     <div className="app-shell">
       <TopBar
@@ -209,6 +409,9 @@ export const App: React.FC = () => {
         onKillSwitch={handleKillSwitch}
         onRefresh={refreshState}
         onNotify={notify}
+        authEnabled={Boolean(authStatus?.enabled)}
+        authenticated={Boolean(authStatus?.authenticated)}
+        onLogout={handleLogout}
       />
 
       <Sidebar

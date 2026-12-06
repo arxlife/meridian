@@ -44,6 +44,8 @@ KNOWN_VARIABLES: tuple[VariableSpec, ...] = (
     VariableSpec("MERIDIAN_REVIEW_INTERVAL_HOURS", "Strategy Review Cadence (hours)", "core", False, "24", "select", ("6", "24", "72", "168"), "Hours between automated multi-strategy performance scorecards."),
     VariableSpec("MERIDIAN_REVIEW_AUTO_APPLY", "Auto-Pause Underperforming Strategies", "core", False, "0", "boolean", ("0", "1"), "Allow scheduled reviews to automatically pause chronic negative-expectancy strategies."),
     VariableSpec("MERIDIAN_WEBHOOK_SECRET", "TradingView Webhook Secret", "core", True, "", "password", (), "HMAC-SHA256 / passphrase secret protecting /api/webhooks/tradingview."),
+    VariableSpec("MERIDIAN_AUTH_PASSWORD", "Operator Dashboard Password", "core", True, "", "password", (), "Optional Web UI / API login password (leave blank to disable authentication)."),
+    VariableSpec("MERIDIAN_AUTH_TOKEN", "Operator API Bearer Token", "core", True, "", "password", (), "Optional static Bearer token for API, CLI, and WebSocket clients (leave blank to disable)."),
     VariableSpec("MERIDIAN_AI_HARNESS", "Default AI / CLI Harness", "core", False, "openrouter", "select", ("openrouter", "vercel_ai_gateway", "lm_studio", "claude", "codex", "agy", "hermes"), "Primary AI model or CLI harness."),
     VariableSpec("MERIDIAN_SHADOW_TRACKING", "Shadow Trade Tracking", "core", False, "1", "boolean", ("0", "1"), "Track blocked or skipped signals in a virtual shadow ledger to evaluate missed-edge quality."),
     VariableSpec("MERIDIAN_WS_STREAMING", "WebSocket Real-Time Streaming", "core", False, "1", "boolean", ("0", "1"), "Enable real-time WebSocket quote streaming when supported instead of polling only."),

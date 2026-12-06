@@ -41,6 +41,7 @@ export interface SettingsGroupMeta {
 
 export const ENV_GROUPS: SettingsGroupMeta[] = [
   { id: "engine", title: "Engine & Market Feed", subtitle: "Execution broker, candle interval, and quote timing" },
+  { id: "security", title: "Security & Core Auth", subtitle: "Optional operator login password, API bearer token, and session lock" },
   { id: "autonomy", title: "Autonomy & Strategy Reviews", subtitle: "Startup recovery, automated loop, and rolling strategy scorecards" },
   { id: "stops", title: "Position Sizing & Dynamic Stops", subtitle: "ATR stop/target multipliers, TP1 profit locks, and Kelly sizing" },
   { id: "guardrails", title: "Risk Guardrails & Compliance", subtitle: "Drawdown kill-switch, portfolio heat, and cash settlement" },
@@ -71,6 +72,22 @@ export const CREDENTIAL_GROUPS: SettingsGroupMeta[] = [
 ];
 
 export const SETTING_UI_MAP: Record<string, SettingUiMeta> = {
+  // --- Security & Core Auth ---
+  MERIDIAN_AUTH_PASSWORD: {
+    label: "Operator Password",
+    workspace: "environment",
+    group: "security",
+    control: "secret",
+    placeholder: "Blank disables UI password lock",
+  },
+  MERIDIAN_AUTH_TOKEN: {
+    label: "Operator Bearer Token",
+    workspace: "environment",
+    group: "security",
+    control: "secret",
+    placeholder: "Blank disables static API token",
+  },
+
   // --- Engine & Data Feed ---
   MERIDIAN_DEFAULT_BROKER: {
     label: "Default Broker",

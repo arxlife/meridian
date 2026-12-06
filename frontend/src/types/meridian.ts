@@ -358,6 +358,7 @@ export interface AIResponse {
 
 export interface SnapshotFrame {
   type: string;
+  event?: string;
   status: EngineStatus;
   account: AccountSnapshot;
   quotes: Quote[];
@@ -1147,4 +1148,141 @@ export interface IntelligenceSnapshot {
   }>;
   shadow_recovery: ShadowRecoveryItem[];
   active_blackouts: BlackoutWindow[];
+}
+
+export interface AuthStatus {
+  enabled: boolean;
+  password_configured: boolean;
+  token_configured: boolean;
+  authenticated: boolean;
+}
+
+export interface AuthLoginResponse {
+  authenticated: boolean;
+  enabled: boolean;
+}
+
+export interface BatchBenchmarkRequest {
+  symbols?: string[] | null;
+  strategy_ids?: string[] | null;
+  timeframe?: Timeframe | string;
+  bars_limit?: number;
+  n_folds?: number;
+  auto_prune?: boolean;
+  auto_promote?: boolean;
+  watchlist_category?: string | null;
+  watchlist_id?: string | null;
+}
+
+export type BenchmarkVerdict = "keep" | "watch" | "prune" | string;
+
+export interface BenchmarkLeaderboardRow {
+  rank: number;
+  strategy_id: string;
+  strategy_name: string;
+  category: string;
+  enabled: boolean;
+  tested_count: number;
+  pass_count: number;
+  fail_count: number;
+  pass_rate: number;
+  avg_oos_sharpe: number;
+  total_oos_sharpe: number;
+  avg_oos_sortino: number;
+  avg_oos_return_pct: number;
+  total_oos_return_pct: number;
+  avg_oos_win_rate: number;
+  avg_oos_profit_factor: number;
+  max_oos_drawdown_pct: number;
+  avg_oos_drawdown_pct: number;
+  avg_wfe: number;
+  total_oos_trades: number;
+  composite_score: number;
+  verdict: BenchmarkVerdict;
+  verdict_reason: string;
+  pruned: boolean;
+  prune_blocked_by_floor: boolean;
+  symbols: string[];
+  failed_symbols: string[];
+}
+
+export interface BenchmarkPairResult {
+  run_id: string;
+  strategy_id: string;
+  symbol: string;
+  asset_class: string;
+  bar_count: number;
+  n_folds: number;
+  oos_sharpe: number;
+  oos_sortino: number;
+  oos_return_pct: number;
+  oos_max_drawdown_pct: number;
+  oos_win_rate: number;
+  oos_profit_factor: number;
+  oos_trade_count: number;
+  wfe: number;
+  profitable_folds: number;
+  passes_gate: boolean;
+  gate_reasons: string[];
+  promoted: boolean;
+  recommended_params: Record<string, unknown>;
+  status: string;
+}
+
+export interface SkippedSymbolInfo {
+  symbol: string;
+  bar_count: number;
+  required_bars: number;
+  reason: string;
+}
+
+export interface BenchmarkFailureInfo {
+  strategy_id: string;
+  symbol: string;
+  asset_class: string;
+  error: string;
+  error_type: string;
+}
+
+export interface BenchmarkPruneAction {
+  strategy_id: string;
+  action: string;
+  composite_score: number;
+  verdict: BenchmarkVerdict;
+  reason: string;
+}
+
+export interface BatchBenchmarkReport {
+  available?: boolean;
+  benchmark_id?: string;
+  timestamp?: string;
+  timeframe?: string;
+  n_folds?: number;
+  train_ratio?: number;
+  embargo_bars?: number;
+  min_bars?: number;
+  initial_capital?: number;
+  auto_prune?: boolean;
+  auto_promote?: boolean;
+  symbols_requested?: string[];
+  symbols_tested: string[];
+  symbols_tested_count?: number;
+  symbols_skipped: string[];
+  skipped_symbols: SkippedSymbolInfo[];
+  strategies_tested?: string[];
+  strategies_tested_count?: number;
+  pairs_attempted?: number;
+  pairs_succeeded?: number;
+  pairs_failed?: number;
+  pairs_incompatible?: number;
+  failures: BenchmarkFailureInfo[];
+  leaderboard: BenchmarkLeaderboardRow[];
+  pair_results: BenchmarkPairResult[];
+  pruned_strategies: string[];
+  prune_actions?: BenchmarkPruneAction[];
+  safety_floor_min_enabled?: number;
+  enabled_strategies_after?: string[];
+  enabled_count_after?: number;
+  duration_seconds?: number;
+  persisted?: boolean;
 }

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 import uuid
 from datetime import datetime, timezone
 from typing import Any, Optional
@@ -74,6 +75,434 @@ def _make_signal(
         reason=reason,
         metadata=metadata or {},
         timestamp=timestamp,
+    )
+
+
+def _bar_ohlc(bar: Any) -> Optional[tuple[float, float, float, float]]:
+    try:
+        if isinstance(bar, dict):
+            o = float(bar["open"])
+            h = float(bar["high"])
+            l = float(bar["low"])
+            c = float(bar["close"])
+        else:
+            o = float(bar.open)
+            h = float(bar.high)
+            l = float(bar.low)
+            c = float(bar.close)
+        if not (math.isfinite(o) and math.isfinite(h) and math.isfinite(l) and math.isfinite(c)):
+            return None
+        if h <= 0.0 or l <= 0.0 or c <= 0.0 or h < l:
+            return None
+        return o, h, l, c
+    except Exception:
+        return None
+
+
+def _infer_htf_trend(
+    highs: np.ndarray,
+    lows: np.ndarray,
+    closes: np.ndarray,
+) -> str:
+    """Infer HTF trend when htf_bars >= 25 and htf_trend is omitted from context."""
+    if len(closes) < 25:
+        return "neutral"
+    ema20 = ema(closes, 20)
+    ema50 = ema(closes, 50)
+    adx_vals = adx_proxy(highs, lows, closes, 14)
+
+    cur_px = float(closes[-1])
+    cur_e20 = float(ema20[-1])
+    cur_e50 = float(ema50[-1])
+    cur_adx = float(adx_vals[-1]) if len(adx_vals) else 0.0
+
+    lookback = min(5, len(ema20) - 1)
+    prev_e20 = float(ema20[-1 - lookback]) if lookback > 0 else cur_e20
+    slope_pct = ((cur_e20 - prev_e20) / max(abs(prev_e20), 1e-9)) * 100.0
+
+    bull_cond = (cur_px > cur_e20 and cur_e20 > cur_e50 and slope_pct > 0.0) or (
+        cur_px > cur_e50 and cur_e20 > cur_e50 and cur_adx >= 20.0 and slope_pct >= -0.02
+    )
+    bear_cond = (cur_px < cur_e20 and cur_e20 < cur_e50 and slope_pct < 0.0) or (
+        cur_px < cur_e50 and cur_e20 < cur_e50 and cur_adx >= 20.0 and slope_pct <= 0.02
+    )
+    meaningful_move = (cur_adx >= 15.0) or (abs(slope_pct) >= 0.03)
+    if bull_cond and not bear_cond and meaningful_move:
+        return "bullish"
+    if bear_cond and not bull_cond and meaningful_move:
+        return "bearish"
+    return "neutral"
+
+
+def _extract_mtf_context(
+    context: Optional[dict[str, Any]],
+    price: float,
+    side: SignalAction | str,
+) -> dict[str, Any]:
+    """Safely extract higher-timeframe swings, supply/demand zones, HTF trend, macro regime, and RS rank."""
+    side_norm = str(getattr(side, "value", side) or "hold").strip().lower()
+    if side_norm == "long":
+        side_norm = "buy"
+    elif side_norm == "short":
+        side_norm = "sell"
+
+    default_out: dict[str, Any] = {
+        "has_context": False,
+        "side": side_norm,
+        "htf_timeframe": "4h",
+        "has_htf_bars": False,
+        "htf_bars_count": 0,
+        "htf_atr": 0.0,
+        "htf_trend": "neutral",
+        "htf_trend_explicit": False,
+        "swing_low": None,
+        "swing_high": None,
+        "swing_lows": [],
+        "swing_highs": [],
+        "nearest_resistance": None,
+        "nearest_support": None,
+        "macro_bias": "neutral",
+        "macro_vol_regime": "normal",
+        "macro_breadth_pct": 50.0,
+        "macro_adx": 0.0,
+        "has_macro": False,
+        "rs_rank": 0.5,
+        "has_rs": False,
+    }
+    if not isinstance(context, dict) or not context or not math.isfinite(price) or price <= 0.0:
+        return default_out
+
+    htf_tf = str(context.get("htf_timeframe") or "4h").strip() or "4h"
+
+    raw_htf = context.get("htf_bars")
+    ohlc_rows: list[tuple[float, float, float, float]] = []
+    if isinstance(raw_htf, (list, tuple)) and len(raw_htf) > 0:
+        for b in raw_htf[-40:]:
+            parsed = _bar_ohlc(b)
+            if parsed is not None:
+                ohlc_rows.append(parsed)
+
+    has_htf_bars = len(ohlc_rows) >= 4
+    htf_atr_val = 0.0
+    swing_lows: list[float] = []
+    swing_highs: list[float] = []
+    supply_zones: list[float] = []
+    demand_zones: list[float] = []
+    inferred_trend = "neutral"
+
+    if has_htf_bars:
+        h_highs = np.array([r[1] for r in ohlc_rows], dtype=float)
+        h_lows = np.array([r[2] for r in ohlc_rows], dtype=float)
+        h_closes = np.array([r[3] for r in ohlc_rows], dtype=float)
+        m = len(ohlc_rows)
+        htf_atr_arr = atr(h_highs, h_lows, h_closes, min(14, max(2, m - 1)))
+        raw_hatr = float(htf_atr_arr[-1]) if len(htf_atr_arr) else 0.0
+        htf_atr_val = max(raw_hatr if math.isfinite(raw_hatr) else 0.0, price * 0.002)
+
+        for i in range(m - 2, 0, -1):
+            lo_i = float(h_lows[i])
+            if lo_i <= h_lows[i - 1] and lo_i <= h_lows[i + 1] and (lo_i < h_lows[i - 1] or lo_i < h_lows[i + 1]):
+                if lo_i < price:
+                    swing_lows.append(lo_i)
+                if lo_i <= price and (i <= m - 3 or float(np.max(h_highs[i + 1 :])) - lo_i >= 0.25 * htf_atr_val):
+                    demand_zones.append(lo_i)
+
+            hi_i = float(h_highs[i])
+            if hi_i >= h_highs[i - 1] and hi_i >= h_highs[i + 1] and (hi_i > h_highs[i - 1] or hi_i > h_highs[i + 1]):
+                if hi_i > price:
+                    swing_highs.append(hi_i)
+                if hi_i >= price and (i <= m - 3 or hi_i - float(np.min(h_lows[i + 1 :])) >= 0.25 * htf_atr_val):
+                    supply_zones.append(hi_i)
+
+        if m >= 6:
+            hi0 = float(h_highs[0])
+            if hi0 >= price and hi0 > h_highs[1] and (hi0 - float(np.min(h_lows[1:-1]))) >= 0.35 * htf_atr_val:
+                if hi0 not in supply_zones:
+                    supply_zones.append(hi0)
+            lo0 = float(h_lows[0])
+            if lo0 <= price and lo0 < h_lows[1] and (float(np.max(h_highs[1:-1])) - lo0) >= 0.35 * htf_atr_val:
+                if lo0 not in demand_zones:
+                    demand_zones.append(lo0)
+
+        if m >= 25:
+            inferred_trend = _infer_htf_trend(h_highs, h_lows, h_closes)
+
+    raw_trend = context.get("htf_trend")
+    if isinstance(raw_trend, str) and raw_trend.strip().lower() in {"bullish", "bearish", "neutral"}:
+        htf_trend = raw_trend.strip().lower()
+        htf_trend_explicit = htf_trend in {"bullish", "bearish"}
+    else:
+        htf_trend = inferred_trend
+        htf_trend_explicit = inferred_trend in {"bullish", "bearish"}
+
+    raw_macro = context.get("macro_regime")
+    macro_bias = "neutral"
+    macro_vol_regime = "normal"
+    macro_breadth = 50.0
+    macro_adx = 0.0
+    has_macro = False
+    if isinstance(raw_macro, dict) and raw_macro:
+        b_raw = str(raw_macro.get("bias") or "neutral").strip().lower()
+        if b_raw in {"bullish", "bearish", "neutral"}:
+            macro_bias = b_raw
+        v_raw = str(raw_macro.get("vol_regime") or "normal").strip().lower()
+        if v_raw in {"normal", "high_vol", "low_vol"}:
+            macro_vol_regime = v_raw
+        try:
+            br = float(raw_macro.get("breadth_pct", 50.0))
+            if math.isfinite(br):
+                macro_breadth = br
+        except (TypeError, ValueError):
+            pass
+        try:
+            ad = float(raw_macro.get("anchor_adx", 0.0))
+            if math.isfinite(ad):
+                macro_adx = ad
+        except (TypeError, ValueError):
+            pass
+        has_macro = (macro_bias in {"bullish", "bearish"}) or (macro_vol_regime == "high_vol")
+    elif isinstance(raw_macro, str) and raw_macro.strip().lower() in {"bullish", "bearish", "neutral"}:
+        macro_bias = raw_macro.strip().lower()
+        has_macro = macro_bias in {"bullish", "bearish"}
+
+    raw_rs = context.get("rs_rank")
+    if isinstance(raw_rs, dict):
+        raw_rs = raw_rs.get("rs_rank")
+    rs_rank = 0.5
+    has_rs = False
+    if raw_rs is not None:
+        try:
+            parsed_rs = float(raw_rs)
+            if math.isfinite(parsed_rs):
+                rs_rank = min(1.0, max(0.0, parsed_rs))
+                has_rs = (rs_rank >= 0.70) or (rs_rank <= 0.30)
+        except (TypeError, ValueError):
+            pass
+
+    swing_low = swing_lows[0] if swing_lows else None
+    swing_high = swing_highs[0] if swing_highs else None
+    nearest_resistance = min(supply_zones) if supply_zones else None
+    nearest_support = max(demand_zones) if demand_zones else None
+
+    has_context = bool(has_htf_bars or htf_trend_explicit or has_macro or has_rs)
+
+    return {
+        "has_context": has_context,
+        "side": side_norm,
+        "htf_timeframe": htf_tf,
+        "has_htf_bars": has_htf_bars,
+        "htf_bars_count": len(ohlc_rows),
+        "htf_atr": round(htf_atr_val, 6) if has_htf_bars else 0.0,
+        "htf_trend": htf_trend,
+        "htf_trend_explicit": htf_trend_explicit,
+        "swing_low": swing_low,
+        "swing_high": swing_high,
+        "swing_lows": swing_lows,
+        "swing_highs": swing_highs,
+        "nearest_resistance": nearest_resistance,
+        "nearest_support": nearest_support,
+        "macro_bias": macro_bias,
+        "macro_vol_regime": macro_vol_regime,
+        "macro_breadth_pct": macro_breadth,
+        "macro_adx": macro_adx,
+        "has_macro": has_macro,
+        "rs_rank": rs_rank,
+        "has_rs": has_rs,
+    }
+
+
+def _apply_mtf_structure(
+    signal: StrategySignal,
+    mtf_ctx: Optional[dict[str, Any]],
+    *,
+    atr_val: Optional[float] = None,
+    is_breakout: bool = False,
+) -> StrategySignal:
+    """Apply MTF swing stop anchoring, breakout vs HTF supply/demand zone attenuation, and macro/RS scoring."""
+    if signal.action == SignalAction.HOLD or not mtf_ctx or not mtf_ctx.get("has_context"):
+        return signal
+
+    price = float(signal.price)
+    if price <= 0.0 or not math.isfinite(price):
+        return signal
+
+    is_long = signal.action == SignalAction.BUY
+    if atr_val is not None and math.isfinite(float(atr_val)) and float(atr_val) > 0.0:
+        safe_atr = max(float(atr_val), price * 0.002)
+    elif signal.stop_loss is not None:
+        safe_atr = max(abs(price - float(signal.stop_loss)) / 2.2, price * 0.002)
+    else:
+        safe_atr = price * 0.01
+
+    base_conf = float(signal.confidence)
+    conf_delta = 0.0
+    notes: list[str] = []
+    extra_meta: dict[str, Any] = {}
+
+    htf_tf = str(mtf_ctx.get("htf_timeframe") or "4h")
+    htf_trend = str(mtf_ctx.get("htf_trend") or "neutral").lower()
+    htf_atr = max(float(mtf_ctx.get("htf_atr") or safe_atr), safe_atr)
+
+    # 1) HTF trend alignment / opposition
+    if mtf_ctx.get("htf_trend_explicit") and htf_trend in {"bullish", "bearish"}:
+        htf_aligned = (is_long and htf_trend == "bullish") or (not is_long and htf_trend == "bearish")
+        if htf_aligned:
+            conf_delta += 0.05
+            notes.append(f"HTF {htf_tf} {htf_trend} aligned")
+        else:
+            conf_delta -= 0.10
+            notes.append(f"opposes HTF {htf_tf} {htf_trend}")
+        extra_meta["htf_trend"] = htf_trend
+        extra_meta["htf_timeframe"] = htf_tf
+
+    # 2) Macro regime tailwind / headwind
+    if mtf_ctx.get("has_macro"):
+        macro_bias = str(mtf_ctx.get("macro_bias") or "neutral").lower()
+        macro_vol = str(mtf_ctx.get("macro_vol_regime") or "normal").lower()
+        macro_breadth = float(mtf_ctx.get("macro_breadth_pct", 50.0) or 50.0)
+        macro_adx = float(mtf_ctx.get("macro_adx", 0.0) or 0.0)
+        if macro_bias in {"bullish", "bearish"}:
+            macro_aligned = (is_long and macro_bias == "bullish") or (not is_long and macro_bias == "bearish")
+            if macro_aligned:
+                conf_delta += 0.04
+                notes.append(f"macro {macro_bias}")
+            else:
+                strong_macro = (
+                    macro_adx >= 20.0
+                    or (macro_bias == "bullish" and macro_breadth >= 65.0)
+                    or (macro_bias == "bearish" and macro_breadth <= 35.0)
+                )
+                conf_delta -= 0.08 if strong_macro else 0.06
+                notes.append(f"hostile macro {macro_bias}")
+            extra_meta["macro_bias"] = macro_bias
+        if macro_vol == "high_vol":
+            conf_delta -= 0.04
+            notes.append("high-vol regime")
+            extra_meta["macro_vol_regime"] = macro_vol
+
+    # 3) Relative-strength leader reward vs laggard attenuation
+    if mtf_ctx.get("has_rs"):
+        rs_rank = float(mtf_ctx.get("rs_rank", 0.5))
+        if is_long:
+            if rs_rank >= 0.70:
+                boost = 0.03 + 0.04 * ((rs_rank - 0.70) / 0.30)
+                conf_delta += boost
+                notes.append(f"RS leader ({rs_rank:.2f})")
+            elif rs_rank <= 0.30:
+                pen = 0.04 + 0.05 * ((0.30 - rs_rank) / 0.30)
+                conf_delta -= pen
+                notes.append(f"RS laggard ({rs_rank:.2f})")
+        else:
+            if rs_rank <= 0.30:
+                boost = 0.03 + 0.04 * ((0.30 - rs_rank) / 0.30)
+                conf_delta += boost
+                notes.append(f"RS weak short ({rs_rank:.2f})")
+            elif rs_rank >= 0.70:
+                pen = 0.04 + 0.05 * ((rs_rank - 0.70) / 0.30)
+                conf_delta -= pen
+                notes.append(f"shorting RS leader ({rs_rank:.2f})")
+        extra_meta["rs_rank"] = round(rs_rank, 4)
+
+    # 4) Breakout vs nearby HTF supply/demand zone attenuation
+    if is_breakout and mtf_ctx.get("has_htf_bars"):
+        zone_reach = min(price * 0.03, max(safe_atr * 1.6, htf_atr * 0.85))
+        if is_long and mtf_ctx.get("nearest_resistance") is not None:
+            res_px = float(mtf_ctx["nearest_resistance"])
+            dist = res_px - price
+            if 0.0 <= dist <= zone_reach:
+                prox = 1.0 - (dist / max(zone_reach, 1e-9))
+                zone_pen = 0.08 + 0.08 * prox
+                conf_delta -= zone_pen
+                notes.append(f"into HTF supply @ {res_px:.2f} (-{zone_pen:.2f})")
+                extra_meta["htf_zone_conflict"] = True
+                extra_meta["nearest_htf_resistance"] = round(res_px, 4)
+                extra_meta["htf_zone_distance_atr"] = round(dist / safe_atr, 2)
+        elif (not is_long) and mtf_ctx.get("nearest_support") is not None:
+            sup_px = float(mtf_ctx["nearest_support"])
+            dist = price - sup_px
+            if 0.0 <= dist <= zone_reach:
+                prox = 1.0 - (dist / max(zone_reach, 1e-9))
+                zone_pen = 0.08 + 0.08 * prox
+                conf_delta -= zone_pen
+                notes.append(f"into HTF demand @ {sup_px:.2f} (-{zone_pen:.2f})")
+                extra_meta["htf_zone_conflict"] = True
+                extra_meta["nearest_htf_support"] = round(sup_px, 4)
+                extra_meta["htf_zone_distance_atr"] = round(dist / safe_atr, 2)
+
+    # 5) HTF swing stop-loss anchoring (only when structurally valid and outside noise)
+    new_sl = signal.stop_loss
+    new_tp = signal.take_profit
+    if signal.stop_loss is not None and mtf_ctx.get("has_htf_bars"):
+        base_sl = float(signal.stop_loss)
+        base_risk = abs(price - base_sl)
+        min_risk = max(safe_atr * 1.45, base_risk * 0.75)
+        max_risk = min(max(base_risk * 1.65, safe_atr * 3.5), safe_atr * 4.5, price * 0.12)
+        pad = min(safe_atr * 0.45, max(safe_atr * 0.20, htf_atr * 0.15))
+
+        if is_long:
+            for sw_low in mtf_ctx.get("swing_lows", []):
+                cand_sl = round(max(0.0001, float(sw_low) - pad), 4)
+                cand_risk = price - cand_sl
+                if min_risk <= cand_risk <= max_risk:
+                    if abs(cand_sl - base_sl) > max(safe_atr * 0.05, price * 0.0002):
+                        new_sl = cand_sl
+                        if new_tp is not None:
+                            min_tp = price + cand_risk * 1.55
+                            if float(new_tp) < min_tp:
+                                new_tp = round(min_tp, 4)
+                        notes.append(f"SL anchored below HTF swing {float(sw_low):.2f}")
+                        extra_meta["mtf_sl_adjusted"] = True
+                        extra_meta["mtf_base_stop_loss"] = round(base_sl, 4)
+                        extra_meta["mtf_swing_anchor"] = round(float(sw_low), 4)
+                        extra_meta["htf_timeframe"] = htf_tf
+                    break
+        else:
+            for sw_high in mtf_ctx.get("swing_highs", []):
+                cand_sl = round(float(sw_high) + pad, 4)
+                cand_risk = cand_sl - price
+                if min_risk <= cand_risk <= max_risk:
+                    if abs(cand_sl - base_sl) > max(safe_atr * 0.05, price * 0.0002):
+                        new_sl = cand_sl
+                        if new_tp is not None:
+                            max_tp = max(0.0001, price - cand_risk * 1.55)
+                            if float(new_tp) > max_tp:
+                                new_tp = round(max_tp, 4)
+                        notes.append(f"SL anchored above HTF swing {float(sw_high):.2f}")
+                        extra_meta["mtf_sl_adjusted"] = True
+                        extra_meta["mtf_base_stop_loss"] = round(base_sl, 4)
+                        extra_meta["mtf_swing_anchor"] = round(float(sw_high), 4)
+                        extra_meta["htf_timeframe"] = htf_tf
+                    break
+
+    if abs(conf_delta) > 1e-9:
+        upper_cap = max(0.96, base_conf)
+        new_conf = round(float(min(upper_cap, max(0.25, base_conf + conf_delta))), 4)
+    else:
+        new_conf = base_conf
+
+    conf_changed = abs(new_conf - base_conf) >= 0.0005
+    sl_changed = new_sl != signal.stop_loss
+    if not conf_changed and not sl_changed and not extra_meta:
+        return signal
+
+    merged_meta = dict(signal.metadata or {})
+    merged_meta.update(extra_meta)
+    merged_meta["mtf_adjusted"] = True
+    merged_meta["mtf_base_confidence"] = round(base_conf, 4)
+    merged_meta["mtf_conf_delta"] = round(new_conf - base_conf, 4)
+    if notes:
+        merged_meta["mtf_diagnostics"] = notes
+
+    new_reason = f"{signal.reason} | MTF: {'; '.join(notes)}" if notes else signal.reason
+
+    return signal.model_copy(
+        update={
+            "confidence": new_conf,
+            "stop_loss": new_sl,
+            "take_profit": new_tp,
+            "reason": new_reason,
+            "metadata": merged_meta,
+        }
     )
 
 
@@ -165,7 +594,7 @@ class MomentumBreakoutStrategy(Strategy):
             conf = min(0.95, 0.60 + min(cur_adx / 100.0, 0.25) + min(max(0.0, vol_ratio - 1.0), 0.5) * 0.15)
             reason = f"Bearish Donchian({d_period}) breakdown < {prev_lower:.2f}, ADX={cur_adx:.1f}, Vol={vol_ratio:.2f}x"
 
-        return _make_signal(
+        sig = _make_signal(
             self.strategy_id,
             symbol,
             action,
@@ -184,6 +613,8 @@ class MomentumBreakoutStrategy(Strategy):
                 "vol_ratio": round(vol_ratio, 2),
             },
         )
+        mtf_ctx = _extract_mtf_context(context, price, action)
+        return _apply_mtf_structure(sig, mtf_ctx, atr_val=cur_atr, is_breakout=True)
 
 
 class MeanReversionZScoreStrategy(Strategy):
@@ -304,7 +735,7 @@ class MeanReversionZScoreStrategy(Strategy):
             tag = "Downtrend RSI(2) rally hook" if bear_pullback else "Range Z-score climax fade"
             reason = f"{tag}: prevZ={prev_z:.2f}, RSI2 {prev_r2:.0f}->{cur_r2:.0f}, ADX={cur_adx:.1f}"
 
-        return _make_signal(
+        sig = _make_signal(
             self.strategy_id,
             symbol,
             action,
@@ -317,6 +748,8 @@ class MeanReversionZScoreStrategy(Strategy):
             ts,
             {"zscore": round(cur_z, 3), "rsi": round(cur_rsi, 2), "rsi2": round(cur_r2, 2), "pct_b": round(cur_pct_b, 3)},
         )
+        mtf_ctx = _extract_mtf_context(context, price, action)
+        return _apply_mtf_structure(sig, mtf_ctx, atr_val=cur_atr, is_breakout=False)
 
 
 class VWAPMicrostructureStrategy(Strategy):
@@ -426,7 +859,7 @@ class VWAPMicrostructureStrategy(Strategy):
             tag = "VWAP Loss" if bear_reclaim else "VWAP Breakdown"
             reason = f"{tag} {dev:.2f} ATR < EMA({int(cfg.get('ema_trend', 50))}) with {vol_ratio:.2f}x vol"
 
-        return _make_signal(
+        sig = _make_signal(
             self.strategy_id,
             symbol,
             action,
@@ -439,6 +872,8 @@ class VWAPMicrostructureStrategy(Strategy):
             ts,
             {"vwap": round(cur_vwap, 4), "vol_ratio": round(vol_ratio, 3), "atr_dev": round(dev, 3)},
         )
+        mtf_ctx = _extract_mtf_context(context, price, action)
+        return _apply_mtf_structure(sig, mtf_ctx, atr_val=cur_atr, is_breakout=False)
 
 
 class DualEMAMACDTrendStrategy(Strategy):
@@ -534,7 +969,7 @@ class DualEMAMACDTrendStrategy(Strategy):
             conf = min(0.95, 0.60 + min(abs(sep_atr), 1.5) * 0.16 + min(cur_adx / 100.0, 0.12))
             reason = f"Bearish EMA({fast_n}<{slow_n}<{macro_n}) turn + MACD hist falling (ADX={cur_adx:.1f})"
 
-        return _make_signal(
+        sig = _make_signal(
             self.strategy_id,
             symbol,
             action,
@@ -547,6 +982,8 @@ class DualEMAMACDTrendStrategy(Strategy):
             ts,
             {"fast_ema": round(fast_now, 4), "slow_ema": round(slow_now, 4), "macd_hist": round(hist_now, 5), "adx": round(cur_adx, 2)},
         )
+        mtf_ctx = _extract_mtf_context(context, price, action)
+        return _apply_mtf_structure(sig, mtf_ctx, atr_val=cur_atr, is_breakout=True)
 
 
 class StatArbPairsStrategy(Strategy):
@@ -651,7 +1088,7 @@ class StatArbPairsStrategy(Strategy):
                 conf = min(0.95, 0.64 + min(abs(spread_z) - z_entry, 1.5) * 0.14 + max(0.0, corr - min_corr) * 0.12)
                 reason = f"Rel-weakness alpha breakdown vs {bench_sym} (corr={corr:.2f}, beta={beta:.2f}, Z={spread_z:+.2f})"
 
-        return _make_signal(
+        sig = _make_signal(
             self.strategy_id,
             symbol,
             action,
@@ -664,6 +1101,8 @@ class StatArbPairsStrategy(Strategy):
             ts,
             {"benchmark": bench_sym, "hedge_beta": round(beta, 4), "corr": round(corr, 3), "spread_z": round(spread_z, 3)},
         )
+        mtf_ctx = _extract_mtf_context(context, price, action)
+        return _apply_mtf_structure(sig, mtf_ctx, atr_val=cur_atr, is_breakout=False)
 
 
 class OptionsVolSurfaceStrategy(Strategy):
@@ -755,7 +1194,7 @@ class OptionsVolSurfaceStrategy(Strategy):
             conf = min(0.92, 0.60 + min(1.0 - vrp_ratio, 0.35) * 0.45)
             reason = f"Vol-spike climax reversal (IV/RV={vrp_ratio:.2f}, prevZ={prev_z:.2f}, Vega={atm_call.vega:.3f})"
 
-        return _make_signal(
+        sig = _make_signal(
             self.strategy_id,
             symbol,
             action,
@@ -777,6 +1216,8 @@ class OptionsVolSurfaceStrategy(Strategy):
                 "atm_theta": round(atm_call.theta, 4),
             },
         )
+        mtf_ctx = _extract_mtf_context(context, price, action)
+        return _apply_mtf_structure(sig, mtf_ctx, atr_val=cur_atr, is_breakout=False)
 
 
 class SuperTrendATRTrendStrategy(Strategy):
@@ -869,7 +1310,7 @@ class SuperTrendATRTrendStrategy(Strategy):
                 else f"SuperTrend downtrend EMA(21) breakdown below {cur_st:.2f} (ADX {cur_adx:.1f})"
             )
 
-        return _make_signal(
+        sig = _make_signal(
             self.strategy_id,
             symbol,
             action,
@@ -887,6 +1328,8 @@ class SuperTrendATRTrendStrategy(Strategy):
                 "ema_macro": round(cur_e50, 4),
             },
         )
+        mtf_ctx = _extract_mtf_context(context, price, action)
+        return _apply_mtf_structure(sig, mtf_ctx, atr_val=cur_atr, is_breakout=True)
 
 
 class KeltnerSqueezeBreakoutStrategy(Strategy):
@@ -959,7 +1402,7 @@ class KeltnerSqueezeBreakoutStrategy(Strategy):
             conf = min(0.92, 0.66 + (0.10 if squeezed_recently else 0.0) + max(0.0, -cur_cmf * 0.25) + min(0.10, max(0.0, vol_ratio - 1.0) * 0.12))
             reason = f"Keltner squeeze downside release < {kc_lo[-1]:.2f} (CMF {cur_cmf:+.2f}, vol {vol_ratio:.2f}x)"
 
-        return _make_signal(
+        sig = _make_signal(
             self.strategy_id,
             symbol,
             action,
@@ -978,6 +1421,8 @@ class KeltnerSqueezeBreakoutStrategy(Strategy):
                 "vol_ratio": round(vol_ratio, 3),
             },
         )
+        mtf_ctx = _extract_mtf_context(context, price, action)
+        return _apply_mtf_structure(sig, mtf_ctx, atr_val=cur_atr, is_breakout=True)
 
 
 class RSI2TrendPullbackStrategy(Strategy):
@@ -1045,7 +1490,7 @@ class RSI2TrendPullbackStrategy(Strategy):
             conf = min(0.90, 0.65 + depth / 50.0 + (0.06 if price < float(e5[-1]) else 0.0))
             reason = f"Connors RSI(2) overbought rejection ({recent_rsi_max:.1f} -> {cur_rsi2:.1f}) inside macro downtrend"
 
-        return _make_signal(
+        sig = _make_signal(
             self.strategy_id,
             symbol,
             action,
@@ -1064,6 +1509,8 @@ class RSI2TrendPullbackStrategy(Strategy):
                 "cmf": round(cur_cmf, 4),
             },
         )
+        mtf_ctx = _extract_mtf_context(context, price, action)
+        return _apply_mtf_structure(sig, mtf_ctx, atr_val=cur_atr, is_breakout=False)
 
 
 class EMARibbonPullbackStrategy(Strategy):
@@ -1130,7 +1577,7 @@ class EMARibbonPullbackStrategy(Strategy):
             conf = min(0.90, 0.65 + max(0.0, -cur_cmf * 0.30) + max(0.0, (cur_adx - 16.0) / 80.0))
             reason = f"Bearish EMA(8/21/55) ribbon rally rejection (CMF {cur_cmf:+.2f}, ADX {cur_adx:.1f})"
 
-        return _make_signal(
+        sig = _make_signal(
             self.strategy_id,
             symbol,
             action,
@@ -1149,6 +1596,8 @@ class EMARibbonPullbackStrategy(Strategy):
                 "adx": round(cur_adx, 2),
             },
         )
+        mtf_ctx = _extract_mtf_context(context, price, action)
+        return _apply_mtf_structure(sig, mtf_ctx, atr_val=cur_atr, is_breakout=False)
 
 
 STRATEGY_CLASSES: tuple[type[Strategy], ...] = (

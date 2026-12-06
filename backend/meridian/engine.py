@@ -15,9 +15,11 @@ from typing import Any, Callable, Optional
 import numpy as np
 from fastapi import WebSocket
 
+from meridian.adapters.base import BrokerAdapter
 from meridian.adapters.registry import AdapterRegistry
 from meridian.adapters.tradingview import TradingViewWebhookHandler
 from meridian.ai.router import AIHarnessRouter
+from meridian.auth import AuthManager
 from meridian.autonomy.intelligence import (
     AICatalystVetoAdvisor,
     analyze_mtf_context,
@@ -50,6 +52,7 @@ from meridian.models import (
     AssetClass,
     Bar,
     EngineStatus,
+    Order,
     OrderRequest,
     OrderSide,
     OrderStatus,
@@ -61,7 +64,7 @@ from meridian.models import (
 from meridian.notifications import NotificationManager
 from meridian.options_service import fetch_live_option_chain, select_option_trade
 from meridian.quant.indicators import adx_proxy as calc_adx, atr as calc_atr, ema as calc_ema, supertrend as calc_supertrend
-from meridian.reconciliation import PositionReconciler
+from meridian.reconciliation import PositionReconciler, build_closed_trade_record
 from meridian.risk.asset_rules import (
     cme_session_status,
     get_futures_spec,
@@ -184,6 +187,8 @@ _VAULT_SETTINGS_MAP: dict[str, tuple[str, Callable[[str], Any]]] = {
     "MERIDIAN_MARKET_DATA_MODE": ("market_data_mode", lambda v: v.strip().lower()),
     "MERIDIAN_LIVE_POLL_INTERVAL": ("live_poll_interval", lambda v: float(v.strip())),
     "MERIDIAN_WEBHOOK_SECRET": ("webhook_secret", lambda v: v.strip()),
+    "MERIDIAN_AUTH_PASSWORD": ("auth_password", str),
+    "MERIDIAN_AUTH_TOKEN": ("auth_token", str),
     "MERIDIAN_RISK_PER_TRADE_PCT": ("risk_per_trade_pct", lambda v: float(v.strip())),
     "MERIDIAN_KELLY_FRACTION": ("kelly_fraction", lambda v: float(v.strip())),
     "MERIDIAN_MAX_KELLY_CAP": ("max_kelly_cap", lambda v: float(v.strip())),
@@ -286,6 +291,11 @@ class MeridianEngine:
         self.db = Database(self.settings.resolved_db_path)
         self.vault = SettingsVault(self.db, self.settings.resolved_data_dir)
         self._apply_vault_to_settings()
+        self.auth = AuthManager(self.settings)
+        self.auth.configure(
+            password=self.settings.auth_password,
+            token=self.settings.auth_token,
+        )
         raw_baselines = self.db.get_state("drawdown_baselines") or {}
         self._drawdown_baselines: dict[str, float] = {str(k): float(v) for k, v in raw_baselines.items()}
         self.build_sha = (os.getenv("MERIDIAN_GIT_SHA") or "dev").strip()[:7] or "dev"
@@ -299,7 +309,13 @@ class MeridianEngine:
         self.risk = RiskManager(self.settings)
         self.compliance = ComplianceGuard(self.settings, self.db)
         self.strategies = StrategyRegistry(db=self.db)
-        self.lab = WalkForwardLab(self.strategies, db=self.db, settings=self.settings)
+        self.lab = WalkForwardLab(
+            self.strategies,
+            db=self.db,
+            settings=self.settings,
+            market_data=self.market_data,
+        )
+        self.walk_forward = self.lab
         self.sentiment = SentimentEngine(db=self.db)
         self.sentiment.register_symbols(self.market_data.symbols())
         self.adapters = AdapterRegistry(
@@ -330,6 +346,14 @@ class MeridianEngine:
         self.executor = SmartOrderExecutor(self.settings, self.db)
         self.ai_veto = AICatalystVetoAdvisor(self.ai)
         self.notifications = NotificationManager(self.settings, self.vault, self.db)
+
+        self.session_id = f"sess-{uuid.uuid4().hex[:8]}"
+        saved_mode = self.db.get_state("trading_mode")
+        self.trading_mode: str = (
+            saved_mode
+            if saved_mode in {"paper", "live"}
+            else ("paper" if self.adapters.active_broker == "paper" else "live")
+        )
         self.reconciler = PositionReconciler(
             adapters=self.adapters,
             db=self.db,
@@ -338,14 +362,9 @@ class MeridianEngine:
             settings=self.settings,
             notifications=self.notifications,
             record_trade_event=self._record_trade_event_safe,
-        )
-
-        self.session_id = f"sess-{uuid.uuid4().hex[:8]}"
-        saved_mode = self.db.get_state("trading_mode")
-        self.trading_mode: str = (
-            saved_mode
-            if saved_mode in {"paper", "live"}
-            else ("paper" if self.adapters.active_broker == "paper" else "live")
+            on_trade_closed=self._on_trade_closed,
+            session_id=self.session_id,
+            trading_mode_getter=lambda: getattr(self.trading_mode, "value", self.trading_mode),
         )
         saved_profile = self.db.get_state("account_profile")
         if isinstance(saved_profile, str) and saved_profile in ACCOUNT_PROFILES:
@@ -372,7 +391,7 @@ class MeridianEngine:
         self._news_sync_task: Optional[asyncio.Task[Any]] = None
         self._drawdown_warned_session = False
         self._last_strategy_review_at: Optional[str] = self.db.get_state("last_strategy_review_at")
-        self.adapters.paper.on_trade_closed = self._on_paper_trade_closed
+        self.adapters.paper.on_trade_closed = self._on_trade_closed
 
         self._loop_task: Optional[asyncio.Task[None]] = None
         self._running = False
@@ -476,6 +495,11 @@ class MeridianEngine:
                 await self.reconciler.reconcile_all()
             except Exception as exc:
                 logger.warning("Startup reconciliation failed (continuing): %s", exc)
+            if self._should_sync_external_closes():
+                try:
+                    await self.reconciler.sync_external_closes()
+                except Exception as exc:
+                    logger.warning("Startup external close sync failed (continuing): %s", exc)
         if self.settings.market_data_mode == "live" and (self._live_sync_task is None or self._live_sync_task.done()):
             self._live_sync_task = asyncio.create_task(
                 self.sync_live_market_data(full_bars=True),
@@ -728,6 +752,79 @@ class MeridianEngine:
             )
         return res
 
+    async def run_watchlist_benchmark(
+        self,
+        *,
+        symbols: Optional[list[str]] = None,
+        strategy_ids: Optional[list[str]] = None,
+        timeframe: str = "1h",
+        bars_limit: int = 340,
+        n_folds: int = 3,
+        auto_prune: bool = False,
+        auto_promote: bool = False,
+        watchlist_category: Optional[str] = None,
+        watchlist_id: Optional[str] = None,
+    ) -> dict[str, Any]:
+        """Run multi-symbol Walk-Forward OOS benchmark via worker thread and persist/broadcast results."""
+        lab = getattr(self, "walk_forward", None) or self.lab
+        if getattr(lab, "market_data", None) is None:
+            lab.market_data = self.market_data
+        report = await asyncio.to_thread(
+            lab.run_batch_benchmark,
+            symbols=symbols,
+            strategy_ids=strategy_ids,
+            market_data=self.market_data,
+            timeframe=timeframe,
+            n_folds=n_folds,
+            bars_limit=bars_limit,
+            auto_prune=auto_prune,
+            auto_promote=auto_promote,
+            watchlist_category=watchlist_category,
+            watchlist_id=watchlist_id,
+        )
+        pruned = list(report.get("pruned_strategies") or [])
+        if pruned:
+            try:
+                await self.notifications.notify(
+                    event_type="strategy_change",
+                    severity="warning",
+                    title="Walk-Forward Benchmark Auto-Pruned Strategies",
+                    message=(
+                        f"Benchmark {report.get('benchmark_id', '')} disabled {len(pruned)} "
+                        f"underperforming strategy(ies): {', '.join(pruned)}"
+                    ),
+                    key=f"wf_prune:{report.get('benchmark_id', 'latest')}",
+                    metadata={
+                        "benchmark_id": report.get("benchmark_id"),
+                        "pruned_strategies": pruned,
+                    },
+                    bypass_cooldown=True,
+                )
+            except Exception:
+                pass
+        try:
+            snap = await self.snapshot_payload(
+                extra={
+                    "event": "walk_forward_benchmark_completed",
+                    "benchmark_id": report.get("benchmark_id"),
+                    "pruned_strategies": pruned,
+                }
+            )
+            await self.ws_hub.broadcast(snap)
+        except Exception:
+            pass
+        return report
+
+    def get_latest_benchmark(self) -> Optional[dict[str, Any]]:
+        """Return the most recently persisted Walk-Forward batch benchmark report."""
+        lab = getattr(self, "walk_forward", None) or getattr(self, "lab", None)
+        if lab is not None and hasattr(lab, "get_last_benchmark"):
+            res = lab.get_last_benchmark()
+            if isinstance(res, dict):
+                return res
+        raw = self.db.get_state("last_wf_benchmark")
+        return raw if isinstance(raw, dict) else None
+
     async def sync_live_market_data(self, full_bars: bool = True) -> dict[str, Any]:
         """Synchronize live real-market bars & quotes into MarketDataHub for paper trading."""
         async with self._live_sync_lock:
@@ -868,6 +965,261 @@ class MeridianEngine:
         sig.confluence_votes = confluence_votes
         self.db.save_signal(sig)
 
+    def _should_sync_external_closes(self) -> bool:
+        active = str(self.adapters.active_broker or "paper").strip().lower()
+        if active != "paper":
+            try:
+                if self.adapters.get(active).is_configured():
+                    return True
+            except Exception:
+                pass
+        if str(getattr(self.trading_mode, "value", self.trading_mode) or "paper").strip().lower() != "paper":
+            for meta in self.adapters.list_adapters():
+                if meta.get("adapter_id") != "paper" and meta.get("configured"):
+                    return True
+        for p in self.db.list_positions():
+            bid = str(p.broker or "").strip().lower()
+            if bid and bid != "paper":
+                try:
+                    if self.adapters.get(bid).is_configured():
+                        return True
+                except Exception:
+                    pass
+        return False
+
+    def _merge_live_position_sidecar(self, broker_id: str, pos: Position) -> Position:
+        sym = pos.symbol.upper()
+        db_rows = self.db.list_positions(broker=broker_id)
+        sc = next((p for p in db_rows if p.symbol.upper() == sym), None)
+        if sc is None:
+            return pos
+        return pos.model_copy(
+            update={
+                "stop_loss": pos.stop_loss if pos.stop_loss is not None else sc.stop_loss,
+                "take_profit": pos.take_profit if pos.take_profit is not None else sc.take_profit,
+                "take_profit_1": pos.take_profit_1 if pos.take_profit_1 is not None else sc.take_profit_1,
+                "partial_tp_taken": pos.partial_tp_taken or sc.partial_tp_taken,
+                "bars_held": max(int(pos.bars_held), int(sc.bars_held)),
+                "initial_risk_per_unit": pos.initial_risk_per_unit or sc.initial_risk_per_unit,
+                "trailing_atr": pos.trailing_atr or sc.trailing_atr,
+                "high_water_mark": pos.high_water_mark or sc.high_water_mark,
+                "low_water_mark": pos.low_water_mark or sc.low_water_mark,
+                "breakeven_activated": pos.breakeven_activated or sc.breakeven_activated,
+                "stop_mode": pos.stop_mode if pos.stop_mode != "initial" else (sc.stop_mode or "initial"),
+                "strategy_id": pos.strategy_id or sc.strategy_id,
+                "trade_id": pos.trade_id or sc.trade_id,
+                "broker_stop_order_id": pos.broker_stop_order_id or sc.broker_stop_order_id,
+                "pyramid_count": max(
+                    int(getattr(pos, "pyramid_count", 0) or 0),
+                    int(getattr(sc, "pyramid_count", 0) or 0),
+                ),
+                "signal_price": pos.signal_price if pos.signal_price is not None else sc.signal_price,
+                "opened_at": sc.opened_at or pos.opened_at,
+                "realized_pnl": pos.realized_pnl if abs(float(pos.realized_pnl or 0.0)) > 0.0 else sc.realized_pnl,
+            }
+        )
+
+    async def _finalize_live_close(
+        self,
+        *,
+        adapter: BrokerAdapter,
+        pos: Position,
+        close_order: Optional[Order],
+        fallback_price: float,
+        exit_reason: str,
+        is_partial: bool = False,
+        override_qty: Optional[float] = None,
+        high_water_mark: Optional[float] = None,
+        low_water_mark: Optional[float] = None,
+    ) -> Optional[dict[str, Any]]:
+        broker_id = str(adapter.adapter_id or "").strip().lower()
+        if broker_id == "paper":
+            return None
+
+        merged_pos = self._merge_live_position_sidecar(broker_id, pos)
+        sym = merged_pos.symbol.upper()
+        parent_tid = merged_pos.trade_id or f"tr-{broker_id}-{sym.lower()}-{uuid.uuid4().hex[:8]}"
+
+        if is_partial:
+            closed_qty = float(
+                override_qty
+                if override_qty is not None
+                else (
+                    (close_order.filled_qty if close_order and float(close_order.filled_qty or 0.0) > 0.0 else None)
+                    or (close_order.qty if close_order and float(close_order.qty or 0.0) > 0.0 else 0.0)
+                )
+            )
+            if closed_qty <= 1e-8:
+                return None
+            if float(merged_pos.qty or 0.0) - closed_qty <= 1e-8:
+                is_partial = False
+                closed_qty = float(merged_pos.qty or closed_qty)
+        else:
+            closed_qty = float(merged_pos.qty or 0.0)
+            if closed_qty <= 1e-8 and close_order is not None:
+                closed_qty = float(close_order.filled_qty or close_order.qty or 0.0)
+            if closed_qty <= 1e-8:
+                return None
+
+        journaled_ids = getattr(self.reconciler, "_journaled_full_trade_ids", None)
+        if not is_partial and isinstance(journaled_ids, set) and (broker_id, sym, parent_tid) in journaled_ids:
+            self.db.delete_position(merged_pos.symbol, broker_id)
+            if merged_pos.symbol != sym:
+                self.db.delete_position(sym, broker_id)
+            return None
+
+        consumed_map = getattr(self.reconciler, "_consumed_fill_qty", None)
+        matched_fills: list[tuple[Any, float]] = []
+        if close_order is not None and close_order.order_id:
+            try:
+                fills = await adapter.get_fills(limit=25)
+            except Exception:
+                fills = []
+            for f in fills:
+                if f.order_id != close_order.order_id:
+                    continue
+                if float(f.qty or 0.0) <= 0.0 or float(f.price or 0.0) <= 0.0:
+                    continue
+                already_used = consumed_map.get((broker_id, f.fill_id), 0.0) if isinstance(consumed_map, dict) else 0.0
+                avail = float(f.qty) - already_used
+                if avail <= 1e-8:
+                    continue
+                matched_fills.append((f, avail))
+
+        if matched_fills:
+            matched_qty = sum(q for _, q in matched_fills)
+            exit_price = sum(float(f.price) * q for f, q in matched_fills) / matched_qty
+            commission = sum(
+                abs(float(f.commission or 0.0)) * (q / max(float(f.qty), 1e-9))
+                for f, q in matched_fills
+            )
+            closed_at = max(
+                (f.timestamp for f, _ in matched_fills if f.timestamp),
+                default=datetime.now(timezone.utc).isoformat(),
+            )
+            consumed_pairs = [(f.fill_id, q) for f, q in matched_fills]
+        else:
+            if close_order is not None and float(close_order.avg_fill_price or 0.0) > 0.0:
+                exit_price = float(close_order.avg_fill_price)
+            elif fallback_price > 0.0:
+                exit_price = float(fallback_price)
+            elif float(merged_pos.market_price or 0.0) > 0.0:
+                exit_price = float(merged_pos.market_price)
+            else:
+                exit_price = float(merged_pos.avg_entry_price or 0.0)
+            commission = float((close_order.meta or {}).get("commission") or 0.0) if close_order is not None else 0.0
+            closed_at = (
+                (close_order.updated_at or close_order.created_at)
+                if close_order is not None and (close_order.updated_at or close_order.created_at)
+                else datetime.now(timezone.utc).isoformat()
+            )
+            consumed_pairs = []
+
+        signal_id: Optional[str] = close_order.signal_id if close_order is not None else None
+        strategy_id = merged_pos.strategy_id
+        if hasattr(self.reconciler, "_lookup_trade_signal_info"):
+            try:
+                sig_db, strat_db = self.reconciler._lookup_trade_signal_info(merged_pos)
+                signal_id = signal_id or sig_db
+                strategy_id = strategy_id or strat_db
+            except Exception:
+                pass
+
+        if is_partial:
+            rec_tid = (
+                f"{parent_tid}-tp1"
+                if "partial_take_profit" in str(exit_reason)
+                else f"{parent_tid}-p-{uuid.uuid4().hex[:4]}"
+            )
+        else:
+            rec_tid = parent_tid
+
+        mode_str = str(getattr(self.trading_mode, "value", self.trading_mode) or "live").strip().lower()
+        record = build_closed_trade_record(
+            merged_pos,
+            trade_id=rec_tid,
+            parent_trade_id=parent_tid,
+            signal_id=signal_id,
+            session_id=self.session_id,
+            broker=broker_id,
+            mode=mode_str,
+            strategy_id=strategy_id,
+            qty=closed_qty,
+            exit_price=exit_price,
+            commission=commission,
+            exit_reason=exit_reason,
+            regime=self._symbol_regimes.get(sym, {}).get("regime", "unknown"),
+            opened_at=merged_pos.opened_at,
+            closed_at=closed_at,
+            high_water_mark=high_water_mark if high_water_mark is not None else merged_pos.high_water_mark,
+            low_water_mark=low_water_mark if low_water_mark is not None else merged_pos.low_water_mark,
+        )
+
+        if not is_partial and isinstance(journaled_ids, set):
+            journaled_ids.add((broker_id, sym, rec_tid))
+            if merged_pos.trade_id:
+                journaled_ids.add((broker_id, sym, merged_pos.trade_id))
+
+        self._on_trade_closed(record)
+        if consumed_pairs and hasattr(self.reconciler, "_mark_consumed_fills"):
+            self.reconciler._mark_consumed_fills(broker_id, consumed_pairs)
+
+        if not is_partial:
+            if (
+                merged_pos.broker_stop_order_id
+                and (close_order is None or merged_pos.broker_stop_order_id != close_order.order_id)
+            ):
+                try:
+                    await adapter.cancel_order(merged_pos.broker_stop_order_id)
+                except Exception:
+                    pass
+            self.db.delete_position(merged_pos.symbol, broker_id)
+            if merged_pos.symbol != sym:
+                self.db.delete_position(sym, broker_id)
+
+        return record
+
+    async def close_position(
+        self,
+        symbol: str,
+        broker: Optional[str] = None,
+        reason: str = "manual_close",
+    ) -> Optional[Order]:
+        """Close an open position on the target broker and journal live non-paper closes."""
+        sym = symbol.upper().strip()
+        adapter = self.adapters.get(broker)
+        is_paper = adapter.adapter_id == "paper"
+        existing: Optional[Position] = None
+        if not is_paper:
+            try:
+                positions = await adapter.get_positions()
+                existing = next((p for p in positions if p.symbol.upper() == sym), None)
+            except Exception:
+                existing = None
+            if existing is None:
+                db_positions = self.db.list_positions(broker=adapter.adapter_id)
+                existing = next((p for p in db_positions if p.symbol.upper() == sym), None)
+
+        order = await adapter.close_position(sym, reason=reason)
+        if order is None:
+            return None
+
+        if not is_paper and existing is not None:
+            quote = self.market_data.get_quote(sym)
+            fallback_px = (
+                float(quote.last)
+                if quote is not None and float(quote.last or 0.0) > 0.0
+                else float(existing.market_price or existing.avg_entry_price or 0.0)
+            )
+            await self._finalize_live_close(
+                adapter=adapter,
+                pos=existing,
+                close_order=order,
+                fallback_price=fallback_px,
+                exit_reason=reason,
+            )
+        return order
+
     async def _manage_open_positions(
         self,
         advance_bar: bool = True,
@@ -911,6 +1263,9 @@ class MeridianEngine:
                                 "strategy_id": sc.strategy_id or p.strategy_id,
                                 "trade_id": sc.trade_id or p.trade_id or f"tr-{adapter.adapter_id}-{p.symbol}",
                                 "broker_stop_order_id": sc.broker_stop_order_id,
+                                "signal_price": p.signal_price if p.signal_price is not None else sc.signal_price,
+                                "opened_at": sc.opened_at or p.opened_at,
+                                "realized_pnl": p.realized_pnl if abs(float(p.realized_pnl or 0.0)) > 0.0 else sc.realized_pnl,
                             }
                         )
                     )
@@ -978,9 +1333,19 @@ class MeridianEngine:
                                 "order_id": close_ord.order_id,
                             }
                         )
-                        if pos.trade_id:
+                        closed_rec: Optional[dict[str, Any]] = None
+                        if not is_paper:
+                            closed_rec = await self._finalize_live_close(
+                                adapter=adapter,
+                                pos=pos,
+                                close_order=close_ord,
+                                fallback_price=mark_px,
+                                exit_reason="risk:eod_margin_flatten",
+                            )
+                        ev_tid = pos.trade_id or (closed_rec or {}).get("parent_trade_id")
+                        if ev_tid:
                             self._record_trade_event_safe(
-                                trade_id=pos.trade_id,
+                                trade_id=ev_tid,
                                 symbol=pos.symbol,
                                 asset_class=pos.asset_class.value,
                                 broker=adapter.adapter_id,
@@ -1039,11 +1404,21 @@ class MeridianEngine:
                                 "order_id": close_ord.order_id,
                             }
                         )
+                        closed_rec = None
                         if not is_paper:
-                            self.db.delete_position(pos.symbol, adapter.adapter_id)
-                        if pos.trade_id:
+                            closed_rec = await self._finalize_live_close(
+                                adapter=adapter,
+                                pos=pos,
+                                close_order=close_ord,
+                                fallback_price=mark_px,
+                                exit_reason="risk:opposing_trend_exit",
+                                high_water_mark=upd.high_water_mark,
+                                low_water_mark=upd.low_water_mark,
+                            )
+                        ev_tid = pos.trade_id or (closed_rec or {}).get("parent_trade_id")
+                        if ev_tid:
                             self._record_trade_event_safe(
-                                trade_id=pos.trade_id,
+                                trade_id=ev_tid,
                                 symbol=pos.symbol,
                                 asset_class=pos.asset_class.value,
                                 broker=adapter.adapter_id,
@@ -1087,13 +1462,30 @@ class MeridianEngine:
                             "order_id": part_ord.order_id if part_ord else "sl_locked",
                         }
                     )
+                partial_rec: Optional[dict[str, Any]] = None
+                remaining_live_qty = float(pos.qty)
+                if not is_paper and part_ord is not None:
+                    part_qty = float(part_ord.filled_qty or 0.0) or float(part_ord.qty or 0.0)
+                    if part_qty > 1e-8:
+                        remaining_live_qty = max(0.0, round(float(pos.qty) - part_qty, 6))
+                        partial_rec = await self._finalize_live_close(
+                            adapter=adapter,
+                            pos=pos,
+                            close_order=part_ord,
+                            fallback_price=mark_px,
+                            exit_reason=part_ord.reason or "risk:partial_take_profit",
+                            is_partial=True,
+                            override_qty=part_qty,
+                            high_water_mark=upd.high_water_mark,
+                            low_water_mark=upd.low_water_mark,
+                        )
                 new_stop_oid = pos.broker_stop_order_id
-                if not is_paper and upd.stop_loss is not None:
+                if not is_paper and remaining_live_qty > 1e-8 and upd.stop_loss is not None:
                     try:
                         new_stop_oid = await adapter.sync_stop_order(
                             pos.symbol,
                             pos.side,
-                            pos.qty if part_ord is None else max(0.001, pos.qty - float(part_ord.qty)),
+                            remaining_live_qty,
                             upd.stop_loss,
                             existing_order_id=pos.broker_stop_order_id,
                             asset_class=pos.asset_class,
@@ -1114,10 +1506,18 @@ class MeridianEngine:
                         trailing_atr=upd.trailing_atr,
                         stop_mode=upd.stop_mode,
                     )
-                else:
+                elif remaining_live_qty > 1e-8:
+                    parent_tid = pos.trade_id or (partial_rec or {}).get("parent_trade_id")
+                    next_realized = round(
+                        float(pos.realized_pnl or 0.0) + float((partial_rec or {}).get("net_pnl") or 0.0),
+                        2,
+                    )
                     self.db.save_position(
                         pos.model_copy(
                             update={
+                                "qty": remaining_live_qty,
+                                "realized_pnl": next_realized,
+                                "trade_id": parent_tid,
                                 "stop_loss": upd.stop_loss,
                                 "take_profit": upd.take_profit,
                                 "high_water_mark": upd.high_water_mark,
@@ -1133,9 +1533,10 @@ class MeridianEngine:
                             }
                         )
                     )
-                if pos.trade_id:
+                ev_tid = pos.trade_id or (partial_rec or {}).get("parent_trade_id")
+                if ev_tid:
                     self._record_trade_event_safe(
-                        trade_id=pos.trade_id,
+                        trade_id=ev_tid,
                         symbol=pos.symbol,
                         asset_class=pos.asset_class.value,
                         broker=adapter.adapter_id,
@@ -1157,24 +1558,15 @@ class MeridianEngine:
                         {"symbol": pos.symbol, "trigger": upd.trigger, "price": mark_px, "order_id": order.order_id}
                     )
                     if not is_paper:
-                        self.db.delete_position(pos.symbol, adapter.adapter_id)
-                        if pos.trade_id:
-                            self._record_trade_event_safe(
-                                trade_id=pos.trade_id,
-                                symbol=pos.symbol,
-                                asset_class=pos.asset_class.value,
-                                broker=adapter.adapter_id,
-                                strategy_id=pos.strategy_id,
-                                event_type="expiration_exit" if upd.trigger == "expiration_exit" else "position_closed",
-                                title=f"Exit: {upd.trigger.replace('_', ' ').title()}",
-                                detail=f"Closed {pos.qty} {pos.symbol} @ {mark_px:.4f} ({upd.trigger})",
-                                price=mark_px,
-                                qty=pos.qty,
-                                stop_loss=upd.stop_loss,
-                                stop_mode=upd.stop_mode,
-                                r_multiple=round(cur_r, 3),
-                                order_id=order.order_id,
-                            )
+                        await self._finalize_live_close(
+                            adapter=adapter,
+                            pos=pos,
+                            close_order=order,
+                            fallback_price=mark_px,
+                            exit_reason=f"risk:{upd.trigger}",
+                            high_water_mark=upd.high_water_mark,
+                            low_water_mark=upd.low_water_mark,
+                        )
             else:
                 new_stop_oid = pos.broker_stop_order_id
                 if not is_paper and upd.stop_loss is not None and (stop_changed or not pos.broker_stop_order_id):
@@ -1267,7 +1659,14 @@ class MeridianEngine:
             else:
                 self.market_data.step_all()
 
-            # 2) Process pending limit/stop paper orders & dynamic trailing stops across active broker
+            # 2) Sync external live-broker closes/reductions before managing open positions & evaluating signals
+            if self._should_sync_external_closes():
+                try:
+                    await self.reconciler.sync_external_closes()
+                except Exception as exc:
+                    logger.warning("External broker close sync warning: %s", exc)
+
+            # 3) Process pending limit/stop paper orders & dynamic trailing stops across active broker
             self.adapters.paper.process_market_tick()
             risk_exits = await self._manage_open_positions(advance_bar=True)
             if self.autonomy_cfg.shadow_tracking_enabled and self.settings.shadow_tracking_enabled:
@@ -1277,6 +1676,8 @@ class MeridianEngine:
             try:
                 account = self.apply_drawdown_baseline(await adapter.get_account())
                 positions = await adapter.get_positions()
+                if adapter.adapter_id != "paper":
+                    positions = [self._merge_live_position_sidecar(adapter.adapter_id, p) for p in positions]
             except Exception:
                 adapter = self.adapters.paper
                 account = self.apply_drawdown_baseline(await adapter.get_account())
@@ -1575,16 +1976,29 @@ class MeridianEngine:
                                 continue
 
                             flip_prefix = "trend_reversal_exit" if opposing_trend else "signal_flip"
-                            close_ord = await adapter.close_position(sym, reason=f"{flip_prefix}:{best_signal.strategy_id}")
+                            flip_reason = f"{flip_prefix}:{best_signal.strategy_id}"
+                            close_ord = await adapter.close_position(sym, reason=flip_reason)
                             if close_ord:
                                 did_flip = True
+                                closed_rec: Optional[dict[str, Any]] = None
+                                if adapter.adapter_id != "paper":
+                                    closed_rec = await self._finalize_live_close(
+                                        adapter=adapter,
+                                        pos=existing,
+                                        close_order=close_ord,
+                                        fallback_price=quote.last,
+                                        exit_reason=flip_reason,
+                                    )
                                 executed_orders.append(close_ord.model_dump())
                                 positions = await adapter.get_positions()
+                                if adapter.adapter_id != "paper":
+                                    positions = [self._merge_live_position_sidecar(adapter.adapter_id, p) for p in positions]
                                 pos_map = {p.symbol: p for p in positions}
                                 account = self.apply_drawdown_baseline(await adapter.get_account())
                                 self._position_entry_tick.pop(sym, None)
                                 self._symbol_cooldown_until.pop(sym, None)
                                 flip_detail = f"Closed opposing {existing.side} ({opp_desc or 'signal flip'})"
+                                flip_tid = existing.trade_id or (closed_rec or {}).get("parent_trade_id")
                                 for s, _, g in win_sigs:
                                     g.append({"gate": "existing_position", "passed": True, "detail": flip_detail})
                                     self._update_signal_audit(
@@ -1595,12 +2009,12 @@ class MeridianEngine:
                                         executed=True,
                                         executed_at=now_iso,
                                         order_id=close_ord.order_id,
-                                        trade_id=existing.trade_id,
+                                        trade_id=flip_tid,
                                         confluence_votes=n_votes,
                                     )
-                                if existing.trade_id:
+                                if flip_tid:
                                     self._record_trade_event_safe(
-                                        trade_id=existing.trade_id,
+                                        trade_id=flip_tid,
                                         symbol=sym,
                                         asset_class=quote.asset_class.value,
                                         broker=adapter.adapter_id,
@@ -2222,6 +2636,8 @@ class MeridianEngine:
                         self._position_entry_tick[sym] = self.tick_count
                     self._last_entry_bar_ts[sym] = bars[-1].timestamp
                     positions = await adapter.get_positions()
+                    if adapter.adapter_id != "paper":
+                        positions = [self._merge_live_position_sidecar(adapter.adapter_id, p) for p in positions]
                     pos_map = {p.symbol: p for p in positions}
                     account = self.apply_drawdown_baseline(await adapter.get_account())
 
@@ -2708,7 +3124,10 @@ class MeridianEngine:
         for env_key, (attr_name, parser) in _VAULT_SETTINGS_MAP.items():
             if self.vault.has_vault_key(env_key):
                 raw = self.vault.get_value(env_key)
-                if raw is not None and (raw != "" or env_key == "MERIDIAN_WEBHOOK_SECRET"):
+                if raw is not None and (
+                    raw != ""
+                    or env_key in {"MERIDIAN_WEBHOOK_SECRET", "MERIDIAN_AUTH_PASSWORD", "MERIDIAN_AUTH_TOKEN"}
+                ):
                     try:
                         setattr(merged, attr_name, parser(raw))
                     except (ValueError, TypeError):
@@ -2721,6 +3140,10 @@ class MeridianEngine:
         prev_ws_enabled = bool(getattr(self.settings, "ws_streaming_enabled", True))
         prev_md_mode = self.settings.market_data_mode
         self._apply_vault_to_settings()
+        self.auth.configure(
+            password=self.settings.auth_password,
+            token=self.settings.auth_token,
+        )
         self.market_data.mode = self.settings.market_data_mode
         if (
             self.settings.bar_timeframe != self.market_data.bar_timeframe
@@ -2737,9 +3160,14 @@ class MeridianEngine:
         self.compliance.settings = self.settings
         self.webhooks.settings = self.settings
         self.lab.settings = self.settings
+        self.lab.market_data = self.market_data
+        if getattr(self, "walk_forward", None) is not None and self.walk_forward is not self.lab:
+            self.walk_forward.settings = self.settings
+            self.walk_forward.market_data = self.market_data
         self.streams.settings = self.settings
         self.shadow.settings = self.settings
         self.executor.settings = self.settings
+        self.reconciler.settings = self.settings
         self.notifications.settings = self.settings
         self.notifications.reload_from_vault()
         self.adapters.reload(self.settings, getenv=self.vault.get_str)
@@ -2789,28 +3217,45 @@ class MeridianEngine:
         except Exception:
             pass
 
-    def _on_paper_trade_closed(self, record: dict[str, Any]) -> None:
+    def _on_trade_closed(self, record: dict[str, Any]) -> None:
         sym = str(record.get("symbol", "")).upper()
+        broker = str(record.get("broker") or self.adapters.active_broker or "paper").strip().lower() or "paper"
+        raw_sid = str(record.get("session_id") or "").strip()
+        resolved_sid = self.session_id if (not raw_sid or raw_sid in {"default", "paper-default"}) else raw_sid
+        raw_mode = record.get("mode")
+        if raw_mode is not None and str(raw_mode).strip():
+            resolved_mode = str(raw_mode).strip().lower()
+        else:
+            resolved_mode = str(getattr(self.trading_mode, "value", self.trading_mode) or "paper").strip().lower()
+
         enriched = {
             **record,
-            "session_id": self.session_id,
-            "mode": self.trading_mode,
+            "session_id": resolved_sid,
+            "broker": broker,
+            "mode": resolved_mode,
             "regime": self._symbol_regimes.get(sym, {}).get("regime", record.get("regime", "unknown")),
         }
         self.db.save_trade_journal_entry(enriched)
-        parent_tid = str(enriched.get("parent_trade_id") or enriched["trade_id"])
-        is_partial = "partial_take_profit" in str(enriched.get("exit_reason") or "")
-        is_exp = "expiration_exit" in str(enriched.get("exit_reason") or "")
+        raw_tid = str(enriched["trade_id"])
+        parent_tid = str(enriched.get("parent_trade_id") or raw_tid)
+        exit_reason_str = str(enriched.get("exit_reason") or "")
+        is_tp1_event = "partial_take_profit" in exit_reason_str or raw_tid.endswith("-tp1")
+        is_partial = is_tp1_event or "partial" in exit_reason_str or "-ext-" in raw_tid or "-p-" in raw_tid
+        is_exp = "expiration_exit" in exit_reason_str
         net_pnl = float(enriched.get("net_pnl", 0.0))
         r_mult = float(enriched.get("r_multiple", 0.0))
         self._record_trade_event_safe(
             trade_id=parent_tid,
             symbol=sym,
             asset_class=str(enriched.get("asset_class", "equity")),
-            broker=str(enriched.get("broker", "paper")),
+            broker=broker,
             strategy_id=enriched.get("strategy_id"),
-            event_type="partial_take_profit" if is_partial else ("expiration_exit" if is_exp else "position_closed"),
-            title="TP1 Partial Scale-Out" if is_partial else ("Option Expiration Auto-Exit" if is_exp else f"Position Closed ({enriched.get('exit_reason', 'close')})"),
+            event_type="partial_take_profit" if is_tp1_event else ("expiration_exit" if is_exp else "position_closed"),
+            title=(
+                "TP1 Partial Scale-Out"
+                if is_tp1_event
+                else ("Option Expiration Auto-Exit" if is_exp else f"Position Closed ({enriched.get('exit_reason', 'close')})")
+            ),
             detail=(
                 f"{enriched.get('qty')} {sym} closed @ {enriched.get('exit_price')} | "
                 f"Net ${net_pnl:+.2f} ({r_mult:+.2f}R)"
@@ -2819,8 +3264,11 @@ class MeridianEngine:
             qty=float(enriched.get("qty", 0.0)),
             r_multiple=r_mult,
             pnl=net_pnl,
+            signal_id=enriched.get("signal_id"),
             timestamp=enriched.get("closed_at"),
         )
+        if not is_partial:
+            self._position_entry_tick.pop(sym, None)
         if net_pnl < 0.0:
             self._symbol_cooldown_until[sym] = self.tick_count + self.autonomy_cfg.cooldown_ticks
 
@@ -2831,11 +3279,17 @@ class MeridianEngine:
                     severity="info",
                     title=f"Big Win Closed: {sym} (+${net_pnl:,.2f})",
                     message=(
-                        f"{enriched.get('strategy_id') or 'manual'} closed {sym} @ {enriched.get('exit_price')} | "
+                        f"{enriched.get('strategy_id') or 'manual'} closed {sym} on {broker} @ {enriched.get('exit_price')} | "
                         f"Net +${net_pnl:,.2f} ({r_mult:+.2f}R)"
                     ),
                     key=f"big_win:{parent_tid}",
-                    metadata={"symbol": sym, "net_pnl": net_pnl, "r_multiple": r_mult},
+                    metadata={
+                        "symbol": sym,
+                        "broker": broker,
+                        "mode": resolved_mode,
+                        "net_pnl": net_pnl,
+                        "r_multiple": r_mult,
+                    },
                     bypass_cooldown=True,
                 )
             )
@@ -2846,14 +3300,23 @@ class MeridianEngine:
                     severity="warning",
                     title=f"Big Loss Closed: {sym} (-${abs(net_pnl):,.2f})",
                     message=(
-                        f"{enriched.get('strategy_id') or 'manual'} stopped out on {sym} @ {enriched.get('exit_price')} | "
+                        f"{enriched.get('strategy_id') or 'manual'} stopped out on {sym} ({broker}) @ {enriched.get('exit_price')} | "
                         f"Net -${abs(net_pnl):,.2f} ({r_mult:+.2f}R, {enriched.get('exit_reason')})"
                     ),
                     key=f"big_loss:{parent_tid}",
-                    metadata={"symbol": sym, "net_pnl": net_pnl, "r_multiple": r_mult},
+                    metadata={
+                        "symbol": sym,
+                        "broker": broker,
+                        "mode": resolved_mode,
+                        "net_pnl": net_pnl,
+                        "r_multiple": r_mult,
+                    },
                     bypass_cooldown=True,
                 )
             )
+
+    def _on_paper_trade_closed(self, record: dict[str, Any]) -> None:
+        self._on_trade_closed(record)
 
     def autonomy_status(self) -> dict[str, Any]:
         active_cooldowns = {
@@ -2926,6 +3389,7 @@ class MeridianEngine:
             self.kill_switch_reason = None
             self._drawdown_warned_session = False
             self.session_id = f"sess-{uuid.uuid4().hex[:8]}"
+            self.reconciler.session_id = self.session_id
             self._position_entry_tick.clear()
             self._symbol_cooldown_until.clear()
             self._pos_last_bar_ts.clear()

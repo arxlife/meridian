@@ -127,6 +127,10 @@ class Settings:
     live_news_enabled: bool = True
     ai_catalyst_veto_enabled: bool = False
 
+    # Opt-in operator authentication (disabled when both password and token are blank)
+    auth_password: str = ""
+    auth_token: str = ""
+
     @property
     def resolved_data_dir(self) -> Path:
         path = Path(self.data_dir)
@@ -221,4 +225,6 @@ class Settings:
             smart_limit_execution=_env_bool("MERIDIAN_SMART_LIMIT_EXEC", True, getenv),
             live_news_enabled=_env_bool("MERIDIAN_LIVE_NEWS_ENABLED", True, getenv),
             ai_catalyst_veto_enabled=_env_bool("MERIDIAN_AI_CATALYST_VETO", False, getenv),
+            auth_password=_env_str("MERIDIAN_AUTH_PASSWORD", "", getenv),
+            auth_token=_env_str("MERIDIAN_AUTH_TOKEN", "", getenv),
         )

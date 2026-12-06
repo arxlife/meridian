@@ -1,7 +1,9 @@
-import React, { useEffect, useState } from "react";
-import { api } from "../api/client";
+import React, { useEffect, useMemo, useState } from "react";
+import { api, getLatestBenchmark, runBatchBenchmark } from "../api/client";
 import type {
   AIHarnessInfo,
+  BatchBenchmarkReport,
+  BenchmarkVerdict,
   CustomStrategyRules,
   Quote,
   RuleCondition,
@@ -82,6 +84,13 @@ function describeCondition(c: RuleCondition): string {
   return `${fmtOp(c.left)} ${c.op} ${fmtOp(c.right)}`;
 }
 
+function verdictBadgeClass(verdict: BenchmarkVerdict): string {
+  const v = String(verdict || "").toLowerCase();
+  if (v === "keep") return "verdict-badge verdict-keep";
+  if (v === "prune") return "verdict-badge verdict-prune";
+  return "verdict-badge verdict-watch";
+}
+
 export const StrategiesLabView: React.FC<StrategiesLabViewProps> = ({ quotes, onNotify }) => {
   const [studioTab, setStudioTab] = useState<"lab" | "builder">("lab");
   const [strategies, setStrategies] = useState<StrategyInfo[]>([]);
@@ -98,6 +107,17 @@ export const StrategiesLabView: React.FC<StrategiesLabViewProps> = ({ quotes, on
   const [embargoBars, setEmbargoBars] = useState(2);
   const [autoPromote, setAutoPromote] = useState(false);
   const [runningLab, setRunningLab] = useState(false);
+
+  // Watchlist Batch Walk-Forward Benchmark state
+  const [benchTimeframe, setBenchTimeframe] = useState<"15m" | "1h" | "4h" | "1d">("1h");
+  const [benchFolds, setBenchFolds] = useState(3);
+  const [benchBarsLimit, setBenchBarsLimit] = useState(340);
+  const [benchSymbolsText, setBenchSymbolsText] = useState("");
+  const [benchAutoPrune, setBenchAutoPrune] = useState(false);
+  const [runningBenchmark, setRunningBenchmark] = useState(false);
+  const [benchmarkReport, setBenchmarkReport] = useState<BatchBenchmarkReport | null>(null);
+  const [selectedBenchStrategy, setSelectedBenchStrategy] = useState<string | null>(null);
+  const [benchDetailTab, setBenchDetailTab] = useState<"pairs" | "skipped" | "failures" | "none">("pairs");
 
   // Manual Builder & Revision state
   const [editingId, setEditingId] = useState<string | null>(null);
@@ -119,19 +139,23 @@ export const StrategiesLabView: React.FC<StrategiesLabViewProps> = ({ quotes, on
   const [aiLoading, setAiLoading] = useState(false);
   const [aiDraft, setAiDraft] = useState<StrategyAIAssistResponse | null>(null);
 
-  const loadAll = async () => {
+  const loadAll = async (preserveBenchmark = false) => {
     try {
-      const [strats, sigs, labRuns, hs] = await Promise.all([
+      const [strats, sigs, labRuns, hs, latestBench] = await Promise.all([
         api.getStrategies(),
         api.getSignals(),
         api.getLabRuns(),
         api.getAIHarnesses(),
+        preserveBenchmark ? Promise.resolve(null) : getLatestBenchmark().catch(() => null),
       ]);
       setStrategies(strats);
       setSignals(sigs);
       setRuns(labRuns);
       setHarnesses(hs);
       if (!activeRun && labRuns.length > 0) setActiveRun(labRuns[0]);
+      if (!preserveBenchmark && latestBench) {
+        setBenchmarkReport(latestBench);
+      }
     } catch (err) {
       onNotify(err instanceof Error ? err.message : "Failed to load strategy lab", true);
     }
@@ -140,6 +164,66 @@ export const StrategiesLabView: React.FC<StrategiesLabViewProps> = ({ quotes, on
   useEffect(() => {
     void loadAll();
   }, []);
+
+  const sortedLeaderboard = useMemo(() => {
+    const rows = benchmarkReport?.leaderboard ?? [];
+    return [...rows].sort((a, b) => {
+      if (a.rank && b.rank && a.rank !== b.rank) return a.rank - b.rank;
+      return b.composite_score - a.composite_score;
+    });
+  }, [benchmarkReport]);
+
+  const filteredPairs = useMemo(() => {
+    const pairs = benchmarkReport?.pair_results ?? [];
+    if (!selectedBenchStrategy) return pairs;
+    return pairs.filter((p) => p.strategy_id === selectedBenchStrategy);
+  }, [benchmarkReport, selectedBenchStrategy]);
+
+  const hasBenchmarkResults = Boolean(
+    benchmarkReport &&
+      (benchmarkReport.available ||
+        benchmarkReport.benchmark_id ||
+        benchmarkReport.leaderboard.length > 0 ||
+        benchmarkReport.skipped_symbols.length > 0 ||
+        benchmarkReport.failures.length > 0)
+  );
+
+  const handleRunBatchBenchmark = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setRunningBenchmark(true);
+    try {
+      const parsedSymbols = benchSymbolsText
+        .split(/[\s,]+/)
+        .map((s) => s.trim().toUpperCase())
+        .filter(Boolean);
+      const report = await runBatchBenchmark({
+        timeframe: benchTimeframe,
+        n_folds: benchFolds,
+        bars_limit: benchBarsLimit,
+        symbols: parsedSymbols.length > 0 ? parsedSymbols : null,
+        auto_prune: benchAutoPrune,
+      });
+      setBenchmarkReport(report);
+      setSelectedBenchStrategy(null);
+      if (report.failures.length > 0 && report.pair_results.length === 0) {
+        setBenchDetailTab("failures");
+      } else if (report.skipped_symbols.length > 0 && report.pair_results.length === 0) {
+        setBenchDetailTab("skipped");
+      } else {
+        setBenchDetailTab("pairs");
+      }
+      const prunedSummary =
+        report.pruned_strategies.length > 0 ? ` · pruned: ${report.pruned_strategies.join(", ")}` : "";
+      onNotify(
+        `Watchlist benchmark finished: ${report.symbols_tested.length} symbol(s), ${report.leaderboard.length} strategies${prunedSummary}`
+      );
+      await loadAll(true);
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : "Watchlist benchmark failed", true);
+    } finally {
+      setRunningBenchmark(false);
+    }
+  };
 
   const inspectedStrategyId = studioTab === "builder" && editingId ? editingId : labStrategy;
   useEffect(() => {
@@ -1162,11 +1246,542 @@ export const StrategiesLabView: React.FC<StrategiesLabViewProps> = ({ quotes, on
       </div>
       )}
 
+      {/* Watchlist Batch Walk-Forward Benchmark */}
+      {studioTab === "lab" && (
+        <section className="panel" style={{ marginBottom: 12 }} aria-label="Watchlist Batch Walk-Forward Benchmark">
+          <div className="panel-header">
+            <div className="row" style={{ gap: 8, flexWrap: "wrap" }}>
+              <h2 className="panel-title">Watchlist Batch Walk-Forward Benchmark</h2>
+              <span className="tag tag-sky">Multi-Symbol OOS Matrix</span>
+              {hasBenchmarkResults && benchmarkReport?.timeframe && (
+                <span className="tag mono">
+                  {benchmarkReport.timeframe}
+                  {typeof benchmarkReport.duration_seconds === "number"
+                    ? ` · ${benchmarkReport.duration_seconds.toFixed(1)}s`
+                    : ""}
+                </span>
+              )}
+            </div>
+            {hasBenchmarkResults && benchmarkReport?.timestamp && (
+              <span className="mono muted" style={{ fontSize: 11 }}>
+                Last run: {new Date(benchmarkReport.timestamp).toLocaleString()}
+              </span>
+            )}
+          </div>
+
+          <div className="panel-body">
+            <form className="bench-controls-form" onSubmit={handleRunBatchBenchmark}>
+              <div className="bench-controls-grid">
+                <div className="field-group">
+                  <label htmlFor="bench-timeframe-select">Timeframe</label>
+                  <select
+                    id="bench-timeframe-select"
+                    value={benchTimeframe}
+                    onChange={(e) => setBenchTimeframe(e.target.value as "15m" | "1h" | "4h" | "1d")}
+                    disabled={runningBenchmark}
+                  >
+                    {(["15m", "1h", "4h", "1d"] as const).map((tf) => (
+                      <option key={tf} value={tf}>
+                        {tf}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+
+                <div className="field-group">
+                  <label htmlFor="bench-folds-input">Folds (n_folds)</label>
+                  <input
+                    id="bench-folds-input"
+                    type="number"
+                    min={2}
+                    max={8}
+                    value={benchFolds}
+                    onChange={(e) => setBenchFolds(Math.max(2, Math.min(8, Number(e.target.value) || 3)))}
+                    disabled={runningBenchmark}
+                  />
+                </div>
+
+                <div className="field-group">
+                  <label htmlFor="bench-bars-limit-input">Bars Limit</label>
+                  <input
+                    id="bench-bars-limit-input"
+                    type="number"
+                    min={120}
+                    max={2000}
+                    step={20}
+                    value={benchBarsLimit}
+                    onChange={(e) => setBenchBarsLimit(Math.max(120, Math.min(2000, Number(e.target.value) || 340)))}
+                    disabled={runningBenchmark}
+                  />
+                </div>
+
+                <div className="field-group bench-symbols-field">
+                  <label htmlFor="bench-symbols-input">Symbols Filter (Optional)</label>
+                  <input
+                    id="bench-symbols-input"
+                    type="text"
+                    value={benchSymbolsText}
+                    onChange={(e) => setBenchSymbolsText(e.target.value)}
+                    placeholder="Blank = all watchlist symbols (e.g. SPY, NVDA, BTC-USD)"
+                    disabled={runningBenchmark}
+                  />
+                </div>
+              </div>
+
+              <div className="bench-action-row">
+                <label className="bench-prune-toggle">
+                  <input
+                    id="bench-auto-prune-toggle"
+                    type="checkbox"
+                    checked={benchAutoPrune}
+                    onChange={(e) => setBenchAutoPrune(e.target.checked)}
+                    disabled={runningBenchmark}
+                  />
+                  <span>
+                    Auto-prune weak strategies{" "}
+                    <span className="muted">(safety floor strictly preserves &gt;= 2 active strategies)</span>
+                  </span>
+                </label>
+
+                <button
+                  id="btn-run-batch-benchmark"
+                  type="submit"
+                  className="btn btn-primary"
+                  disabled={runningBenchmark}
+                >
+                  {runningBenchmark ? "Running Watchlist Benchmark..." : "Run Watchlist Benchmark"}
+                </button>
+              </div>
+            </form>
+
+            {!hasBenchmarkResults ? (
+              <div className="bench-empty-state muted">
+                No watchlist batch benchmark has been executed yet. Click <strong>Run Watchlist Benchmark</strong> to
+                evaluate all registered strategies across compatible watchlist symbols (&gt;= 120 bars required per
+                symbol).
+              </div>
+            ) : (
+              <>
+                {/* Summary Pills */}
+                <div className="bench-summary-pills">
+                  <div className="bench-summary-pill">
+                    <span className="label">Tested Symbols</span>
+                    <strong className="mono sky">
+                      {benchmarkReport?.symbols_tested_count ?? benchmarkReport?.symbols_tested.length ?? 0}
+                    </strong>
+                    {benchmarkReport && benchmarkReport.symbols_tested.length > 0 && (
+                      <span className="sub mono" title={benchmarkReport.symbols_tested.join(", ")}>
+                        {benchmarkReport.symbols_tested.slice(0, 6).join(", ")}
+                        {benchmarkReport.symbols_tested.length > 6
+                          ? ` +${benchmarkReport.symbols_tested.length - 6}`
+                          : ""}
+                      </span>
+                    )}
+                  </div>
+
+                  <div className="bench-summary-pill">
+                    <span className="label">Skipped (&lt;120 bars)</span>
+                    <strong
+                      className={`mono ${
+                        (benchmarkReport?.skipped_symbols.length ?? 0) > 0 ? "warn" : ""
+                      }`}
+                    >
+                      {benchmarkReport?.skipped_symbols.length ?? benchmarkReport?.symbols_skipped.length ?? 0}
+                    </strong>
+                    {benchmarkReport && benchmarkReport.skipped_symbols.length > 0 && (
+                      <span className="sub mono">
+                        {benchmarkReport.skipped_symbols.map((s) => `${s.symbol}(${s.bar_count})`).join(", ")}
+                      </span>
+                    )}
+                  </div>
+
+                  <div className="bench-summary-pill">
+                    <span className="label">Strategies Evaluated</span>
+                    <strong className="mono">
+                      {benchmarkReport?.strategies_tested_count ?? sortedLeaderboard.length}
+                    </strong>
+                    <span className="sub mono">
+                      {benchmarkReport?.pairs_succeeded ?? 0}/{benchmarkReport?.pairs_attempted ?? 0} pairs ok
+                    </span>
+                  </div>
+
+                  <div className="bench-summary-pill">
+                    <span className="label">Pruned (Floor &gt;= 2)</span>
+                    <strong
+                      className={`mono ${
+                        (benchmarkReport?.pruned_strategies.length ?? 0) > 0 ? "neg" : "pos"
+                      }`}
+                    >
+                      {benchmarkReport?.pruned_strategies.length ?? 0}
+                    </strong>
+                    <span className="sub mono">
+                      {benchmarkReport && benchmarkReport.pruned_strategies.length > 0
+                        ? benchmarkReport.pruned_strategies.join(", ")
+                        : "No strategies disabled"}
+                    </span>
+                  </div>
+
+                  <div className="bench-summary-pill">
+                    <span className="label">Failures</span>
+                    <strong className={`mono ${(benchmarkReport?.failures.length ?? 0) > 0 ? "neg" : "pos"}`}>
+                      {benchmarkReport?.failures.length ?? 0}
+                    </strong>
+                    <span className="sub mono">
+                      {(benchmarkReport?.failures.length ?? 0) > 0 ? "See failure diagnostics" : "Clean batch"}
+                    </span>
+                  </div>
+                </div>
+
+                {/* Desktop OOS Leaderboard Table */}
+                <div className="table-wrap bench-desktop-table">
+                  <table>
+                    <thead>
+                      <tr>
+                        <th>Rank</th>
+                        <th>Strategy</th>
+                        <th>Verdict</th>
+                        <th>Avg OOS Sharpe</th>
+                        <th>Win Rate</th>
+                        <th>Profit Factor</th>
+                        <th>Return %</th>
+                        <th>Max DD %</th>
+                        <th>Pass Rate</th>
+                        <th>Trades</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {sortedLeaderboard.map((row) => {
+                        const isSelected = selectedBenchStrategy === row.strategy_id;
+                        return (
+                          <tr
+                            key={row.strategy_id}
+                            className={`clickable-row ${isSelected ? "selected-row" : ""}`}
+                            onClick={() => {
+                              setSelectedBenchStrategy((prev) =>
+                                prev === row.strategy_id ? null : row.strategy_id
+                              );
+                              setBenchDetailTab("pairs");
+                            }}
+                            title={`${row.verdict_reason} — Click to filter pair results`}
+                          >
+                            <td className="mono">
+                              <strong>#{row.rank}</strong>
+                            </td>
+                            <td>
+                              <div className="bench-strategy-cell">
+                                <strong>{row.strategy_name || row.strategy_id}</strong>
+                                <div className="bench-strategy-sub">
+                                  <span className="mono muted">{row.strategy_id}</span>
+                                  {row.pruned && <span className="tag tag-crimson">PRUNED</span>}
+                                  {!row.pruned && !row.enabled && <span className="tag">PAUSED</span>}
+                                  {row.prune_blocked_by_floor && (
+                                    <span className="tag tag-amber" title="Kept active by >= 2 safety floor">
+                                      FLOOR &gt;= 2
+                                    </span>
+                                  )}
+                                </div>
+                              </div>
+                            </td>
+                            <td>
+                              <span className={verdictBadgeClass(row.verdict)} title={row.verdict_reason}>
+                                {String(row.verdict).toUpperCase()}
+                              </span>
+                            </td>
+                            <td className={`mono ${row.avg_oos_sharpe >= 0 ? "pos" : "neg"}`}>
+                              {row.avg_oos_sharpe.toFixed(2)}
+                            </td>
+                            <td className="mono">{(row.avg_oos_win_rate * 100).toFixed(1)}%</td>
+                            <td className="mono">{row.avg_oos_profit_factor.toFixed(2)}</td>
+                            <td
+                              className={`mono ${row.avg_oos_return_pct >= 0 ? "pos" : "neg"}`}
+                              title={`Total OOS Return across pairs: ${row.total_oos_return_pct >= 0 ? "+" : ""}${row.total_oos_return_pct.toFixed(2)}%`}
+                            >
+                              {row.avg_oos_return_pct >= 0 ? "+" : ""}
+                              {row.avg_oos_return_pct.toFixed(2)}%
+                            </td>
+                            <td className={`mono ${row.max_oos_drawdown_pct > 15 ? "warn" : ""}`}>
+                              {row.max_oos_drawdown_pct.toFixed(2)}%
+                            </td>
+                            <td className="mono">
+                              {(row.pass_rate * 100).toFixed(0)}%{" "}
+                              <span className="muted">
+                                ({row.pass_count}/{row.tested_count})
+                              </span>
+                            </td>
+                            <td className="mono">{row.total_oos_trades}</td>
+                          </tr>
+                        );
+                      })}
+                    </tbody>
+                  </table>
+                </div>
+
+                {/* Mobile OOS Leaderboard Cards */}
+                <div className="bench-mobile-cards">
+                  {sortedLeaderboard.map((row) => {
+                    const isSelected = selectedBenchStrategy === row.strategy_id;
+                    return (
+                      <div
+                        key={row.strategy_id}
+                        className={`bench-mobile-card ${isSelected ? "selected" : ""}`}
+                        onClick={() => {
+                          setSelectedBenchStrategy((prev) => (prev === row.strategy_id ? null : row.strategy_id));
+                          setBenchDetailTab("pairs");
+                        }}
+                      >
+                        <div className="bench-mobile-card-head">
+                          <div style={{ minWidth: 0 }}>
+                            <div className="row" style={{ gap: 6, flexWrap: "wrap" }}>
+                              <span className="mono sky">
+                                <strong>#{row.rank}</strong>
+                              </span>
+                              <strong style={{ fontSize: 13 }}>{row.strategy_name || row.strategy_id}</strong>
+                            </div>
+                            <div className="bench-strategy-sub" style={{ marginTop: 3 }}>
+                              <span className="mono muted">{row.strategy_id}</span>
+                              {row.pruned && <span className="tag tag-crimson">PRUNED</span>}
+                              {row.prune_blocked_by_floor && <span className="tag tag-amber">FLOOR &gt;= 2</span>}
+                            </div>
+                          </div>
+                          <span className={verdictBadgeClass(row.verdict)}>
+                            {String(row.verdict).toUpperCase()}
+                          </span>
+                        </div>
+
+                        <div className="bench-mobile-stats">
+                          <div>
+                            <span className="label">Avg Sharpe</span>
+                            <span className={`mono ${row.avg_oos_sharpe >= 0 ? "pos" : "neg"}`}>
+                              {row.avg_oos_sharpe.toFixed(2)}
+                            </span>
+                          </div>
+                          <div>
+                            <span className="label">Win Rate</span>
+                            <span className="mono">{(row.avg_oos_win_rate * 100).toFixed(1)}%</span>
+                          </div>
+                          <div>
+                            <span className="label">Profit Factor</span>
+                            <span className="mono">{row.avg_oos_profit_factor.toFixed(2)}</span>
+                          </div>
+                          <div>
+                            <span className="label">Return %</span>
+                            <span className={`mono ${row.avg_oos_return_pct >= 0 ? "pos" : "neg"}`}>
+                              {row.avg_oos_return_pct >= 0 ? "+" : ""}
+                              {row.avg_oos_return_pct.toFixed(2)}%
+                            </span>
+                          </div>
+                          <div>
+                            <span className="label">Max DD %</span>
+                            <span className={`mono ${row.max_oos_drawdown_pct > 15 ? "warn" : ""}`}>
+                              {row.max_oos_drawdown_pct.toFixed(2)}%
+                            </span>
+                          </div>
+                          <div>
+                            <span className="label">Pass Rate</span>
+                            <span className="mono">
+                              {(row.pass_rate * 100).toFixed(0)}% ({row.pass_count}/{row.tested_count})
+                            </span>
+                          </div>
+                          <div>
+                            <span className="label">Trades</span>
+                            <span className="mono">{row.total_oos_trades}</span>
+                          </div>
+                          <div>
+                            <span className="label">Score</span>
+                            <span className="mono sky">{row.composite_score.toFixed(1)}</span>
+                          </div>
+                        </div>
+
+                        {row.verdict_reason && (
+                          <div className="muted" style={{ fontSize: 11, marginTop: 6 }}>
+                            {row.verdict_reason}
+                          </div>
+                        )}
+                      </div>
+                    );
+                  })}
+                </div>
+
+                {/* Expandable Per-Pair / Skipped / Failure Details */}
+                <div className="bench-details-bar">
+                  <div className="pill-tabs pill-tabs-scroll">
+                    <button
+                      type="button"
+                      className={`pill-tab ${benchDetailTab === "pairs" ? "active" : ""}`}
+                      onClick={() => setBenchDetailTab("pairs")}
+                    >
+                      Per-Pair Breakdown ({filteredPairs.length})
+                    </button>
+                    <button
+                      type="button"
+                      className={`pill-tab ${benchDetailTab === "skipped" ? "active" : ""}`}
+                      onClick={() => setBenchDetailTab("skipped")}
+                    >
+                      Skipped &lt;120 Bars ({benchmarkReport?.skipped_symbols.length ?? 0})
+                    </button>
+                    <button
+                      type="button"
+                      className={`pill-tab ${benchDetailTab === "failures" ? "active" : ""}`}
+                      onClick={() => setBenchDetailTab("failures")}
+                    >
+                      Failures ({benchmarkReport?.failures.length ?? 0})
+                    </button>
+                    {benchDetailTab !== "none" && (
+                      <button
+                        type="button"
+                        className="pill-tab"
+                        onClick={() => setBenchDetailTab("none")}
+                      >
+                        Collapse
+                      </button>
+                    )}
+                  </div>
+
+                  {selectedBenchStrategy && (
+                    <button
+                      type="button"
+                      className="btn btn-sm"
+                      onClick={() => setSelectedBenchStrategy(null)}
+                    >
+                      Clear Filter: {selectedBenchStrategy} ×
+                    </button>
+                  )}
+                </div>
+
+                {benchDetailTab === "pairs" && (
+                  <div className="table-wrap" style={{ maxHeight: 260, overflowY: "auto" }}>
+                    {filteredPairs.length === 0 ? (
+                      <div className="muted" style={{ padding: 10 }}>
+                        No completed pair evaluations to display.
+                      </div>
+                    ) : (
+                      <table>
+                        <thead>
+                          <tr>
+                            <th>Strategy</th>
+                            <th>Symbol</th>
+                            <th>Asset</th>
+                            <th>Bars</th>
+                            <th>Gate</th>
+                            <th>OOS Sharpe</th>
+                            <th>Return %</th>
+                            <th>Max DD %</th>
+                            <th>Win Rate</th>
+                            <th>PF</th>
+                            <th>WFE</th>
+                            <th>Trades</th>
+                          </tr>
+                        </thead>
+                        <tbody>
+                          {filteredPairs.map((p) => (
+                            <tr key={`${p.strategy_id}-${p.symbol}-${p.run_id}`}>
+                              <td className="mono">{p.strategy_id}</td>
+                              <td className="mono">
+                                <strong>{p.symbol}</strong>
+                              </td>
+                              <td className="mono muted">{p.asset_class}</td>
+                              <td className="mono">{p.bar_count}</td>
+                              <td>
+                                <span className={`tag ${p.passes_gate ? "tag-emerald" : "tag-crimson"}`}>
+                                  {p.passes_gate ? "PASS" : "FAIL"}
+                                </span>
+                              </td>
+                              <td className={`mono ${p.oos_sharpe >= 0 ? "pos" : "neg"}`}>
+                                {p.oos_sharpe.toFixed(2)}
+                              </td>
+                              <td className={`mono ${p.oos_return_pct >= 0 ? "pos" : "neg"}`}>
+                                {p.oos_return_pct >= 0 ? "+" : ""}
+                                {p.oos_return_pct.toFixed(2)}%
+                              </td>
+                              <td className="mono">{p.oos_max_drawdown_pct.toFixed(2)}%</td>
+                              <td className="mono">{(p.oos_win_rate * 100).toFixed(1)}%</td>
+                              <td className="mono">{p.oos_profit_factor.toFixed(2)}</td>
+                              <td className="mono">{p.wfe.toFixed(2)}</td>
+                              <td className="mono">{p.oos_trade_count}</td>
+                            </tr>
+                          ))}
+                        </tbody>
+                      </table>
+                    )}
+                  </div>
+                )}
+
+                {benchDetailTab === "skipped" && (
+                  <div className="table-wrap" style={{ maxHeight: 220, overflowY: "auto" }}>
+                    {(benchmarkReport?.skipped_symbols.length ?? 0) === 0 ? (
+                      <div className="muted" style={{ padding: 10 }}>
+                        All requested symbols met the &gt;= 120 bar minimum.
+                      </div>
+                    ) : (
+                      <table>
+                        <thead>
+                          <tr>
+                            <th>Symbol</th>
+                            <th>Available Bars</th>
+                            <th>Required Bars</th>
+                            <th>Reason</th>
+                          </tr>
+                        </thead>
+                        <tbody>
+                          {benchmarkReport?.skipped_symbols.map((sk) => (
+                            <tr key={sk.symbol}>
+                              <td className="mono">
+                                <strong>{sk.symbol}</strong>
+                              </td>
+                              <td className="mono warn">{sk.bar_count}</td>
+                              <td className="mono">{sk.required_bars}</td>
+                              <td className="muted">{sk.reason}</td>
+                            </tr>
+                          ))}
+                        </tbody>
+                      </table>
+                    )}
+                  </div>
+                )}
+
+                {benchDetailTab === "failures" && (
+                  <div className="table-wrap" style={{ maxHeight: 220, overflowY: "auto" }}>
+                    {(benchmarkReport?.failures.length ?? 0) === 0 ? (
+                      <div className="muted" style={{ padding: 10 }}>
+                        Zero strategy/symbol evaluation failures recorded.
+                      </div>
+                    ) : (
+                      <table>
+                        <thead>
+                          <tr>
+                            <th>Strategy</th>
+                            <th>Symbol</th>
+                            <th>Asset</th>
+                            <th>Error Type</th>
+                            <th>Detail</th>
+                          </tr>
+                        </thead>
+                        <tbody>
+                          {benchmarkReport?.failures.map((f, idx) => (
+                            <tr key={`${f.strategy_id}-${f.symbol}-${idx}`}>
+                              <td className="mono">{f.strategy_id}</td>
+                              <td className="mono">{f.symbol}</td>
+                              <td className="mono muted">{f.asset_class}</td>
+                              <td className="mono neg">{f.error_type}</td>
+                              <td className="muted">{f.error}</td>
+                            </tr>
+                          ))}
+                        </tbody>
+                      </table>
+                    )}
+                  </div>
+                )}
+              </>
+            )}
+          </div>
+        </section>
+      )}
+
       {/* Live Strategy Signals */}
       <section className="panel">
         <div className="panel-header">
           <h2 className="panel-title">Strategy Signal Scanner</h2>
-          <button className="btn btn-sm" onClick={loadAll}>
+          <button className="btn btn-sm" onClick={() => void loadAll()}>
             Refresh Signals
           </button>
         </div>
