@@ -43,7 +43,7 @@ export const ENV_GROUPS: SettingsGroupMeta[] = [
   { id: "engine", title: "Engine & Market Feed", subtitle: "Execution broker, candle interval, and quote timing" },
   { id: "autonomy", title: "Autonomy & Strategy Reviews", subtitle: "Startup recovery, automated loop, and rolling strategy scorecards" },
   { id: "stops", title: "Position Sizing & Dynamic Stops", subtitle: "ATR stop/target multipliers, TP1 profit locks, and Kelly sizing" },
-  { id: "guardrails", title: "Risk Guardrails & Compliance", subtitle: "Drawdown kill-switch, portfolio heat, PDT & cash settlement" },
+  { id: "guardrails", title: "Risk Guardrails & Compliance", subtitle: "Drawdown kill-switch, portfolio heat, and cash settlement" },
   { id: "assets", title: "Crypto, Futures & Options Rules", subtitle: "Per-asset compliance, margin limits, EOD flatten & option filters" },
   { id: "alert_rules", title: "Alert Triggers & Thresholds", subtitle: "PnL & drawdown cutoffs that trigger out-of-band notifications" },
 ];
@@ -161,7 +161,7 @@ export const SETTING_UI_MAP: Record<string, SettingUiMeta> = {
     presets: [
       { label: "$1K Small", value: "1000.0" },
       { label: "$5K Growth", value: "5000" },
-      { label: "$25K PDT", value: "25000" },
+      { label: "$25K Active", value: "25000" },
       { label: "$100K Pro", value: "100000" },
     ],
   },
@@ -431,12 +431,6 @@ export const SETTING_UI_MAP: Record<string, SettingUiMeta> = {
       { label: "Cash (T+1)", value: "cash" },
       { label: "Margin", value: "margin" },
     ],
-  },
-  MERIDIAN_PDT_GUARD: {
-    label: "PDT Day-Trade Guard (<$25K)",
-    workspace: "environment",
-    group: "guardrails",
-    control: "toggle",
   },
   MERIDIAN_GFV_GUARD: {
     label: "Cash T+1 Settlement Guard",

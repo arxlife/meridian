@@ -347,7 +347,7 @@ export const TopBar: React.FC<TopBarProps> = ({
                   ? "$1K · Balance"
                   : accountProfile === "growth_5k"
                     ? "$5K · Balance"
-                    : accountProfile === "pdt_25k"
+                    : accountProfile === "active_25k"
                       ? "$25K · Balance"
                       : "Balance / Reset"}
               </span>
@@ -356,7 +356,7 @@ export const TopBar: React.FC<TopBarProps> = ({
                   ? "$1K"
                   : accountProfile === "growth_5k"
                     ? "$5K"
-                    : accountProfile === "pdt_25k"
+                    : accountProfile === "active_25k"
                       ? "$25K"
                       : "Bal"}
               </span>
@@ -457,7 +457,7 @@ export const TopBar: React.FC<TopBarProps> = ({
                 {[
                   { id: "small_1k", cap: "1000", label: "$1K Small" },
                   { id: "growth_5k", cap: "5000", label: "$5K Growth" },
-                  { id: "pdt_25k", cap: "25000", label: "$25K PDT" },
+                  { id: "active_25k", cap: "25000", label: "$25K Active" },
                   { id: "pro_100k", cap: "100000", label: "$100K Pro" },
                 ].map((tier) => (
                   <button

@@ -636,18 +636,18 @@ def test_options_endpoints_and_portfolio_greeks(client: TestClient):
 
 
 # ---------------------------------------------------------------------------
-# 4. Compliance Guards (PDT & T+1 Cash GFV) & Universal Live Broker Stop Sync
+# 4. Compliance Guards (Unrestricted Day Trading & T+1 Cash GFV) & Universal Live Broker Stop Sync
 # ---------------------------------------------------------------------------
 
 
-def test_compliance_pdt_cash_gfv_and_universal_live_stop_sync(tmp_path):
+def test_compliance_day_trade_eligibility_cash_gfv_and_universal_live_stop_sync(tmp_path):
     now = datetime(2026, 12, 3, 15, 0, tzinfo=timezone.utc)
     now_iso = now.isoformat()
 
-    # A) Margin < $25k PDT guard: 3 same-day equity/option trades -> 4th same-day close blocked; crypto allowed
-    db_pdt = Database(tmp_path / "pdt.db")
-    for idx in range(3):
-        db_pdt.save_trade_journal_entry(
+    # A) Small margin account ($1,000) with multiple same-day round trips remains unrestricted for day trades
+    db_margin = Database(tmp_path / "margin_day_trades.db")
+    for idx in range(5):
+        db_margin.save_trade_journal_entry(
             {
                 "trade_id": f"dt-{idx}",
                 "symbol": "NVDA",
@@ -663,16 +663,16 @@ def test_compliance_pdt_cash_gfv_and_universal_live_stop_sync(tmp_path):
                 "closed_at": now_iso,
             }
         )
-    guard_margin = ComplianceGuard(Settings(account_type="margin", pdt_guard_enabled=True), db=db_pdt)
+    guard_margin = ComplianceGuard(Settings(account_type="margin"), db=db_margin)
     acct_small = AccountSnapshot(
         broker="paper",
-        equity=5_000.0,
-        cash=5_000.0,
-        buying_power=5_000.0,
+        equity=1_000.0,
+        cash=1_000.0,
+        buying_power=1_000.0,
         realized_pnl=0.0,
         unrealized_pnl=0.0,
         day_pnl=0.0,
-        day_start_equity=5_000.0,
+        day_start_equity=1_000.0,
         drawdown_pct=0.0,
         gross_exposure=0.0,
         leverage=0.0,
@@ -688,6 +688,16 @@ def test_compliance_pdt_cash_gfv_and_universal_live_stop_sync(tmp_path):
         opened_at=now_iso,
         updated_at=now_iso,
     )
+    open_opt_today = Position(
+        symbol="SPY261218C00585000",
+        asset_class=AssetClass.OPTIONS,
+        qty=1.0,
+        side="long",
+        avg_entry_price=3.50,
+        market_price=4.10,
+        opened_at=now_iso,
+        updated_at=now_iso,
+    )
     open_btc_today = Position(
         symbol="BTC-USD",
         asset_class=AssetClass.CRYPTO,
@@ -698,7 +708,7 @@ def test_compliance_pdt_cash_gfv_and_universal_live_stop_sync(tmp_path):
         opened_at=now_iso,
         updated_at=now_iso,
     )
-    res_pdt = guard_margin.check_order_compliance(
+    res_eq = guard_margin.check_order_compliance(
         symbol="SPY",
         asset_class=AssetClass.EQUITY,
         side=OrderSide.SELL,
@@ -707,8 +717,18 @@ def test_compliance_pdt_cash_gfv_and_universal_live_stop_sync(tmp_path):
         positions=[open_eq_today],
         now_utc=now,
     )
-    assert res_pdt.allowed is False
-    assert res_pdt.code == "pdt_limit_reached"
+    assert res_eq.allowed is True
+
+    res_opt = guard_margin.check_order_compliance(
+        symbol="SPY261218C00585000",
+        asset_class=AssetClass.OPTIONS,
+        side=OrderSide.SELL,
+        order_notional=410.0,
+        account=acct_small,
+        positions=[open_opt_today],
+        now_utc=now,
+    )
+    assert res_opt.allowed is True
 
     res_crypto = guard_margin.check_order_compliance(
         symbol="BTC-USD",
@@ -720,6 +740,17 @@ def test_compliance_pdt_cash_gfv_and_universal_live_stop_sync(tmp_path):
         now_utc=now,
     )
     assert res_crypto.allowed is True
+
+    snap = guard_margin.readiness_snapshot(
+        account=acct_small,
+        positions=[open_eq_today],
+        active_broker="paper",
+        market_data_mode="live",
+        now_utc=now,
+    )
+    assert "day_trades_5d" not in snap
+    assert "pdt_limit" not in snap
+    assert "pdt" not in str(snap).lower()
 
     # B) Cash T+1 Good Faith Violation (GFV) guard
     db_cash = Database(tmp_path / "cash.db")

@@ -690,8 +690,6 @@ export interface ComplianceReadiness {
   cash: number;
   settled_cash: number;
   unsettled_cash_t1: number;
-  day_trades_5d: number;
-  pdt_limit?: number | null;
   active_broker: string;
   market_data_mode: string;
   cme_session: {

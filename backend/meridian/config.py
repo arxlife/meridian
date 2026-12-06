@@ -93,8 +93,7 @@ class Settings:
     notify_drawdown_warn_pct: float = 0.025
 
     # US Compliance & Multi-Asset Readiness
-    account_type: str = "cash"  # "cash" (T+1, no PDT) | "margin" (PDT < $25k)
-    pdt_guard_enabled: bool = True
+    account_type: str = "margin"  # "margin" (unlimited day trades at all account sizes) | "cash" (T+1 settled cash)
     gfv_guard_enabled: bool = True
     crypto_allow_short: bool = False
     crypto_prefer_maker_limit: bool = True
@@ -177,8 +176,7 @@ class Settings:
             notify_big_win_usd=_env_float("MERIDIAN_NOTIFY_BIG_WIN_USD", 20.0, getenv),
             notify_big_loss_usd=_env_float("MERIDIAN_NOTIFY_BIG_LOSS_USD", 15.0, getenv),
             notify_drawdown_warn_pct=_env_float("MERIDIAN_NOTIFY_DRAWDOWN_WARN_PCT", 0.025, getenv),
-            account_type=_env_str("MERIDIAN_ACCOUNT_TYPE", "cash", getenv).lower(),
-            pdt_guard_enabled=_env_bool("MERIDIAN_PDT_GUARD", True, getenv),
+            account_type=_env_str("MERIDIAN_ACCOUNT_TYPE", "margin", getenv).lower(),
             gfv_guard_enabled=_env_bool("MERIDIAN_GFV_GUARD", True, getenv),
             crypto_allow_short=_env_bool("MERIDIAN_CRYPTO_ALLOW_SHORT", False, getenv),
             crypto_prefer_maker_limit=_env_bool("MERIDIAN_CRYPTO_MAKER_LIMIT", True, getenv),

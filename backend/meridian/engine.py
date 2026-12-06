@@ -69,7 +69,7 @@ ACCOUNT_PROFILES: dict[str, dict[str, Any]] = {
         "initial_capital": 1_000.0,
         "vars": {
             "MERIDIAN_INITIAL_CAPITAL": "1000.0",
-            "MERIDIAN_ACCOUNT_TYPE": "cash",
+            "MERIDIAN_ACCOUNT_TYPE": "margin",
             "MERIDIAN_RISK_PER_TRADE_PCT": "0.015",
             "MERIDIAN_ATR_SL_MULT": "2.2",
             "MERIDIAN_ATR_TP_MULT": "4.0",
@@ -92,7 +92,7 @@ ACCOUNT_PROFILES: dict[str, dict[str, Any]] = {
         "initial_capital": 5_000.0,
         "vars": {
             "MERIDIAN_INITIAL_CAPITAL": "5000.0",
-            "MERIDIAN_ACCOUNT_TYPE": "cash",
+            "MERIDIAN_ACCOUNT_TYPE": "margin",
             "MERIDIAN_RISK_PER_TRADE_PCT": "0.0125",
             "MERIDIAN_ATR_SL_MULT": "2.2",
             "MERIDIAN_ATR_TP_MULT": "4.0",
@@ -110,8 +110,8 @@ ACCOUNT_PROFILES: dict[str, dict[str, Any]] = {
             "MERIDIAN_MIN_ORDER_NOTIONAL": "25.0",
         },
     },
-    "pdt_25k": {
-        "label": "$25K PDT",
+    "active_25k": {
+        "label": "$25K Active",
         "initial_capital": 25_000.0,
         "vars": {
             "MERIDIAN_INITIAL_CAPITAL": "25000.0",
@@ -197,7 +197,6 @@ _VAULT_SETTINGS_MAP: dict[str, tuple[str, Callable[[str], Any]]] = {
     "MERIDIAN_NOTIFY_BIG_LOSS_USD": ("notify_big_loss_usd", lambda v: float(v.strip())),
     "MERIDIAN_NOTIFY_DRAWDOWN_WARN_PCT": ("notify_drawdown_warn_pct", lambda v: float(v.strip())),
     "MERIDIAN_ACCOUNT_TYPE": ("account_type", lambda v: v.strip().lower()),
-    "MERIDIAN_PDT_GUARD": ("pdt_guard_enabled", lambda v: v.strip().lower() in {"1", "true", "yes", "on"}),
     "MERIDIAN_GFV_GUARD": ("gfv_guard_enabled", lambda v: v.strip().lower() in {"1", "true", "yes", "on"}),
     "MERIDIAN_CRYPTO_ALLOW_SHORT": ("crypto_allow_short", lambda v: v.strip().lower() in {"1", "true", "yes", "on"}),
     "MERIDIAN_CRYPTO_MAKER_LIMIT": ("crypto_prefer_maker_limit", lambda v: v.strip().lower() in {"1", "true", "yes", "on"}),
@@ -318,7 +317,7 @@ class MeridianEngine:
             self.account_profile = saved_profile
         else:
             eq_seed = float(self.settings.initial_capital)
-            self.account_profile = "small_1k" if eq_seed <= 2500 else ("growth_5k" if eq_seed <= 12_000 else ("pdt_25k" if eq_seed <= 50_000 else "pro_100k"))
+            self.account_profile = "small_1k" if eq_seed <= 2500 else ("growth_5k" if eq_seed <= 12_000 else ("active_25k" if eq_seed <= 50_000 else "pro_100k"))
         saved_auto = self.db.get_state("autonomy_config")
         self.autonomy_cfg = AutonomyConfig(**saved_auto) if isinstance(saved_auto, dict) else AutonomyConfig()
 
@@ -1574,11 +1573,11 @@ class MeridianEngine:
                     )
                     if not comp.allowed:
                         for s, _, g in win_sigs:
-                            g.append({"gate": "compliance_pdt_gfv", "passed": False, "detail": comp.reason})
+                            g.append({"gate": "compliance_check", "passed": False, "detail": comp.reason})
                             self._update_signal_audit(s, g, "blocked", comp.reason, confluence_votes=n_votes)
                         continue
                     for _, _, g in win_sigs:
-                        g.append({"gate": "compliance_pdt_gfv", "passed": True, "detail": comp.reason})
+                        g.append({"gate": "compliance_check", "passed": True, "detail": comp.reason})
 
                     raw_sl = sizing.stop_loss
                     if best_signal.stop_loss is not None:
@@ -2016,7 +2015,7 @@ class MeridianEngine:
                         positions=positions,
                         broker_id=adapter.adapter_id,
                     )
-                    gates.append({"gate": "compliance_pdt_gfv", "passed": comp.allowed, "detail": comp.reason})
+                    gates.append({"gate": "compliance_check", "passed": comp.allowed, "detail": comp.reason})
                     if not comp.allowed:
                         status = "blocked"
                         reason = comp.reason

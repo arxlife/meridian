@@ -1,9 +1,9 @@
-"""Regulatory compliance and asset-class safety guards (PDT, T+1 GFV, Spot Short, Futures Session)."""
+"""Regulatory compliance and asset-class safety guards (T+1 GFV, Spot Short, Futures Session)."""
 
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from datetime import datetime, timedelta, timezone
+from datetime import datetime
 from typing import Any, Optional
 
 from meridian.config import Settings
@@ -21,45 +21,11 @@ class ComplianceResult:
 
 
 class ComplianceGuard:
-    """Enforces US Pattern Day Trader, T+1 cash settlement GFV, spot-crypto short, and CME margin rules."""
+    """Enforces T+1 cash settlement GFV, spot-crypto short, and CME margin rules; all account sizes are eligible for day trades."""
 
     def __init__(self, settings: Settings, db: Optional[Database] = None) -> None:
         self.settings = settings
         self.db = db
-
-    @staticmethod
-    def _last_5_business_dates_et(now_utc: Optional[datetime] = None) -> set[str]:
-        now_et = now_utc.astimezone(ET_ZONE) if now_utc else datetime.now(ET_ZONE)
-        dates: set[str] = set()
-        cursor = now_et.date()
-        while len(dates) < 5:
-            if cursor.weekday() < 5:
-                dates.add(cursor.isoformat())
-            cursor = cursor - timedelta(days=1)
-        return dates
-
-    def count_recent_day_trades(self, now_utc: Optional[datetime] = None) -> int:
-        if self.db is None:
-            return 0
-        valid_dates = self._last_5_business_dates_et(now_utc)
-        rows = self.db.list_trade_journal(limit=400)
-        seen_day_keys: set[str] = set()
-        for row in rows:
-            ac = str(row.get("asset_class", "equity")).lower()
-            if ac not in {"equity", "options"}:
-                continue
-            try:
-                opened_et = datetime.fromisoformat(str(row["opened_at"])).astimezone(ET_ZONE).date()
-                closed_et = datetime.fromisoformat(str(row["closed_at"])).astimezone(ET_ZONE).date()
-            except Exception:
-                continue
-            if opened_et == closed_et and closed_et.isoformat() in valid_dates:
-                # Group partial scale-outs on the same parent trade ID so TP1 + runner count as 1 round trip
-                parent_id = str(row.get("trade_id", ""))
-                if parent_id.endswith("-tp1"):
-                    parent_id = parent_id[:-4]
-                seen_day_keys.add(parent_id or f"{row.get('symbol')}:{opened_et.isoformat()}")
-        return len(seen_day_keys)
 
     def compute_unsettled_cash(self, now_utc: Optional[datetime] = None) -> float:
         """Estimate unsettled equity/option sale proceeds awaiting T+1 settlement."""
@@ -112,7 +78,7 @@ class ComplianceGuard:
                     reason=f"Spot crypto shorting disabled for {sym_up} (set crypto_allow_short=True on margin only)",
                     details={"symbol": sym_up, "crypto_allow_short": self.settings.crypto_allow_short},
                 )
-            return ComplianceResult(allowed=True, code="crypto_exempt_ok", reason="Crypto exempt from PDT/T+1")
+            return ComplianceResult(allowed=True, code="crypto_exempt_ok", reason="Crypto exempt from T+1 settlement")
 
         # 2) Futures Session Halt, EOD Intraday Margin Lock & Margin Validation
         if asset_class == AssetClass.FUTURES:
@@ -141,32 +107,13 @@ class ComplianceGuard:
                     ),
                     details={"overnight_margin": spec.overnight_margin, **session},
                 )
-            return ComplianceResult(allowed=True, code="futures_ok", reason="Futures exempt from PDT")
+            return ComplianceResult(allowed=True, code="futures_ok", reason="Futures session and margin checks passed")
 
-        # 3) US Equities & Options Compliance (PDT < $25k margin OR T+1 GFV on cash accounts)
+        # 3) US Equities & Options Compliance (all account sizes eligible for day trades; T+1 GFV applies only on cash accounts)
         if asset_class in {AssetClass.EQUITY, AssetClass.OPTIONS}:
-            acct_type = (self.settings.account_type or "cash").strip().lower()
-            now_et = now_utc.astimezone(ET_ZONE) if now_utc else datetime.now(ET_ZONE)
+            acct_type = (self.settings.account_type or "margin").strip().lower()
 
-            if acct_type == "margin":
-                if account.equity < 25_000.0 and self.settings.pdt_guard_enabled:
-                    day_trades = self.count_recent_day_trades(now_utc)
-                    # Closing a position opened today triggers a day trade
-                    if is_reducing and existing is not None:
-                        try:
-                            opened_et = datetime.fromisoformat(existing.opened_at).astimezone(ET_ZONE).date()
-                        except Exception:
-                            opened_et = None
-                        if opened_et == now_et.date() and day_trades >= 3:
-                            return ComplianceResult(
-                                allowed=False,
-                                code="pdt_limit_reached",
-                                reason=(
-                                    f"PDT guard: {day_trades}/3 day trades used in 5 business days on margin equity ${account.equity:,.0f} (< $25,000)"
-                                ),
-                                details={"day_trades_5d": day_trades, "limit": 3, "account_type": acct_type},
-                            )
-            else:
+            if acct_type == "cash":
                 # Cash account: prevent Good Faith Violations by verifying T+1 settled cash for buys
                 if not is_reducing and order_side == OrderSide.BUY and self.settings.gfv_guard_enabled:
                     unsettled = self.compute_unsettled_cash(now_utc)
@@ -195,8 +142,7 @@ class ComplianceGuard:
         market_data_mode: str,
         now_utc: Optional[datetime] = None,
     ) -> dict[str, Any]:
-        acct_type = (self.settings.account_type or "cash").strip().lower()
-        day_trades = self.count_recent_day_trades(now_utc)
+        acct_type = (self.settings.account_type or "margin").strip().lower()
         unsettled = self.compute_unsettled_cash(now_utc)
         settled_cash = max(0.0, round(account.cash - unsettled, 2))
         cme_sess = cme_session_status(now_utc, self.settings.futures_flatten_mins_before_close)
@@ -205,16 +151,11 @@ class ComplianceGuard:
         es_spec = get_futures_spec("ES")
         mes_contract = resolve_futures_contract("MES", now_utc)
 
-        pdt_applies = acct_type == "margin" and account.equity < 25_000.0
         eq_status = "ready"
         eq_note = (
-            f"Cash account (no PDT; settled cash ${settled_cash:,.2f} / T+1 unsettled ${unsettled:,.2f})"
+            f"Cash account (settled cash ${settled_cash:,.2f} / T+1 unsettled ${unsettled:,.2f}; day trades eligible with settled cash)"
             if acct_type == "cash"
-            else (
-                f"Margin <$25K: {day_trades}/3 day trades used in 5d"
-                if pdt_applies
-                else f"Margin >=$25K: unlimited day trades (${account.equity:,.0f})"
-            )
+            else f"Margin account: unlimited day trades eligible at all account sizes (${account.equity:,.0f} equity)"
         )
 
         crypto_status = "ready"
@@ -236,8 +177,6 @@ class ComplianceGuard:
             "cash": round(account.cash, 2),
             "settled_cash": settled_cash,
             "unsettled_cash_t1": unsettled,
-            "day_trades_5d": day_trades,
-            "pdt_limit": 3 if pdt_applies else None,
             "active_broker": active_broker,
             "market_data_mode": market_data_mode,
             "cme_session": cme_sess,

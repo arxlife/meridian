@@ -715,14 +715,12 @@ export const AutonomyView: React.FC<AutonomyViewProps> = ({ onRefresh, onNotify,
             <h2 className="panel-title">Multi-Asset Readiness &amp; Compliance Guardrails</h2>
             <div className="row" style={{ gap: 8, fontSize: 11 }}>
               <span className="tag tag-sky mono">ACCT: {readiness.account_type.toUpperCase()}</span>
-              <span className="tag mono">SETTLED: ${readiness.settled_cash.toFixed(0)}</span>
-              {readiness.unsettled_cash_t1 > 0 && (
-                <span className="tag tag-amber mono">T+1 UNSETTLED: ${readiness.unsettled_cash_t1.toFixed(0)}</span>
+              <span className="tag tag-emerald mono">DAY TRADES: ALL SIZES</span>
+              {readiness.account_type === "cash" && (
+                <span className="tag mono">SETTLED: ${readiness.settled_cash.toFixed(0)}</span>
               )}
-              {readiness.pdt_limit != null && (
-                <span className={`tag mono ${readiness.day_trades_5d >= readiness.pdt_limit ? "tag-crimson" : "tag-emerald"}`}>
-                  PDT: {readiness.day_trades_5d}/{readiness.pdt_limit} (5D)
-                </span>
+              {readiness.account_type === "cash" && readiness.unsettled_cash_t1 > 0 && (
+                <span className="tag tag-amber mono">T+1 UNSETTLED: ${readiness.unsettled_cash_t1.toFixed(0)}</span>
               )}
             </div>
           </div>
