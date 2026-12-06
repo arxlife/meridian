@@ -244,6 +244,9 @@ class PaperAdapter(BrokerAdapter):
         high_water_mark: Optional[float],
         low_water_mark: Optional[float],
         breakeven_activated: bool,
+        partial_tp_taken: Optional[bool] = None,
+        take_profit_1: Optional[float] = None,
+        bars_held: Optional[int] = None,
     ) -> Optional[Position]:
         with self._lock:
             pos = self._positions.get(symbol.upper())
@@ -254,10 +257,35 @@ class PaperAdapter(BrokerAdapter):
             pos.high_water_mark = high_water_mark
             pos.low_water_mark = low_water_mark
             pos.breakeven_activated = breakeven_activated
+            if partial_tp_taken is not None:
+                pos.partial_tp_taken = partial_tp_taken
+            if take_profit_1 is not None:
+                pos.take_profit_1 = take_profit_1
+            if bars_held is not None:
+                pos.bars_held = int(bars_held)
             pos.updated_at = _now_iso()
             if self.db:
                 self.db.save_position(pos)
             return pos
+
+    def _compute_tp1(
+        self,
+        fill_px: float,
+        side_dir: float,
+        init_risk: Optional[float],
+        full_tp: Optional[float],
+        asset_class: AssetClass,
+    ) -> Optional[float]:
+        if init_risk is None or init_risk <= 0.0 or self.settings.partial_tp_r <= 0.0:
+            return None
+        cand = fill_px + init_risk * self.settings.partial_tp_r if side_dir > 0 else fill_px - init_risk * self.settings.partial_tp_r
+        if full_tp is not None:
+            if side_dir > 0 and cand >= full_tp:
+                return None
+            if side_dir < 0 and cand <= full_tp:
+                return None
+        decimals = 4 if asset_class == AssetClass.FOREX else 2
+        return round(max(0.0001, cand), decimals)
 
     def _execute_fill(self, order: Order, raw_price: float) -> None:
         slip = self.settings.paper_slippage_bps / 10_000.0
@@ -281,6 +309,7 @@ class PaperAdapter(BrokerAdapter):
 
         if existing is None:
             init_risk = abs(fill_px - order.stop_loss) if order.stop_loss is not None else None
+            tp1 = self._compute_tp1(fill_px, order_dir, init_risk, order.take_profit, order.asset_class)
             pos = Position(
                 symbol=sym,
                 asset_class=order.asset_class,
@@ -294,6 +323,9 @@ class PaperAdapter(BrokerAdapter):
                 realized_pnl=0.0,
                 stop_loss=order.stop_loss,
                 take_profit=order.take_profit,
+                take_profit_1=tp1,
+                partial_tp_taken=False,
+                bars_held=0,
                 initial_risk_per_unit=init_risk,
                 trailing_atr=None,
                 high_water_mark=fill_px,
@@ -383,6 +415,8 @@ class PaperAdapter(BrokerAdapter):
                 else:
                     leftover = round(order.qty - close_qty, 6)
                     if leftover > 1e-8:
+                        flip_risk = abs(fill_px - order.stop_loss) if order.stop_loss is not None else None
+                        flip_tp1 = self._compute_tp1(fill_px, order_dir, flip_risk, order.take_profit, order.asset_class)
                         flipped = Position(
                             symbol=sym,
                             asset_class=order.asset_class,
@@ -396,7 +430,10 @@ class PaperAdapter(BrokerAdapter):
                             realized_pnl=0.0,
                             stop_loss=order.stop_loss,
                             take_profit=order.take_profit,
-                            initial_risk_per_unit=abs(fill_px - order.stop_loss) if order.stop_loss else None,
+                            take_profit_1=flip_tp1,
+                            partial_tp_taken=False,
+                            bars_held=0,
+                            initial_risk_per_unit=flip_risk,
                             high_water_mark=fill_px,
                             low_water_mark=fill_px,
                             breakeven_activated=False,
@@ -566,6 +603,43 @@ class PaperAdapter(BrokerAdapter):
                 symbol=sym,
                 side=close_side,
                 qty=pos.qty,
+                order_type=OrderType.MARKET,
+                asset_class=pos.asset_class,
+                broker=self.adapter_id,
+                strategy_id=pos.strategy_id,
+                meta={"reason": reason},
+            )
+        return await self.place_order(req)
+
+    async def partial_close_position(
+        self,
+        symbol: str,
+        fraction: float = 0.60,
+        reason: str = "risk:partial_take_profit",
+    ) -> Optional[Order]:
+        """Scale out a fraction of an open position cleanly to bank early TP1 profits."""
+        with self._lock:
+            sym = symbol.upper()
+            pos = self._positions.get(sym)
+            if not pos:
+                return None
+            frac = min(0.90, max(0.10, float(fraction)))
+            if pos.asset_class in {AssetClass.CRYPTO, AssetClass.FOREX}:
+                close_qty = round(pos.qty * frac, 4)
+                if close_qty <= 0.0 or (pos.qty - close_qty) < 0.001:
+                    return None
+            else:
+                if pos.qty < 2.0:
+                    return None
+                close_qty = float(int(round(pos.qty * frac)))
+                if close_qty < 1.0 or (pos.qty - close_qty) < 1.0:
+                    return None
+
+            close_side = OrderSide.SELL if pos.side == "long" else OrderSide.BUY
+            req = OrderRequest(
+                symbol=sym,
+                side=close_side,
+                qty=close_qty,
                 order_type=OrderType.MARKET,
                 asset_class=pos.asset_class,
                 broker=self.adapter_id,

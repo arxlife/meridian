@@ -29,7 +29,9 @@ class TrailingUpdateResult:
     high_water_mark: Optional[float]
     low_water_mark: Optional[float]
     breakeven_activated: bool
-    trigger: Optional[str]  # "stop_loss" | "take_profit" | None
+    trigger: Optional[str]  # "stop_loss" | "take_profit" | "partial_take_profit" | "stale_exit" | None
+    partial_tp_taken: bool = False
+    take_profit_1: Optional[float] = None
 
 
 @dataclass(frozen=True)
@@ -143,8 +145,9 @@ class RiskManager:
         position: Position,
         current_price: float,
         current_atr: float,
+        bars_held: int = 0,
     ) -> TrailingUpdateResult:
-        """Apply breakeven ratchet + monotonic trailing SL and check SL/TP triggers."""
+        """Apply two-stage partial take-profit, breakeven ratchet, monotonic trailing SL, and stale-trade exit."""
         entry = position.avg_entry_price
         safe_atr = max(float(current_atr), entry * 0.002)
         trail_dist = safe_atr * self.settings.trailing_atr_mult
@@ -157,56 +160,89 @@ class RiskManager:
 
         sl = position.stop_loss
         tp = position.take_profit
+        tp1 = position.take_profit_1
+        partial_done = bool(position.partial_tp_taken)
         hwm = position.high_water_mark if position.high_water_mark is not None else entry
         lwm = position.low_water_mark if position.low_water_mark is not None else entry
         be_active = position.breakeven_activated
         trigger: Optional[str] = None
+        decimals = 4 if position.asset_class == AssetClass.FOREX else 2
 
         if position.side == "long":
-            # First check if existing stop or target was breached
+            # First check if existing stop or full target was breached
             if sl is not None and current_price <= sl:
-                return TrailingUpdateResult(sl, tp, hwm, lwm, be_active, "stop_loss")
+                return TrailingUpdateResult(sl, tp, hwm, lwm, be_active, "stop_loss", partial_done, tp1)
             if tp is not None and current_price >= tp:
-                return TrailingUpdateResult(sl, tp, hwm, lwm, be_active, "take_profit")
+                return TrailingUpdateResult(sl, tp, hwm, lwm, be_active, "take_profit", partial_done, tp1)
 
             hwm = max(hwm, current_price)
-            # Breakeven trigger check
-            if not be_active and (current_price - entry) >= init_risk * self.settings.breakeven_trigger_r:
-                be_active = True
-                sl = entry if sl is None else max(sl, entry)
 
-            # Only tighten trailing stop after trade proves itself (+0.5R) or breakeven activates
-            if be_active or (hwm - entry) >= init_risk * 0.5:
-                candidate_sl = hwm - trail_dist
-                if be_active:
-                    candidate_sl = max(candidate_sl, entry)
-                if sl is None:
-                    sl = candidate_sl
-                else:
-                    sl = max(sl, candidate_sl)
+            # Stage 1 partial take-profit & profit lock above commission buffer
+            if tp1 is not None and not partial_done and current_price >= tp1:
+                partial_done = True
+                be_active = True
+                lock_px = entry + init_risk * 0.10
+                sl = lock_px if sl is None else max(sl, lock_px)
+                trigger = "partial_take_profit"
+            else:
+                # Breakeven trigger check (+0.05R commission buffer)
+                if not be_active and (current_price - entry) >= init_risk * self.settings.breakeven_trigger_r:
+                    be_active = True
+                    be_px = entry + init_risk * 0.05
+                    sl = be_px if sl is None else max(sl, be_px)
+
+                # Tighten trailing stop once trade proves itself (+0.5R) or partial/breakeven activated
+                if partial_done or be_active or (hwm - entry) >= init_risk * 0.5:
+                    candidate_sl = hwm - trail_dist
+                    if be_active:
+                        candidate_sl = max(candidate_sl, entry)
+                    sl = candidate_sl if sl is None else max(sl, candidate_sl)
+
+                # Stale-trade time stop: cut non-advancing capital locks early
+                if (
+                    self.settings.stale_trade_bars > 0
+                    and bars_held >= self.settings.stale_trade_bars
+                    and not partial_done
+                ):
+                    unr_r = (current_price - entry) / max(init_risk, 1e-9)
+                    if unr_r < 0.25:
+                        trigger = "stale_exit"
 
         else:  # short
             if sl is not None and current_price >= sl:
-                return TrailingUpdateResult(sl, tp, hwm, lwm, be_active, "stop_loss")
+                return TrailingUpdateResult(sl, tp, hwm, lwm, be_active, "stop_loss", partial_done, tp1)
             if tp is not None and current_price <= tp:
-                return TrailingUpdateResult(sl, tp, hwm, lwm, be_active, "take_profit")
+                return TrailingUpdateResult(sl, tp, hwm, lwm, be_active, "take_profit", partial_done, tp1)
 
             lwm = min(lwm, current_price)
-            if not be_active and (entry - current_price) >= init_risk * self.settings.breakeven_trigger_r:
+
+            if tp1 is not None and not partial_done and current_price <= tp1:
+                partial_done = True
                 be_active = True
-                sl = entry if sl is None else min(sl, entry)
+                lock_px = entry - init_risk * 0.10
+                sl = lock_px if sl is None else min(sl, lock_px)
+                trigger = "partial_take_profit"
+            else:
+                if not be_active and (entry - current_price) >= init_risk * self.settings.breakeven_trigger_r:
+                    be_active = True
+                    be_px = entry - init_risk * 0.05
+                    sl = be_px if sl is None else min(sl, be_px)
 
-            # Only tighten trailing stop after trade proves itself (+0.5R) or breakeven activates
-            if be_active or (entry - lwm) >= init_risk * 0.5:
-                candidate_sl = lwm + trail_dist
-                if be_active:
-                    candidate_sl = min(candidate_sl, entry)
-                if sl is None:
-                    sl = candidate_sl
-                else:
-                    sl = min(sl, candidate_sl)
+                if partial_done or be_active or (entry - lwm) >= init_risk * 0.5:
+                    candidate_sl = lwm + trail_dist
+                    if be_active:
+                        candidate_sl = min(candidate_sl, entry)
+                    sl = candidate_sl if sl is None else min(sl, candidate_sl)
 
-        decimals = 4 if position.asset_class == AssetClass.FOREX else 2
+                if (
+                    self.settings.stale_trade_bars > 0
+                    and bars_held >= self.settings.stale_trade_bars
+                    and not partial_done
+                ):
+                    unr_r = (entry - current_price) / max(init_risk, 1e-9)
+                    if unr_r < 0.25:
+                        trigger = "stale_exit"
+
         return TrailingUpdateResult(
             stop_loss=round(sl, decimals) if sl is not None else None,
             take_profit=round(tp, decimals) if tp is not None else None,
@@ -214,6 +250,8 @@ class RiskManager:
             low_water_mark=round(lwm, decimals),
             breakeven_activated=be_active,
             trigger=trigger,
+            partial_tp_taken=partial_done,
+            take_profit_1=round(tp1, decimals) if tp1 is not None else None,
         )
 
     def check_pre_trade_risk(

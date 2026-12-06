@@ -29,11 +29,14 @@ class BacktestConfig(BaseModel):
     position_size_pct: float = Field(default=0.25, gt=0.01, le=1.0)
     commission_bps: float = Field(default=2.0, ge=0.0)
     slippage_bps: float = Field(default=3.0, ge=0.0)
-    atr_sl_mult: float = Field(default=2.0, ge=0.0)
-    atr_tp_mult: float = Field(default=3.5, ge=0.0)
+    atr_sl_mult: float = Field(default=1.6, ge=0.0)
+    atr_tp_mult: float = Field(default=3.2, ge=0.0)
+    partial_tp_r: float = Field(default=0.95, ge=0.0)
+    partial_tp_fraction: float = Field(default=0.60, ge=0.0, le=0.95)
+    stale_trade_bars: int = Field(default=20, ge=0)
     use_trailing_stop: bool = True
-    trailing_atr_mult: float = Field(default=1.75, gt=0.0)
-    breakeven_trigger_r: float = Field(default=1.0, ge=0.0)
+    trailing_atr_mult: float = Field(default=1.05, gt=0.0)
+    breakeven_trigger_r: float = Field(default=0.85, ge=0.0)
     allow_short: bool = True
     limit_bars: int = Field(default=1000, ge=50, le=5000)
     params: dict[str, Any] = Field(default_factory=dict)
@@ -117,6 +120,10 @@ class BacktestEngine:
         entry_bar_idx = 0
         stop_loss: Optional[float] = None
         take_profit: Optional[float] = None
+        take_profit_1: Optional[float] = None
+        tp1_done = False
+        hwm = 0.0
+        lwm = 0.0
         init_risk = 0.0
         be_active = False
         total_fees = 0.0
@@ -128,27 +135,27 @@ class BacktestEngine:
 
         bnh_start = bars[warmup].open if bars[warmup].open > 0 else bars[warmup].close
 
-        def _close_trade(exit_px_raw: float, ts: str, bar_idx: int, reason: str) -> None:
-            nonlocal cash, pos_side, pos_qty, entry_price, stop_loss, take_profit, init_risk, be_active, total_fees
-            if pos_side is None or pos_qty <= 0:
+        def _record_partial(exit_px_raw: float, qty_close: float, ts: str, bar_idx: int, reason: str) -> None:
+            nonlocal cash, pos_qty, total_fees
+            if pos_side is None or qty_close <= 0:
                 return
             if pos_side == "long":
                 exit_px = exit_px_raw * (1.0 - slip)
-                gross_pnl = (exit_px - entry_price) * pos_qty
+                gross_pnl = (exit_px - entry_price) * qty_close
             else:
                 exit_px = exit_px_raw * (1.0 + slip)
-                gross_pnl = (entry_price - exit_px) * pos_qty
-            fee = exit_px * pos_qty * comm
+                gross_pnl = (entry_price - exit_px) * qty_close
+            fee = exit_px * qty_close * comm
             net_pnl = gross_pnl - fee
             cash += net_pnl
             total_fees += fee
-            notional_entry = entry_price * pos_qty
+            notional_entry = entry_price * qty_close
             ret_pct = (net_pnl / notional_entry * 100.0) if notional_entry > 0 else 0.0
             trades.append(
                 {
                     "trade_id": len(trades) + 1,
                     "side": pos_side,
-                    "qty": round(pos_qty, 4),
+                    "qty": round(qty_close, 4),
                     "entry_time": entry_ts,
                     "exit_time": ts,
                     "entry_idx": entry_bar_idx,
@@ -161,11 +168,18 @@ class BacktestEngine:
                     "exit_reason": reason,
                 }
             )
+            pos_qty = max(0.0, pos_qty - qty_close)
+
+        def _close_trade(exit_px_raw: float, ts: str, bar_idx: int, reason: str) -> None:
+            nonlocal pos_side, pos_qty, entry_price, stop_loss, take_profit, take_profit_1, tp1_done, init_risk, be_active
+            _record_partial(exit_px_raw, pos_qty, ts, bar_idx, reason)
             pos_side = None
             pos_qty = 0.0
             entry_price = 0.0
             stop_loss = None
             take_profit = None
+            take_profit_1 = None
+            tp1_done = False
             init_risk = 0.0
             be_active = False
 
@@ -196,47 +210,87 @@ class BacktestEngine:
                         entry_price = fill_px
                         entry_ts = bar.timestamp
                         entry_bar_idx = t
+                        hwm = fill_px
+                        lwm = fill_px
+                        tp1_done = False
                         init_risk = cur_atr * cfg.atr_sl_mult if cfg.atr_sl_mult > 0 else fill_px * 0.015
                         if want_side == "long":
                             stop_loss = round(max(0.0001, fill_px - init_risk), 4) if cfg.atr_sl_mult > 0 else None
                             take_profit = round(fill_px + cur_atr * cfg.atr_tp_mult, 4) if cfg.atr_tp_mult > 0 else None
+                            take_profit_1 = (
+                                round(fill_px + init_risk * cfg.partial_tp_r, 4)
+                                if cfg.partial_tp_r > 0 and (take_profit is None or fill_px + init_risk * cfg.partial_tp_r < take_profit)
+                                else None
+                            )
                         else:
                             stop_loss = round(fill_px + init_risk, 4) if cfg.atr_sl_mult > 0 else None
                             take_profit = round(max(0.0001, fill_px - cur_atr * cfg.atr_tp_mult), 4) if cfg.atr_tp_mult > 0 else None
+                            take_profit_1 = (
+                                round(max(0.0001, fill_px - init_risk * cfg.partial_tp_r), 4)
+                                if cfg.partial_tp_r > 0 and (take_profit is None or fill_px - init_risk * cfg.partial_tp_r > take_profit)
+                                else None
+                            )
                         be_active = False
                 pending_action = None
 
-            # 2) Check SL / TP & monotonic trailing stop
+            # 2) Check SL / partial TP1 / TP2 / stale exit & monotonic trailing stop
             if pos_side is not None:
                 bars_in_market += 1
+                held_bars = t - entry_bar_idx
                 if pos_side == "long":
                     if stop_loss is not None and bar.low <= stop_loss:
                         _close_trade(stop_loss, bar.timestamp, t, "trailing_sl" if be_active else "stop_loss")
-                    elif take_profit is not None and bar.high >= take_profit:
-                        _close_trade(take_profit, bar.timestamp, t, "take_profit")
-                    elif cfg.use_trailing_stop:
-                        if not be_active and init_risk > 0 and (bar.high - entry_price) >= init_risk * cfg.breakeven_trigger_r:
+                    else:
+                        if not tp1_done and take_profit_1 is not None and cfg.partial_tp_fraction > 0 and bar.high >= take_profit_1:
+                            p_qty = pos_qty * cfg.partial_tp_fraction
+                            _record_partial(take_profit_1, p_qty, bar.timestamp, t, "partial_take_profit")
+                            tp1_done = True
                             be_active = True
-                            stop_loss = entry_price if stop_loss is None else max(stop_loss, entry_price)
-                        trail = bar.close - cur_atr * cfg.trailing_atr_mult
-                        if be_active:
-                            trail = max(trail, entry_price)
-                        if stop_loss is None or trail > stop_loss:
-                            stop_loss = round(trail, 4)
+                            lock_sl = entry_price + init_risk * 0.10
+                            stop_loss = round(lock_sl if stop_loss is None else max(stop_loss, lock_sl), 4)
+                        if take_profit is not None and bar.high >= take_profit and pos_qty > 0:
+                            _close_trade(take_profit, bar.timestamp, t, "take_profit")
+                        elif cfg.stale_trade_bars > 0 and held_bars >= cfg.stale_trade_bars and not tp1_done and init_risk > 0 and (bar.close - entry_price) / init_risk < 0.25:
+                            _close_trade(bar.close, bar.timestamp, t, "stale_exit")
+                        elif cfg.use_trailing_stop and pos_qty > 0:
+                            hwm = max(hwm, bar.high)
+                            if not be_active and init_risk > 0 and (bar.high - entry_price) >= init_risk * cfg.breakeven_trigger_r:
+                                be_active = True
+                                lock_be = entry_price + init_risk * 0.05
+                                stop_loss = round(lock_be if stop_loss is None else max(stop_loss, lock_be), 4)
+                            if tp1_done or be_active or (init_risk > 0 and (hwm - entry_price) >= init_risk * 0.5):
+                                trail = hwm - cur_atr * cfg.trailing_atr_mult
+                                if be_active:
+                                    trail = max(trail, entry_price)
+                                if stop_loss is None or trail > stop_loss:
+                                    stop_loss = round(trail, 4)
                 else:
                     if stop_loss is not None and bar.high >= stop_loss:
                         _close_trade(stop_loss, bar.timestamp, t, "trailing_sl" if be_active else "stop_loss")
-                    elif take_profit is not None and bar.low <= take_profit:
-                        _close_trade(take_profit, bar.timestamp, t, "take_profit")
-                    elif cfg.use_trailing_stop:
-                        if not be_active and init_risk > 0 and (entry_price - bar.low) >= init_risk * cfg.breakeven_trigger_r:
+                    else:
+                        if not tp1_done and take_profit_1 is not None and cfg.partial_tp_fraction > 0 and bar.low <= take_profit_1:
+                            p_qty = pos_qty * cfg.partial_tp_fraction
+                            _record_partial(take_profit_1, p_qty, bar.timestamp, t, "partial_take_profit")
+                            tp1_done = True
                             be_active = True
-                            stop_loss = entry_price if stop_loss is None else min(stop_loss, entry_price)
-                        trail = bar.close + cur_atr * cfg.trailing_atr_mult
-                        if be_active:
-                            trail = min(trail, entry_price)
-                        if stop_loss is None or trail < stop_loss:
-                            stop_loss = round(trail, 4)
+                            lock_sl = entry_price - init_risk * 0.10
+                            stop_loss = round(lock_sl if stop_loss is None else min(stop_loss, lock_sl), 4)
+                        if take_profit is not None and bar.low <= take_profit and pos_qty > 0:
+                            _close_trade(take_profit, bar.timestamp, t, "take_profit")
+                        elif cfg.stale_trade_bars > 0 and held_bars >= cfg.stale_trade_bars and not tp1_done and init_risk > 0 and (entry_price - bar.close) / init_risk < 0.25:
+                            _close_trade(bar.close, bar.timestamp, t, "stale_exit")
+                        elif cfg.use_trailing_stop and pos_qty > 0:
+                            lwm = min(lwm, bar.low)
+                            if not be_active and init_risk > 0 and (entry_price - bar.low) >= init_risk * cfg.breakeven_trigger_r:
+                                be_active = True
+                                lock_be = entry_price - init_risk * 0.05
+                                stop_loss = round(lock_be if stop_loss is None else min(stop_loss, lock_be), 4)
+                            if tp1_done or be_active or (init_risk > 0 and (entry_price - lwm) >= init_risk * 0.5):
+                                trail = lwm + cur_atr * cfg.trailing_atr_mult
+                                if be_active:
+                                    trail = min(trail, entry_price)
+                                if stop_loss is None or trail < stop_loss:
+                                    stop_loss = round(trail, 4)
 
             # 3) Mark-to-market equity
             unr = 0.0

@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import os
+import time
 import uuid
 from dataclasses import replace
 from datetime import datetime, timezone
@@ -21,9 +22,10 @@ from meridian.autonomy.journal import (
     detect_market_regime,
     regime_weight,
 )
-from meridian.config import Settings
-from meridian.db import Database
 from meridian.backtest.engine import BacktestEngine
+from meridian.config import Settings
+from meridian.data_service import fetch_live_quotes_batch, sync_live_universe
+from meridian.db import Database
 from meridian.lab.walk_forward import WalkForwardLab
 from meridian.market_data import MarketDataHub
 from meridian.models import (
@@ -47,14 +49,19 @@ _VAULT_SETTINGS_MAP: dict[str, tuple[str, Callable[[str], Any]]] = {
     "MERIDIAN_TICK_INTERVAL": ("tick_interval", lambda v: float(v.strip())),
     "MERIDIAN_DEFAULT_BROKER": ("default_broker", lambda v: v.strip().lower()),
     "MERIDIAN_INITIAL_CAPITAL": ("initial_capital", lambda v: float(v.strip())),
+    "MERIDIAN_MARKET_DATA_MODE": ("market_data_mode", lambda v: v.strip().lower()),
+    "MERIDIAN_LIVE_POLL_INTERVAL": ("live_poll_interval", lambda v: float(v.strip())),
     "MERIDIAN_WEBHOOK_SECRET": ("webhook_secret", lambda v: v.strip()),
     "MERIDIAN_RISK_PER_TRADE_PCT": ("risk_per_trade_pct", lambda v: float(v.strip())),
     "MERIDIAN_KELLY_FRACTION": ("kelly_fraction", lambda v: float(v.strip())),
     "MERIDIAN_MAX_KELLY_CAP": ("max_kelly_cap", lambda v: float(v.strip())),
     "MERIDIAN_ATR_SL_MULT": ("atr_sl_mult", lambda v: float(v.strip())),
     "MERIDIAN_ATR_TP_MULT": ("atr_tp_mult", lambda v: float(v.strip())),
+    "MERIDIAN_PARTIAL_TP_R": ("partial_tp_r", lambda v: float(v.strip())),
+    "MERIDIAN_PARTIAL_TP_FRACTION": ("partial_tp_fraction", lambda v: float(v.strip())),
     "MERIDIAN_BREAKEVEN_TRIGGER_R": ("breakeven_trigger_r", lambda v: float(v.strip())),
     "MERIDIAN_TRAILING_ATR_MULT": ("trailing_atr_mult", lambda v: float(v.strip())),
+    "MERIDIAN_STALE_TRADE_BARS": ("stale_trade_bars", lambda v: int(float(v.strip()))),
     "MERIDIAN_MAX_DAILY_DRAWDOWN_PCT": ("max_daily_drawdown_pct", lambda v: float(v.strip())),
     "MERIDIAN_MAX_GROSS_LEVERAGE": ("max_gross_leverage", lambda v: float(v.strip())),
     "MERIDIAN_MAX_OPEN_POSITIONS": ("max_open_positions", lambda v: int(float(v.strip()))),
@@ -109,7 +116,7 @@ class MeridianEngine:
         self._drawdown_baselines: dict[str, float] = {str(k): float(v) for k, v in raw_baselines.items()}
         self.build_sha = (os.getenv("MERIDIAN_GIT_SHA") or "dev").strip()[:7] or "dev"
         self.build_time = (os.getenv("MERIDIAN_BUILD_TIME") or "").strip() or None
-        self.market_data = MarketDataHub(db=self.db)
+        self.market_data = MarketDataHub(db=self.db, mode=self.settings.market_data_mode)
         self.risk = RiskManager(self.settings)
         self.strategies = StrategyRegistry(db=self.db)
         self.lab = WalkForwardLab(registry=self.strategies, db=self.db)
@@ -151,6 +158,9 @@ class MeridianEngine:
         self._position_entry_tick: dict[str, int] = {}
         self._symbol_cooldown_until: dict[str, int] = {}
         self._symbol_regimes: dict[str, dict[str, Any]] = {}
+        self._last_live_poll_ts: float = 0.0
+        self._live_sync_lock = asyncio.Lock()
+        self._live_sync_task: Optional[asyncio.Task[Any]] = None
         self.adapters.paper.on_trade_closed = self._on_paper_trade_closed
 
         self._loop_task: Optional[asyncio.Task[None]] = None
@@ -190,6 +200,9 @@ class MeridianEngine:
             enabled_strategies=self.strategies.enabled_ids(),
             universe_size=len(self.market_data.symbols()),
             trading_mode=self.trading_mode,
+            market_data_mode=self.settings.market_data_mode,
+            live_data_synced_at=self.market_data.last_live_sync_at,
+            live_quotes_count=self.market_data.live_quotes_count(),
             build_sha=self.build_sha,
             build_time=self.build_time,
         )
@@ -198,17 +211,24 @@ class MeridianEngine:
         if self._running:
             return
         self._running = True
+        if self.settings.market_data_mode == "live" and (self._live_sync_task is None or self._live_sync_task.done()):
+            self._live_sync_task = asyncio.create_task(
+                self.sync_live_market_data(full_bars=True),
+                name="meridian-live-sync",
+            )
         self._loop_task = asyncio.create_task(self._run_loop(), name="meridian-engine-loop")
 
     async def stop_background(self) -> None:
         self._running = False
-        if self._loop_task is not None:
-            self._loop_task.cancel()
-            try:
-                await self._loop_task
-            except asyncio.CancelledError:
-                pass
-            self._loop_task = None
+        for t in (self._loop_task, self._live_sync_task):
+            if t is not None:
+                t.cancel()
+                try:
+                    await t
+                except (asyncio.CancelledError, Exception):
+                    pass
+        self._loop_task = None
+        self._live_sync_task = None
 
     def close(self) -> None:
         self.db.close()
@@ -267,8 +287,90 @@ class MeridianEngine:
         await self.ws_hub.broadcast(await self.snapshot_payload(extra={"event": "kill_switch_reset"}))
         return self.status()
 
-    async def _manage_open_positions(self) -> list[dict[str, Any]]:
-        """Update trailing stops & execute SL/TP exits on open paper positions."""
+    async def sync_live_market_data(self, full_bars: bool = True) -> dict[str, Any]:
+        """Synchronize live real-market bars & quotes into MarketDataHub for paper trading."""
+        async with self._live_sync_lock:
+            if full_bars:
+                res = await sync_live_universe(
+                    self.market_data,
+                    db=self.db,
+                    adapters=self.adapters,
+                )
+            else:
+                quotes = await fetch_live_quotes_batch(
+                    self.market_data.symbols(),
+                    market_data=self.market_data,
+                    adapters=self.adapters,
+                )
+                updated_srcs: dict[str, str] = {}
+                for sym, qdata in quotes.items():
+                    q = self.market_data.apply_live_quote(
+                        symbol=sym,
+                        last=float(qdata["last"]),
+                        bid=qdata.get("bid"),
+                        ask=qdata.get("ask"),
+                        prev_close=qdata.get("prev_close"),
+                        volume=qdata.get("volume"),
+                        source=str(qdata.get("source", "yahoo")),
+                    )
+                    if q is not None:
+                        updated_srcs[sym] = str(qdata.get("source", "yahoo"))
+                res = {
+                    "synced": len(updated_srcs),
+                    "total": len(self.market_data.symbols()),
+                    "live_quotes_count": self.market_data.live_quotes_count(),
+                    "sources": updated_srcs,
+                    "synced_at": self.market_data.last_live_sync_at,
+                }
+            self._last_live_poll_ts = time.monotonic()
+        try:
+            snap = await self.snapshot_payload(extra={"event": "live_quotes_synced"})
+            await self.ws_hub.broadcast(snap)
+        except Exception:
+            pass
+        return res
+
+    async def refresh_live_quotes(self) -> int:
+        """Poll fresh L1 quotes without replacing full bar arrays."""
+        async with self._live_sync_lock:
+            quotes = await fetch_live_quotes_batch(
+                self.market_data.symbols(),
+                market_data=self.market_data,
+                adapters=self.adapters,
+            )
+            count = 0
+            for sym, qdata in quotes.items():
+                updated = self.market_data.apply_live_quote(
+                    symbol=sym,
+                    last=float(qdata["last"]),
+                    bid=qdata.get("bid"),
+                    ask=qdata.get("ask"),
+                    prev_close=qdata.get("prev_close"),
+                    volume=qdata.get("volume"),
+                    source=str(qdata.get("source", "yahoo")),
+                )
+                if updated is not None:
+                    count += 1
+            self._last_live_poll_ts = time.monotonic()
+            return count
+
+    async def set_market_data_mode(self, mode: str) -> dict[str, Any]:
+        m = mode.strip().lower()
+        if m not in {"live", "simulated"}:
+            raise ValueError("market_data_mode must be 'live' or 'simulated'")
+        self.vault.set_var("MERIDIAN_MARKET_DATA_MODE", m, is_secret=False, category="core")
+        await self.reload_from_vault(changed_keys={"MERIDIAN_MARKET_DATA_MODE"})
+        self.market_data.mode = m
+        if m == "live":
+            await self.sync_live_market_data(full_bars=True)
+        else:
+            snap = await self.snapshot_payload(extra={"event": "market_data_mode_changed"})
+            await self.ws_hub.broadcast(snap)
+            return snap
+        return await self.snapshot_payload(extra={"event": "market_data_mode_changed"})
+
+    async def _manage_open_positions(self, advance_bar: bool = True) -> list[dict[str, Any]]:
+        """Update two-stage TP1, trailing stops, and SL/TP/stale exits on open paper positions."""
         closed_events: list[dict[str, Any]] = []
         paper = self.adapters.paper
         positions = await paper.get_positions()
@@ -276,8 +378,40 @@ class MeridianEngine:
             quote = self.market_data.get_quote(pos.symbol)
             if not quote:
                 continue
-            upd = self.risk.update_trailing_levels(pos, quote.last, quote.atr)
-            if upd.trigger in {"stop_loss", "take_profit"}:
+            next_bars_held = int(pos.bars_held) + (1 if advance_bar else 0)
+            upd = self.risk.update_trailing_levels(
+                pos,
+                quote.last,
+                quote.atr,
+                bars_held=next_bars_held,
+            )
+            if upd.trigger == "partial_take_profit":
+                if self.autonomy_cfg.partial_tp_enabled:
+                    part_ord = await paper.partial_close_position(
+                        pos.symbol,
+                        fraction=self.settings.partial_tp_fraction,
+                        reason="risk:partial_take_profit",
+                    )
+                    closed_events.append(
+                        {
+                            "symbol": pos.symbol,
+                            "trigger": "partial_take_profit",
+                            "price": quote.last,
+                            "order_id": part_ord.order_id if part_ord else "sl_locked",
+                        }
+                    )
+                paper.update_position_risk(
+                    symbol=pos.symbol,
+                    stop_loss=upd.stop_loss,
+                    take_profit=upd.take_profit,
+                    high_water_mark=upd.high_water_mark,
+                    low_water_mark=upd.low_water_mark,
+                    breakeven_activated=True,
+                    partial_tp_taken=True,
+                    take_profit_1=upd.take_profit_1,
+                    bars_held=next_bars_held,
+                )
+            elif upd.trigger in {"stop_loss", "take_profit", "stale_exit"}:
                 order = await paper.close_position(pos.symbol, reason=f"risk:{upd.trigger}")
                 if order:
                     closed_events.append(
@@ -291,6 +425,9 @@ class MeridianEngine:
                     high_water_mark=upd.high_water_mark,
                     low_water_mark=upd.low_water_mark,
                     breakeven_activated=upd.breakeven_activated,
+                    partial_tp_taken=upd.partial_tp_taken,
+                    take_profit_1=upd.take_profit_1,
+                    bars_held=next_bars_held,
                 )
         return closed_events
 
@@ -301,12 +438,17 @@ class MeridianEngine:
             now_iso = datetime.now(timezone.utc).isoformat()
             self.last_tick_at = now_iso
 
-            # 1) Advance market data
-            self.market_data.step_all()
+            # 1) Advance simulated market OR refresh live real-market quotes without random drift
+            if self.settings.market_data_mode == "live":
+                now_mono = time.monotonic()
+                if (now_mono - self._last_live_poll_ts) >= max(2.0, self.settings.live_poll_interval):
+                    await self.refresh_live_quotes()
+            else:
+                self.market_data.step_all()
 
-            # 2) Process pending limit/stop paper orders & trailing stops
+            # 2) Process pending limit/stop paper orders & two-stage trailing stops
             self.adapters.paper.process_market_tick()
-            risk_exits = await self._manage_open_positions()
+            risk_exits = await self._manage_open_positions(advance_bar=True)
 
             adapter = self.adapters.get()
             account = self.apply_drawdown_baseline(await adapter.get_account())
@@ -405,11 +547,12 @@ class MeridianEngine:
                     if best_buy is None and best_sell is None:
                         continue
 
-                    # Prevent whipsaw when opposing strategies conflict nearly equally
-                    if self.autonomy_cfg.consensus_required and buy_score > 0.0 and sell_score > 0.0:
+                    # Prevent whipsaw when opposing strategies conflict closely
+                    if buy_score > 0.0 and sell_score > 0.0:
                         stronger = max(buy_score, sell_score)
                         weaker = min(buy_score, sell_score)
-                        if weaker >= stronger * 0.60:
+                        ratio = 0.60 if self.autonomy_cfg.consensus_required else 0.72
+                        if weaker >= stronger * ratio or (stronger - weaker) < 0.06:
                             continue
 
                     if buy_score >= sell_score and best_buy is not None:
@@ -478,7 +621,13 @@ class MeridianEngine:
                         continue
 
                     vol_mult = 0.65 if regime == "high_vol" else 1.0
-                    adj_qty = sizing.final_qty * vol_mult * min(1.2, perf_mult)
+                    streak = (
+                        self.advisor.strategy_loss_streak(best_signal.strategy_id)
+                        if self.autonomy_cfg.loss_streak_breaker
+                        else 0
+                    )
+                    cb_mult = self.advisor.circuit_breaker_multiplier(streak)
+                    adj_qty = sizing.final_qty * vol_mult * min(1.2, perf_mult) * cb_mult
                     if is_fractional:
                         qty = round(max(0.001, adj_qty), 4)
                     else:
@@ -609,10 +758,13 @@ class MeridianEngine:
                         setattr(merged, attr_name, parser(raw))
                     except (ValueError, TypeError):
                         pass
+        if merged.market_data_mode not in {"live", "simulated"}:
+            merged.market_data_mode = "live"
         self.settings = merged
 
     async def reload_from_vault(self, changed_keys: Optional[set[str]] = None) -> None:
         self._apply_vault_to_settings()
+        self.market_data.mode = self.settings.market_data_mode
         self.risk.settings = self.settings
         self.webhooks.settings = self.settings
         self.adapters.reload(self.settings, getenv=self.vault.get_str)

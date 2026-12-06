@@ -446,7 +446,21 @@ export const TerminalView: React.FC<TerminalViewProps> = ({
                   >
                     <td>
                       <strong className="mono">{q.symbol}</strong>
-                      <div style={{ fontSize: 10, color: "var(--text-muted)" }}>{q.asset_class}</div>
+                      <div style={{ fontSize: 10, color: "var(--text-muted)", display: "flex", gap: 4, alignItems: "center" }}>
+                        <span>{q.asset_class}</span>
+                        <span
+                          className="mono"
+                          style={{
+                            fontSize: 9,
+                            padding: "0 4px",
+                            borderRadius: 3,
+                            border: "1px solid var(--border-subtle)",
+                            color: q.is_live ? "var(--accent-emerald)" : "var(--text-muted)",
+                          }}
+                        >
+                          {(q.data_source || "sim").toUpperCase()}
+                        </span>
+                      </div>
                     </td>
                     <td className="mono">{q.last >= 1000 ? q.last.toFixed(1) : q.last.toFixed(2)}</td>
                     <td className={`mono ${q.change_pct >= 0 ? "pos" : "neg"}`}>
@@ -523,7 +537,12 @@ export const TerminalView: React.FC<TerminalViewProps> = ({
             {currentQuote && (
               <div style={{ display: "flex", justifyContent: "space-between", marginBottom: 10, fontSize: 11.5 }} className="mono">
                 <span className="muted">Bid: {currentQuote.bid}</span>
-                <span>Last: {currentQuote.last}</span>
+                <span>
+                  Last: {currentQuote.last}{" "}
+                  <span className={currentQuote.is_live ? "pos" : "muted"} style={{ fontSize: 9.5 }}>
+                    [{currentQuote.data_source?.toUpperCase() ?? "SIM"}]
+                  </span>
+                </span>
                 <span className="muted">Ask: {currentQuote.ask}</span>
               </div>
             )}
@@ -674,7 +693,7 @@ export const TerminalView: React.FC<TerminalViewProps> = ({
             </button>
           </div>
           <span className="muted mono" style={{ fontSize: 11 }}>
-            Trailing SL/TP monitored on every tick
+            2-Stage Partial TP1 (60%) + Trailing SL monitored on every tick
           </span>
         </div>
 
@@ -689,7 +708,7 @@ export const TerminalView: React.FC<TerminalViewProps> = ({
                   <th>Entry</th>
                   <th>Mark</th>
                   <th>Trailing SL</th>
-                  <th>Take Profit</th>
+                  <th>TP1 / TP2</th>
                   <th>Unrealized PnL</th>
                   <th>Action</th>
                 </tr>
@@ -716,7 +735,10 @@ export const TerminalView: React.FC<TerminalViewProps> = ({
                       <td className="mono neg">
                         {p.stop_loss ? p.stop_loss.toFixed(2) : "—"} {p.breakeven_activated ? "BE" : ""}
                       </td>
-                      <td className="mono pos">{p.take_profit ? p.take_profit.toFixed(2) : "—"}</td>
+                      <td className="mono pos">
+                        {p.take_profit_1 ? `${p.take_profit_1.toFixed(2)}${p.partial_tp_taken ? "✓" : ""}` : "—"} /{" "}
+                        {p.take_profit ? p.take_profit.toFixed(2) : "—"}
+                      </td>
                       <td className={`mono ${p.unrealized_pnl >= 0 ? "pos" : "neg"}`}>
                         {p.unrealized_pnl >= 0 ? "+" : ""}${p.unrealized_pnl.toFixed(2)}
                       </td>

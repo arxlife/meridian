@@ -354,6 +354,9 @@ class Database:
             "ALTER TABLE fills ADD COLUMN asset_class TEXT NOT NULL DEFAULT 'equity'",
             "ALTER TABLE fills ADD COLUMN strategy_id TEXT",
             "ALTER TABLE fills ADD COLUMN reason TEXT",
+            "ALTER TABLE positions ADD COLUMN partial_tp_taken INTEGER NOT NULL DEFAULT 0",
+            "ALTER TABLE positions ADD COLUMN take_profit_1 REAL",
+            "ALTER TABLE positions ADD COLUMN bars_held INTEGER NOT NULL DEFAULT 0",
         ):
             try:
                 self._conn.execute(stmt)
@@ -560,10 +563,10 @@ class Database:
                 INSERT INTO positions (
                     symbol, broker, asset_class, qty, side, avg_entry_price,
                     market_price, contract_multiplier, unrealized_pnl, realized_pnl,
-                    stop_loss, take_profit, initial_risk_per_unit, trailing_atr,
-                    high_water_mark, low_water_mark, breakeven_activated,
-                    strategy_id, opened_at, updated_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    stop_loss, take_profit, take_profit_1, partial_tp_taken, bars_held,
+                    initial_risk_per_unit, trailing_atr, high_water_mark, low_water_mark,
+                    breakeven_activated, strategy_id, opened_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(symbol, broker) DO UPDATE SET
                     qty = excluded.qty,
                     side = excluded.side,
@@ -574,6 +577,9 @@ class Database:
                     realized_pnl = excluded.realized_pnl,
                     stop_loss = excluded.stop_loss,
                     take_profit = excluded.take_profit,
+                    take_profit_1 = excluded.take_profit_1,
+                    partial_tp_taken = excluded.partial_tp_taken,
+                    bars_held = excluded.bars_held,
                     initial_risk_per_unit = excluded.initial_risk_per_unit,
                     trailing_atr = excluded.trailing_atr,
                     high_water_mark = excluded.high_water_mark,
@@ -595,6 +601,9 @@ class Database:
                     pos.realized_pnl,
                     pos.stop_loss,
                     pos.take_profit,
+                    pos.take_profit_1,
+                    1 if pos.partial_tp_taken else 0,
+                    int(pos.bars_held),
                     pos.initial_risk_per_unit,
                     pos.trailing_atr,
                     pos.high_water_mark,
@@ -626,31 +635,37 @@ class Database:
                 rows = self._conn.execute(
                     "SELECT * FROM positions ORDER BY opened_at ASC"
                 ).fetchall()
-            return [
-                Position(
-                    symbol=r["symbol"],
-                    broker=r["broker"],
-                    asset_class=AssetClass(r["asset_class"]),
-                    qty=r["qty"],
-                    side=r["side"],
-                    avg_entry_price=r["avg_entry_price"],
-                    market_price=r["market_price"],
-                    contract_multiplier=r["contract_multiplier"],
-                    unrealized_pnl=r["unrealized_pnl"],
-                    realized_pnl=r["realized_pnl"],
-                    stop_loss=r["stop_loss"],
-                    take_profit=r["take_profit"],
-                    initial_risk_per_unit=r["initial_risk_per_unit"],
-                    trailing_atr=r["trailing_atr"],
-                    high_water_mark=r["high_water_mark"],
-                    low_water_mark=r["low_water_mark"],
-                    breakeven_activated=bool(r["breakeven_activated"]),
-                    strategy_id=r["strategy_id"],
-                    opened_at=r["opened_at"],
-                    updated_at=r["updated_at"],
+            out: list[Position] = []
+            for r in rows:
+                keys = r.keys()
+                out.append(
+                    Position(
+                        symbol=r["symbol"],
+                        broker=r["broker"],
+                        asset_class=AssetClass(r["asset_class"]),
+                        qty=r["qty"],
+                        side=r["side"],
+                        avg_entry_price=r["avg_entry_price"],
+                        market_price=r["market_price"],
+                        contract_multiplier=r["contract_multiplier"],
+                        unrealized_pnl=r["unrealized_pnl"],
+                        realized_pnl=r["realized_pnl"],
+                        stop_loss=r["stop_loss"],
+                        take_profit=r["take_profit"],
+                        take_profit_1=r["take_profit_1"] if "take_profit_1" in keys else None,
+                        partial_tp_taken=bool(r["partial_tp_taken"]) if "partial_tp_taken" in keys else False,
+                        bars_held=int(r["bars_held"] or 0) if "bars_held" in keys else 0,
+                        initial_risk_per_unit=r["initial_risk_per_unit"],
+                        trailing_atr=r["trailing_atr"],
+                        high_water_mark=r["high_water_mark"],
+                        low_water_mark=r["low_water_mark"],
+                        breakeven_activated=bool(r["breakeven_activated"]),
+                        strategy_id=r["strategy_id"],
+                        opened_at=r["opened_at"],
+                        updated_at=r["updated_at"],
+                    )
                 )
-                for r in rows
-            ]
+            return out
 
     # --- Equity Curve ---
 
@@ -1203,6 +1218,38 @@ class Database:
             ).fetchall()
             return [dict(r) for r in rows]
 
+    def delete_market_bars_by_source(
+        self,
+        symbol: str,
+        timeframe: str = "1h",
+        sources: tuple[str, ...] = ("recorded", "simulated"),
+    ) -> int:
+        if not sources:
+            return 0
+        sym = symbol.upper()
+        tf = timeframe.lower()
+        placeholders = ",".join("?" for _ in sources)
+        with self._lock:
+            cur = self._conn.execute(
+                f"DELETE FROM market_bars WHERE symbol = ? AND timeframe = ? AND source IN ({placeholders})",
+                [sym, tf, *sources],
+            )
+            self._conn.commit()
+            return cur.rowcount
+
+    def list_market_bars_latest_source(self, symbol: str, timeframe: str = "1h") -> Optional[str]:
+        with self._lock:
+            row = self._conn.execute(
+                """
+                SELECT source FROM market_bars
+                WHERE symbol = ? AND timeframe = ?
+                ORDER BY timestamp DESC
+                LIMIT 1
+                """,
+                (symbol.upper(), timeframe.lower()),
+            ).fetchone()
+            return str(row["source"]) if row else None
+
     # --- Instruments & Categorized Watchlists ---
 
     def upsert_instrument(
@@ -1682,7 +1729,7 @@ class Database:
         params.append(limit)
         with self._lock:
             rows = self._conn.execute(
-                f"SELECT * FROM trade_journal {where} ORDER BY closed_at DESC LIMIT ?",
+                f"SELECT * FROM trade_journal {where} ORDER BY closed_at DESC, rowid DESC LIMIT ?",
                 params,
             ).fetchall()
             return [dict(r) for r in rows]

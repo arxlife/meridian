@@ -24,6 +24,8 @@ export interface Quote {
   volume: number;
   atr: number;
   contract_multiplier: number;
+  data_source?: string;
+  is_live?: boolean;
   timestamp: string;
 }
 
@@ -78,6 +80,9 @@ export interface Position {
   realized_pnl: number;
   stop_loss?: number | null;
   take_profit?: number | null;
+  take_profit_1?: number | null;
+  partial_tp_taken?: boolean;
+  bars_held?: number;
   breakeven_activated: boolean;
   strategy_id?: string | null;
   opened_at: string;
@@ -123,6 +128,9 @@ export interface EngineStatus {
   enabled_strategies: string[];
   universe_size: number;
   trading_mode?: "paper" | "live";
+  market_data_mode?: "live" | "simulated";
+  live_data_synced_at?: string | null;
+  live_quotes_count?: number;
   build_sha?: string;
   build_time?: string | null;
 }
@@ -614,6 +622,8 @@ export interface AutonomyConfig {
   regime_filter_enabled: boolean;
   consensus_required: boolean;
   adaptive_sizing_enabled: boolean;
+  partial_tp_enabled: boolean;
+  loss_streak_breaker: boolean;
   auto_review_on_stop: boolean;
 }
 

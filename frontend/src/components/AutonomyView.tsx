@@ -15,13 +15,15 @@ interface AutonomyViewProps {
 export const AutonomyView: React.FC<AutonomyViewProps> = ({ onRefresh, onNotify }) => {
   const [status, setStatus] = useState<AutonomyStatusPayload | null>(null);
   const [cfg, setCfg] = useState<AutonomyConfig>({
-    min_confidence: 0.65,
+    min_confidence: 0.60,
     flip_confidence: 0.74,
-    min_hold_ticks: 6,
-    cooldown_ticks: 8,
+    min_hold_ticks: 5,
+    cooldown_ticks: 6,
     regime_filter_enabled: true,
-    consensus_required: true,
+    consensus_required: false,
     adaptive_sizing_enabled: true,
+    partial_tp_enabled: true,
+    loss_streak_breaker: true,
     auto_review_on_stop: true,
   });
   const [reviews, setReviews] = useState<SessionReview[]>([]);
@@ -171,7 +173,7 @@ export const AutonomyView: React.FC<AutonomyViewProps> = ({ onRefresh, onNotify 
                   checked={cfg.consensus_required}
                   onChange={(e) => setCfg({ ...cfg, consensus_required: e.target.checked })}
                 />
-                Consensus Voting
+                Strict Consensus
               </label>
               <label className="row" style={{ gap: 5, textTransform: "none" }}>
                 <input
@@ -180,6 +182,22 @@ export const AutonomyView: React.FC<AutonomyViewProps> = ({ onRefresh, onNotify 
                   onChange={(e) => setCfg({ ...cfg, adaptive_sizing_enabled: e.target.checked })}
                 />
                 Adaptive Kelly Expectancy
+              </label>
+              <label className="row" style={{ gap: 5, textTransform: "none" }}>
+                <input
+                  type="checkbox"
+                  checked={cfg.partial_tp_enabled}
+                  onChange={(e) => setCfg({ ...cfg, partial_tp_enabled: e.target.checked })}
+                />
+                Partial TP1 Scale-Out (60%)
+              </label>
+              <label className="row" style={{ gap: 5, textTransform: "none" }}>
+                <input
+                  type="checkbox"
+                  checked={cfg.loss_streak_breaker}
+                  onChange={(e) => setCfg({ ...cfg, loss_streak_breaker: e.target.checked })}
+                />
+                Loss-Streak Circuit Breaker
               </label>
               <label className="row" style={{ gap: 5, textTransform: "none" }}>
                 <input

@@ -191,6 +191,10 @@ class SessionReviewRequestPayload(BaseModel):
     harness_id: Optional[str] = None
 
 
+class DataModePayload(BaseModel):
+    mode: str  # "live" | "simulated"
+
+
 
 def _resolve_frontend_dist() -> Optional[Path]:
     candidates = [
@@ -287,6 +291,17 @@ def create_app(
     @app.get("/api/market/quotes")
     async def list_quotes() -> list[dict[str, Any]]:
         return [q.model_dump() for q in engine.market_data.list_quotes()]
+
+    @app.post("/api/market/data-mode")
+    async def set_market_data_mode(payload: DataModePayload) -> dict[str, Any]:
+        try:
+            return await engine.set_market_data_mode(payload.mode)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
+
+    @app.post("/api/market/sync-live")
+    async def sync_market_live() -> dict[str, Any]:
+        return await engine.sync_live_market_data(full_bars=True)
 
     @app.get("/api/market/bars/{symbol}")
     async def get_bars(

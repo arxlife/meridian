@@ -68,6 +68,8 @@ class Quote(BaseModel):
     volume: float
     atr: float
     contract_multiplier: float = 1.0
+    data_source: str = "simulated"
+    is_live: bool = False
     timestamp: str
 
 
@@ -140,6 +142,9 @@ class Position(BaseModel):
     realized_pnl: float = 0.0
     stop_loss: Optional[float] = None
     take_profit: Optional[float] = None
+    take_profit_1: Optional[float] = None
+    partial_tp_taken: bool = False
+    bars_held: int = 0
     initial_risk_per_unit: Optional[float] = None
     trailing_atr: Optional[float] = None
     high_water_mark: Optional[float] = None
@@ -368,5 +373,8 @@ class EngineStatus(BaseModel):
     enabled_strategies: list[str]
     universe_size: int
     trading_mode: str = "paper"
+    market_data_mode: str = "live"
+    live_data_synced_at: Optional[str] = None
+    live_quotes_count: int = 0
     build_sha: str = "dev"
     build_time: Optional[str] = None

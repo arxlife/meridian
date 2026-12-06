@@ -367,6 +367,13 @@ export const api = {
       `/api/autonomy/reviews/${encodeURIComponent(reviewId)}/apply`,
       { method: "POST" }
     ),
+  setMarketDataMode: (mode: "live" | "simulated") =>
+    req<SnapshotFrame>("/api/market/data-mode", { method: "POST", body: JSON.stringify({ mode }) }),
+  syncLiveMarketData: () =>
+    req<{ synced: number; total: number; live_quotes_count?: number; sources: Record<string, string>; synced_at?: string | null }>(
+      "/api/market/sync-live",
+      { method: "POST" }
+    ),
 };
 
 export function createMeridianSocket(

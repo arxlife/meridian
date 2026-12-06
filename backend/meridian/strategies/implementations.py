@@ -76,325 +76,24 @@ def _make_signal(
 
 class MomentumBreakoutStrategy(Strategy):
     strategy_id = "momentum_breakout"
-    name = "Momentum Breakout (Donchian + EMA)"
+    name = "Momentum Breakout (Donchian + ADX + Vol)"
     category = "Trend / Breakout"
-    description = "Captures Donchian channel breakouts aligned with macro EMA slope and ATR expansion."
+    description = "Captures volume-confirmed Donchian breakouts with macro EMA(50) alignment, ADX trend confirmation, and anti-chasing extension cap."
     supported_assets = [AssetClass.EQUITY, AssetClass.CRYPTO, AssetClass.FUTURES, AssetClass.FOREX]
     default_params = {
-        "donchian_period": 20,
-        "ema_period": 45,
-        "atr_period": 14,
-        "atr_sl_mult": 2.0,
-        "atr_tp_mult": 3.5,
-    }
-    param_grid = {
-        "donchian_period": [12, 20, 28],
-        "ema_period": [30, 45],
-    }
-
-    def evaluate(
-        self,
-        symbol: str,
-        bars: list[Bar],
-        params: Optional[dict[str, Any]] = None,
-        context: Optional[dict[str, Any]] = None,
-    ) -> StrategySignal:
-        cfg = {**self.params, **(params or {})}
-        ts = bars[-1].timestamp if bars else datetime.now(timezone.utc).isoformat()
-        if len(bars) < 25:
-            px = bars[-1].close if bars else 0.0
-            return _make_signal(self.strategy_id, symbol, SignalAction.HOLD, 0.0, px, px * 0.01, 2.0, 3.5, "Insufficient bars", ts)
-
-        _, highs, lows, closes, _ = _extract_arrays(bars)
-        d_period = int(cfg["donchian_period"])
-        ema_period = int(cfg["ema_period"])
-        atr_period = int(cfg["atr_period"])
-
-        upper, lower, mid = donchian_channels(highs[:-1], lows[:-1], period=d_period)
-        ema_vals = ema(closes, ema_period)
-        atr_vals = atr(highs, lows, closes, atr_period)
-        adx_vals = adx_proxy(highs, lows, closes, atr_period)
-
-        price = float(closes[-1])
-        cur_atr = float(atr_vals[-1])
-        prev_upper = float(upper[-1])
-        prev_lower = float(lower[-1])
-        cur_ema = float(ema_vals[-1])
-        cur_adx = float(adx_vals[-1])
-
-        action = SignalAction.HOLD
-        conf = 0.2
-        reason = f"Inside Donchian [{prev_lower:.2f}, {prev_upper:.2f}]"
-
-        if price >= prev_upper and price > cur_ema:
-            action = SignalAction.BUY
-            conf = min(0.95, 0.58 + (cur_adx / 100.0) * 0.35)
-            reason = f"Bullish Donchian({d_period}) breakout above {prev_upper:.2f} with EMA({ema_period}) support"
-        elif price <= prev_lower and price < cur_ema:
-            action = SignalAction.SELL
-            conf = min(0.95, 0.58 + (cur_adx / 100.0) * 0.35)
-            reason = f"Bearish Donchian({d_period}) breakdown below {prev_lower:.2f} under EMA({ema_period})"
-
-        return _make_signal(
-            self.strategy_id,
-            symbol,
-            action,
-            conf,
-            price,
-            cur_atr,
-            float(cfg["atr_sl_mult"]),
-            float(cfg["atr_tp_mult"]),
-            reason,
-            ts,
-            {"donchian_upper": round(prev_upper, 4), "donchian_lower": round(prev_lower, 4), "ema": round(cur_ema, 4), "adx": round(cur_adx, 2)},
-        )
-
-
-class MeanReversionZScoreStrategy(Strategy):
-    strategy_id = "mean_reversion_zscore"
-    name = "Mean Reversion (Z-Score + RSI + Bollinger)"
-    category = "Mean Reversion"
-    description = "Fades statistical extremes when rolling Z-score, RSI, and Bollinger %B align in range-bound regimes."
-    supported_assets = [AssetClass.EQUITY, AssetClass.CRYPTO, AssetClass.FUTURES, AssetClass.FOREX]
-    default_params = {
-        "lookback": 20,
-        "z_entry": 1.6,
-        "rsi_period": 14,
-        "rsi_low": 35.0,
-        "rsi_high": 65.0,
-        "atr_sl_mult": 1.8,
-        "atr_tp_mult": 2.6,
-    }
-    param_grid = {
-        "lookback": [14, 20, 28],
-        "z_entry": [1.3, 1.6, 2.0],
-    }
-
-    def evaluate(
-        self,
-        symbol: str,
-        bars: list[Bar],
-        params: Optional[dict[str, Any]] = None,
-        context: Optional[dict[str, Any]] = None,
-    ) -> StrategySignal:
-        cfg = {**self.params, **(params or {})}
-        ts = bars[-1].timestamp if bars else datetime.now(timezone.utc).isoformat()
-        if len(bars) < 25:
-            px = bars[-1].close if bars else 0.0
-            return _make_signal(self.strategy_id, symbol, SignalAction.HOLD, 0.0, px, px * 0.01, 1.8, 2.6, "Insufficient bars", ts)
-
-        _, highs, lows, closes, _ = _extract_arrays(bars)
-        lb = int(cfg["lookback"])
-        z_entry = float(cfg["z_entry"])
-        z_vals = zscore(closes, lb)
-        rsi_vals = rsi(closes, int(cfg["rsi_period"]))
-        _, _, _, pct_b, _ = bollinger_bands(closes, lb, 2.0)
-        atr_vals = atr(highs, lows, closes, 14)
-
-        price = float(closes[-1])
-        cur_z = float(z_vals[-1])
-        cur_rsi = float(rsi_vals[-1])
-        cur_pct_b = float(pct_b[-1])
-        cur_atr = float(atr_vals[-1])
-
-        action = SignalAction.HOLD
-        conf = 0.25
-        reason = f"Neutral Z-score {cur_z:.2f}, RSI {cur_rsi:.1f}"
-
-        if cur_z <= -z_entry and cur_rsi <= float(cfg["rsi_low"]):
-            action = SignalAction.BUY
-            conf = min(0.95, 0.55 + min(abs(cur_z) - z_entry, 2.0) * 0.18 + (1.0 - max(0.0, cur_pct_b)) * 0.1)
-            reason = f"Oversold mean-reversion: Z={cur_z:.2f}, RSI={cur_rsi:.1f}, %B={cur_pct_b:.2f}"
-        elif cur_z >= z_entry and cur_rsi >= float(cfg["rsi_high"]):
-            action = SignalAction.SELL
-            conf = min(0.95, 0.55 + min(abs(cur_z) - z_entry, 2.0) * 0.18 + max(0.0, cur_pct_b - 1.0) * 0.1)
-            reason = f"Overbought mean-reversion: Z={cur_z:.2f}, RSI={cur_rsi:.1f}, %B={cur_pct_b:.2f}"
-
-        return _make_signal(
-            self.strategy_id,
-            symbol,
-            action,
-            conf,
-            price,
-            cur_atr,
-            float(cfg["atr_sl_mult"]),
-            float(cfg["atr_tp_mult"]),
-            reason,
-            ts,
-            {"zscore": round(cur_z, 3), "rsi": round(cur_rsi, 2), "pct_b": round(cur_pct_b, 3)},
-        )
-
-
-class VWAPMicrostructureStrategy(Strategy):
-    strategy_id = "vwap_microstructure"
-    name = "VWAP Microstructure & Volume Imbalance"
-    category = "Microstructure"
-    description = "Trades institutional VWAP band displacements confirmed by volume-surge order-flow proxy."
-    supported_assets = [AssetClass.EQUITY, AssetClass.CRYPTO, AssetClass.FUTURES]
-    default_params = {
-        "vwap_period": 20,
-        "band_atr_mult": 1.0,
-        "vol_surge_mult": 1.15,
-        "atr_sl_mult": 1.75,
-        "atr_tp_mult": 3.0,
-    }
-    param_grid = {
-        "vwap_period": [14, 20, 30],
-        "band_atr_mult": [0.8, 1.0, 1.35],
-    }
-
-    def evaluate(
-        self,
-        symbol: str,
-        bars: list[Bar],
-        params: Optional[dict[str, Any]] = None,
-        context: Optional[dict[str, Any]] = None,
-    ) -> StrategySignal:
-        cfg = {**self.params, **(params or {})}
-        ts = bars[-1].timestamp if bars else datetime.now(timezone.utc).isoformat()
-        if len(bars) < 25:
-            px = bars[-1].close if bars else 0.0
-            return _make_signal(self.strategy_id, symbol, SignalAction.HOLD, 0.0, px, px * 0.01, 1.75, 3.0, "Insufficient bars", ts)
-
-        opens, highs, lows, closes, volumes = _extract_arrays(bars)
-        p = int(cfg["vwap_period"])
-        vwap_vals = rolling_vwap(highs, lows, closes, volumes, p)
-        atr_vals = atr(highs, lows, closes, 14)
-
-        price = float(closes[-1])
-        open_px = float(opens[-1])
-        cur_vwap = float(vwap_vals[-1])
-        cur_atr = max(float(atr_vals[-1]), price * 0.002)
-        avg_vol = float(np.mean(volumes[max(0, len(volumes) - p) : -1])) if len(volumes) > 2 else float(volumes[-1])
-        vol_ratio = float(volumes[-1]) / max(avg_vol, 1e-9)
-        band = cur_atr * float(cfg["band_atr_mult"])
-        deviation = (price - cur_vwap) / cur_atr
-
-        # Intrabar directional imbalance proxy
-        bar_range = max(float(highs[-1] - lows[-1]), 1e-9)
-        close_location = (price - float(lows[-1])) / bar_range
-
-        action = SignalAction.HOLD
-        conf = 0.25
-        reason = f"Price near VWAP {cur_vwap:.2f} (dev={deviation:+.2f} ATR)"
-
-        if price > cur_vwap + band and vol_ratio >= float(cfg["vol_surge_mult"]) and price > open_px and close_location >= 0.55:
-            action = SignalAction.BUY
-            conf = min(0.95, 0.55 + min(vol_ratio - 1.0, 1.5) * 0.18 + min(abs(deviation), 2.0) * 0.08)
-            reason = f"Bullish VWAP expansion +{deviation:.2f} ATR with {vol_ratio:.2f}x volume surge"
-        elif price < cur_vwap - band and vol_ratio >= float(cfg["vol_surge_mult"]) and price < open_px and close_location <= 0.45:
-            action = SignalAction.SELL
-            conf = min(0.95, 0.55 + min(vol_ratio - 1.0, 1.5) * 0.18 + min(abs(deviation), 2.0) * 0.08)
-            reason = f"Bearish VWAP breakdown {deviation:.2f} ATR with {vol_ratio:.2f}x volume surge"
-
-        return _make_signal(
-            self.strategy_id,
-            symbol,
-            action,
-            conf,
-            price,
-            cur_atr,
-            float(cfg["atr_sl_mult"]),
-            float(cfg["atr_tp_mult"]),
-            reason,
-            ts,
-            {"vwap": round(cur_vwap, 4), "vol_ratio": round(vol_ratio, 3), "atr_dev": round(deviation, 3)},
-        )
-
-
-class DualEMAMACDTrendStrategy(Strategy):
-    strategy_id = "dual_ema_macd_trend"
-    name = "Dual EMA + MACD Trend Following"
-    category = "Trend Following"
-    description = "Combines fast/slow EMA directional structure with MACD histogram acceleration."
-    supported_assets = [AssetClass.EQUITY, AssetClass.CRYPTO, AssetClass.FUTURES, AssetClass.FOREX]
-    default_params = {
+        "donchian_period": 16,
+        "ema_period": 50,
         "fast_ema": 9,
-        "slow_ema": 21,
-        "macd_signal": 9,
-        "min_sep_atr": 0.15,
-        "atr_sl_mult": 2.0,
+        "atr_period": 14,
+        "min_adx": 20.0,
+        "vol_mult": 1.05,
+        "max_ext_fast_atr": 2.6,
+        "atr_sl_mult": 1.6,
         "atr_tp_mult": 3.5,
     }
     param_grid = {
-        "fast_ema": [8, 12],
-        "slow_ema": [21, 30],
-        "min_sep_atr": [0.1, 0.25],
-    }
-
-    def evaluate(
-        self,
-        symbol: str,
-        bars: list[Bar],
-        params: Optional[dict[str, Any]] = None,
-        context: Optional[dict[str, Any]] = None,
-    ) -> StrategySignal:
-        cfg = {**self.params, **(params or {})}
-        ts = bars[-1].timestamp if bars else datetime.now(timezone.utc).isoformat()
-        if len(bars) < 30:
-            px = bars[-1].close if bars else 0.0
-            return _make_signal(self.strategy_id, symbol, SignalAction.HOLD, 0.0, px, px * 0.01, 2.0, 3.5, "Insufficient bars", ts)
-
-        _, highs, lows, closes, _ = _extract_arrays(bars)
-        fast_n = int(cfg["fast_ema"])
-        slow_n = max(fast_n + 3, int(cfg["slow_ema"]))
-        sig_n = int(cfg["macd_signal"])
-
-        fast = ema(closes, fast_n)
-        slow = ema(closes, slow_n)
-        _, _, hist = macd(closes, fast=fast_n, slow=slow_n, signal=sig_n)
-        atr_vals = atr(highs, lows, closes, 14)
-
-        price = float(closes[-1])
-        cur_atr = max(float(atr_vals[-1]), price * 0.002)
-        sep_atr = (float(fast[-1]) - float(slow[-1])) / cur_atr
-        hist_now = float(hist[-1])
-        hist_prev = float(hist[-2])
-        min_sep = float(cfg["min_sep_atr"])
-
-        action = SignalAction.HOLD
-        conf = 0.25
-        reason = f"EMA({fast_n}/{slow_n}) sep={sep_atr:+.2f} ATR, MACD hist={hist_now:+.4f}"
-
-        if sep_atr >= min_sep and hist_now > 0.0 and hist_now >= hist_prev:
-            action = SignalAction.BUY
-            conf = min(0.95, 0.56 + min(abs(sep_atr), 1.5) * 0.2)
-            reason = f"Bullish Dual-EMA({fast_n}>{slow_n}) + rising MACD histogram"
-        elif sep_atr <= -min_sep and hist_now < 0.0 and hist_now <= hist_prev:
-            action = SignalAction.SELL
-            conf = min(0.95, 0.56 + min(abs(sep_atr), 1.5) * 0.2)
-            reason = f"Bearish Dual-EMA({fast_n}<{slow_n}) + falling MACD histogram"
-
-        return _make_signal(
-            self.strategy_id,
-            symbol,
-            action,
-            conf,
-            price,
-            cur_atr,
-            float(cfg["atr_sl_mult"]),
-            float(cfg["atr_tp_mult"]),
-            reason,
-            ts,
-            {"fast_ema": round(float(fast[-1]), 4), "slow_ema": round(float(slow[-1]), 4), "macd_hist": round(hist_now, 5)},
-        )
-
-
-class StatArbPairsStrategy(Strategy):
-    strategy_id = "stat_arb_pairs"
-    name = "Statistical Arbitrage (OLS Hedge Pairs)"
-    category = "Relative Value"
-    description = "Estimates OLS hedge ratio beta against benchmark pair and trades mean-reverting spread Z-scores."
-    supported_assets = [AssetClass.EQUITY, AssetClass.CRYPTO, AssetClass.FUTURES]
-    default_params = {
-        "lookback": 40,
-        "z_entry": 1.5,
-        "atr_sl_mult": 1.8,
-        "atr_tp_mult": 2.8,
-    }
-    param_grid = {
-        "lookback": [30, 45, 60],
-        "z_entry": [1.25, 1.5, 1.9],
+        "donchian_period": [12, 16, 20],
+        "ema_period": [34, 50],
     }
 
     def evaluate(
@@ -408,7 +107,438 @@ class StatArbPairsStrategy(Strategy):
         ts = bars[-1].timestamp if bars else datetime.now(timezone.utc).isoformat()
         if len(bars) < 35:
             px = bars[-1].close if bars else 0.0
-            return _make_signal(self.strategy_id, symbol, SignalAction.HOLD, 0.0, px, px * 0.01, 1.8, 2.8, "Insufficient bars", ts)
+            return _make_signal(self.strategy_id, symbol, SignalAction.HOLD, 0.0, px, px * 0.01, 1.6, 3.5, "Insufficient bars", ts)
+
+        _, highs, lows, closes, volumes = _extract_arrays(bars)
+        d_period = int(cfg["donchian_period"])
+        ema_period = int(cfg["ema_period"])
+        fast_n = int(cfg.get("fast_ema", 9))
+        atr_period = int(cfg["atr_period"])
+
+        upper, lower, _ = donchian_channels(highs[:-1], lows[:-1], period=d_period)
+        ema_vals = ema(closes, ema_period)
+        fast_vals = ema(closes, fast_n)
+        atr_vals = atr(highs, lows, closes, atr_period)
+        adx_vals = adx_proxy(highs, lows, closes, atr_period)
+
+        price = float(closes[-1])
+        cur_atr = max(float(atr_vals[-1]), price * 0.002)
+        prev_upper = float(upper[-1])
+        prev_lower = float(lower[-1])
+        cur_ema = float(ema_vals[-1])
+        cur_fast = float(fast_vals[-1])
+        cur_adx = float(adx_vals[-1])
+
+        avg_vol = float(np.mean(volumes[max(0, len(volumes) - 21) : -1])) if len(volumes) > 2 else float(volumes[-1])
+        vol_ratio = float(volumes[-1]) / max(avg_vol, 1e-9)
+        ext_fast_long = (price - cur_fast) / cur_atr
+        ext_fast_short = (cur_fast - price) / cur_atr
+        min_adx = float(cfg.get("min_adx", 20.0))
+        vol_mult = float(cfg.get("vol_mult", 1.05))
+        max_ext = float(cfg.get("max_ext_fast_atr", 2.6))
+
+        action = SignalAction.HOLD
+        conf = 0.2
+        reason = f"Inside Donchian [{prev_lower:.2f}, {prev_upper:.2f}], ADX={cur_adx:.1f}"
+
+        if (
+            price >= prev_upper
+            and price > cur_ema
+            and cur_adx >= min_adx
+            and vol_ratio >= vol_mult
+            and (ext_fast_long <= max_ext or cur_adx >= 45.0)
+        ):
+            action = SignalAction.BUY
+            conf = min(0.95, 0.60 + min(cur_adx / 100.0, 0.25) + min(max(0.0, vol_ratio - 1.0), 0.5) * 0.15)
+            reason = f"Bullish Donchian({d_period}) breakout > {prev_upper:.2f}, ADX={cur_adx:.1f}, Vol={vol_ratio:.2f}x"
+        elif (
+            price <= prev_lower
+            and price < cur_ema
+            and cur_adx >= max(min_adx, 22.0)
+            and vol_ratio >= vol_mult
+            and (ext_fast_short <= max_ext or cur_adx >= 45.0)
+        ):
+            action = SignalAction.SELL
+            conf = min(0.95, 0.60 + min(cur_adx / 100.0, 0.25) + min(max(0.0, vol_ratio - 1.0), 0.5) * 0.15)
+            reason = f"Bearish Donchian({d_period}) breakdown < {prev_lower:.2f}, ADX={cur_adx:.1f}, Vol={vol_ratio:.2f}x"
+
+        return _make_signal(
+            self.strategy_id,
+            symbol,
+            action,
+            conf,
+            price,
+            cur_atr,
+            float(cfg["atr_sl_mult"]),
+            float(cfg["atr_tp_mult"]),
+            reason,
+            ts,
+            {
+                "donchian_upper": round(prev_upper, 4),
+                "donchian_lower": round(prev_lower, 4),
+                "ema": round(cur_ema, 4),
+                "adx": round(cur_adx, 2),
+                "vol_ratio": round(vol_ratio, 2),
+            },
+        )
+
+
+class MeanReversionZScoreStrategy(Strategy):
+    strategy_id = "mean_reversion_zscore"
+    name = "Mean Reversion (Confirmed RSI-2 + Z-Score Hook)"
+    category = "Mean Reversion"
+    description = "Buys confirmed RSI(2)/Z-score bounce hooks in range-bound regimes (ADX < 28) instead of catching falling knives."
+    supported_assets = [AssetClass.EQUITY, AssetClass.CRYPTO, AssetClass.FUTURES, AssetClass.FOREX]
+    default_params = {
+        "lookback": 20,
+        "z_entry": 1.65,
+        "rsi_period": 14,
+        "rsi2_low": 12.0,
+        "rsi2_high": 88.0,
+        "rsi_low": 40.0,
+        "rsi_high": 60.0,
+        "max_adx": 28.0,
+        "atr_sl_mult": 1.5,
+        "atr_tp_mult": 2.85,
+    }
+    param_grid = {
+        "lookback": [14, 20, 28],
+        "z_entry": [1.4, 1.65, 1.9],
+    }
+
+    def evaluate(
+        self,
+        symbol: str,
+        bars: list[Bar],
+        params: Optional[dict[str, Any]] = None,
+        context: Optional[dict[str, Any]] = None,
+    ) -> StrategySignal:
+        cfg = {**self.params, **(params or {})}
+        ts = bars[-1].timestamp if bars else datetime.now(timezone.utc).isoformat()
+        if len(bars) < 25:
+            px = bars[-1].close if bars else 0.0
+            return _make_signal(self.strategy_id, symbol, SignalAction.HOLD, 0.0, px, px * 0.01, 1.5, 2.85, "Insufficient bars", ts)
+
+        opens, highs, lows, closes, _ = _extract_arrays(bars)
+        lb = int(cfg["lookback"])
+        z_entry = float(cfg["z_entry"])
+        z_vals = zscore(closes, lb)
+        r2_vals = rsi(closes, 2)
+        r14_vals = rsi(closes, int(cfg["rsi_period"]))
+        _, _, _, pct_b, _ = bollinger_bands(closes, lb, 2.0)
+        atr_vals = atr(highs, lows, closes, 14)
+        adx_vals = adx_proxy(highs, lows, closes, 14)
+
+        price = float(closes[-1])
+        prev_close = float(closes[-2])
+        open_px = float(opens[-1])
+        cur_z = float(z_vals[-1])
+        prev_z = float(z_vals[-2])
+        cur_r2 = float(r2_vals[-1])
+        prev_r2 = float(r2_vals[-2])
+        cur_rsi = float(r14_vals[-1])
+        cur_pct_b = float(pct_b[-1])
+        cur_atr = max(float(atr_vals[-1]), price * 0.002)
+        cur_adx = float(adx_vals[-1])
+
+        max_adx = float(cfg.get("max_adx", 28.0))
+        r2_lo = float(cfg.get("rsi2_low", 12.0))
+        r2_hi = float(cfg.get("rsi2_high", 88.0))
+
+        action = SignalAction.HOLD
+        conf = 0.25
+        reason = f"Neutral Z={cur_z:.2f}, RSI2={cur_r2:.1f}, ADX={cur_adx:.1f}"
+
+        if cur_adx <= max_adx:
+            bull_hook = (prev_r2 < r2_lo and cur_r2 > prev_r2 and price > open_px) or (
+                prev_z <= -z_entry and price > prev_close and cur_rsi < float(cfg["rsi_low"])
+            )
+            bear_hook = (prev_r2 > r2_hi and cur_r2 < prev_r2 and price < open_px) or (
+                prev_z >= z_entry and price < prev_close and cur_rsi > float(cfg["rsi_high"])
+            )
+            if bull_hook:
+                action = SignalAction.BUY
+                conf = min(0.95, 0.62 + min(abs(prev_z), 2.5) * 0.08 + (1.0 - max(0.0, cur_pct_b)) * 0.08)
+                reason = f"Confirmed oversold bounce hook: prevZ={prev_z:.2f}, RSI2 {prev_r2:.0f}->{cur_r2:.0f}"
+            elif bear_hook:
+                action = SignalAction.SELL
+                conf = min(0.95, 0.62 + min(abs(prev_z), 2.5) * 0.08 + max(0.0, cur_pct_b - 1.0) * 0.08)
+                reason = f"Confirmed overbought reversal hook: prevZ={prev_z:.2f}, RSI2 {prev_r2:.0f}->{cur_r2:.0f}"
+
+        return _make_signal(
+            self.strategy_id,
+            symbol,
+            action,
+            conf,
+            price,
+            cur_atr,
+            float(cfg["atr_sl_mult"]),
+            float(cfg["atr_tp_mult"]),
+            reason,
+            ts,
+            {"zscore": round(cur_z, 3), "rsi": round(cur_rsi, 2), "rsi2": round(cur_r2, 2), "pct_b": round(cur_pct_b, 3)},
+        )
+
+
+class VWAPMicrostructureStrategy(Strategy):
+    strategy_id = "vwap_microstructure"
+    name = "VWAP Reclaim & Volume Surge"
+    category = "Microstructure"
+    description = "Combines trend-aligned VWAP momentum surges and institutional VWAP reclaim crosses with strong close-location confirmation."
+    supported_assets = [AssetClass.EQUITY, AssetClass.CRYPTO, AssetClass.FUTURES]
+    default_params = {
+        "vwap_period": 20,
+        "ema_trend": 50,
+        "band_atr_mult": 0.40,
+        "vol_surge_mult": 1.20,
+        "min_adx": 20.0,
+        "atr_sl_mult": 1.5,
+        "atr_tp_mult": 3.15,
+    }
+    param_grid = {
+        "vwap_period": [14, 20, 30],
+        "band_atr_mult": [0.3, 0.4, 0.6],
+    }
+
+    def evaluate(
+        self,
+        symbol: str,
+        bars: list[Bar],
+        params: Optional[dict[str, Any]] = None,
+        context: Optional[dict[str, Any]] = None,
+    ) -> StrategySignal:
+        cfg = {**self.params, **(params or {})}
+        ts = bars[-1].timestamp if bars else datetime.now(timezone.utc).isoformat()
+        if len(bars) < 25:
+            px = bars[-1].close if bars else 0.0
+            return _make_signal(self.strategy_id, symbol, SignalAction.HOLD, 0.0, px, px * 0.01, 1.5, 3.15, "Insufficient bars", ts)
+
+        opens, highs, lows, closes, volumes = _extract_arrays(bars)
+        p = int(cfg["vwap_period"])
+        vwap_vals = rolling_vwap(highs, lows, closes, volumes, p)
+        ema_tr_vals = ema(closes, int(cfg.get("ema_trend", 50)))
+        atr_vals = atr(highs, lows, closes, 14)
+        adx_vals = adx_proxy(highs, lows, closes, 14)
+
+        price = float(closes[-1])
+        open_px = float(opens[-1])
+        cur_vwap = float(vwap_vals[-1])
+        prev_vwap = float(vwap_vals[-2])
+        cur_atr = max(float(atr_vals[-1]), price * 0.002)
+        prev_atr = max(float(atr_vals[-2]), float(closes[-2]) * 0.002)
+        ema_tr = float(ema_tr_vals[-1])
+        cur_adx = float(adx_vals[-1])
+
+        avg_vol = float(np.mean(volumes[max(0, len(volumes) - p) : -1])) if len(volumes) > 2 else float(volumes[-1])
+        vol_ratio = float(volumes[-1]) / max(avg_vol, 1e-9)
+        dev = (price - cur_vwap) / cur_atr
+        prev_dev = (float(closes[-2]) - prev_vwap) / prev_atr
+
+        bar_range = max(float(highs[-1] - lows[-1]), 1e-9)
+        close_location = (price - float(lows[-1])) / bar_range
+        band_mult = float(cfg.get("band_atr_mult", 0.40))
+        min_adx = float(cfg.get("min_adx", 20.0))
+
+        action = SignalAction.HOLD
+        conf = 0.25
+        reason = f"Price near VWAP {cur_vwap:.2f} (dev={dev:+.2f} ATR)"
+
+        bull_surge = (
+            dev >= band_mult
+            and price > ema_tr
+            and cur_adx >= min_adx
+            and vol_ratio >= float(cfg["vol_surge_mult"])
+            and price > open_px
+            and close_location >= 0.65
+        )
+        bull_reclaim = (
+            prev_dev <= 0.0
+            and dev > 0.08
+            and price > ema_tr
+            and vol_ratio >= 1.0
+            and price > open_px
+            and close_location >= 0.60
+        )
+        bear_surge = (
+            dev <= -band_mult
+            and price < ema_tr
+            and cur_adx >= min_adx
+            and vol_ratio >= float(cfg["vol_surge_mult"])
+            and price < open_px
+            and close_location <= 0.35
+        )
+        bear_reclaim = (
+            prev_dev >= 0.0
+            and dev < -0.08
+            and price < ema_tr
+            and vol_ratio >= 1.0
+            and price < open_px
+            and close_location <= 0.40
+        )
+
+        if bull_surge or bull_reclaim:
+            action = SignalAction.BUY
+            conf = min(0.95, 0.60 + min(vol_ratio - 1.0, 1.5) * 0.14 + (0.08 if bull_reclaim else 0.05))
+            tag = "VWAP Reclaim" if bull_reclaim else "VWAP Surge"
+            reason = f"{tag} +{dev:.2f} ATR > EMA({int(cfg.get('ema_trend', 50))}) with {vol_ratio:.2f}x vol"
+        elif bear_surge or bear_reclaim:
+            action = SignalAction.SELL
+            conf = min(0.95, 0.60 + min(vol_ratio - 1.0, 1.5) * 0.14 + (0.08 if bear_reclaim else 0.05))
+            tag = "VWAP Loss" if bear_reclaim else "VWAP Breakdown"
+            reason = f"{tag} {dev:.2f} ATR < EMA({int(cfg.get('ema_trend', 50))}) with {vol_ratio:.2f}x vol"
+
+        return _make_signal(
+            self.strategy_id,
+            symbol,
+            action,
+            conf,
+            price,
+            cur_atr,
+            float(cfg["atr_sl_mult"]),
+            float(cfg["atr_tp_mult"]),
+            reason,
+            ts,
+            {"vwap": round(cur_vwap, 4), "vol_ratio": round(vol_ratio, 3), "atr_dev": round(dev, 3)},
+        )
+
+
+class DualEMAMACDTrendStrategy(Strategy):
+    strategy_id = "dual_ema_macd_trend"
+    name = "Dual EMA + MACD Pullback Trend"
+    category = "Trend Following"
+    description = "Aligns fast/slow/macro EMAs with ADX trend strength, rising MACD histogram turn, and anti-extension entry cap."
+    supported_assets = [AssetClass.EQUITY, AssetClass.CRYPTO, AssetClass.FUTURES, AssetClass.FOREX]
+    default_params = {
+        "fast_ema": 9,
+        "slow_ema": 21,
+        "macro_ema": 50,
+        "macd_signal": 9,
+        "min_sep_atr": 0.10,
+        "min_adx": 18.0,
+        "max_ext_fast_atr": 2.6,
+        "atr_sl_mult": 1.6,
+        "atr_tp_mult": 3.5,
+    }
+    param_grid = {
+        "fast_ema": [8, 9, 12],
+        "slow_ema": [21, 30],
+        "min_sep_atr": [0.10, 0.20],
+    }
+
+    def evaluate(
+        self,
+        symbol: str,
+        bars: list[Bar],
+        params: Optional[dict[str, Any]] = None,
+        context: Optional[dict[str, Any]] = None,
+    ) -> StrategySignal:
+        cfg = {**self.params, **(params or {})}
+        ts = bars[-1].timestamp if bars else datetime.now(timezone.utc).isoformat()
+        if len(bars) < 35:
+            px = bars[-1].close if bars else 0.0
+            return _make_signal(self.strategy_id, symbol, SignalAction.HOLD, 0.0, px, px * 0.01, 1.6, 3.5, "Insufficient bars", ts)
+
+        opens, highs, lows, closes, _ = _extract_arrays(bars)
+        fast_n = int(cfg["fast_ema"])
+        slow_n = max(fast_n + 3, int(cfg["slow_ema"]))
+        macro_n = int(cfg.get("macro_ema", 50))
+        sig_n = int(cfg["macd_signal"])
+
+        fast = ema(closes, fast_n)
+        slow = ema(closes, slow_n)
+        macro = ema(closes, macro_n)
+        _, _, hist = macd(closes, fast=fast_n, slow=slow_n, signal=sig_n)
+        atr_vals = atr(highs, lows, closes, 14)
+        adx_vals = adx_proxy(highs, lows, closes, 14)
+
+        price = float(closes[-1])
+        open_px = float(opens[-1])
+        cur_atr = max(float(atr_vals[-1]), price * 0.002)
+        fast_now = float(fast[-1])
+        slow_now = float(slow[-1])
+        macro_now = float(macro[-1])
+        sep_atr = (fast_now - slow_now) / cur_atr
+        ext_fast = (price - fast_now) / cur_atr
+        hist_now = float(hist[-1])
+        hist_prev = float(hist[-2])
+        cur_adx = float(adx_vals[-1])
+        min_sep = float(cfg["min_sep_atr"])
+        min_adx = float(cfg.get("min_adx", 18.0))
+        max_ext = float(cfg.get("max_ext_fast_atr", 2.6))
+
+        action = SignalAction.HOLD
+        conf = 0.25
+        reason = f"EMA({fast_n}/{slow_n}/{macro_n}) sep={sep_atr:+.2f} ATR, ADX={cur_adx:.1f}"
+
+        if (
+            sep_atr >= min_sep
+            and slow_now > macro_now
+            and cur_adx >= min_adx
+            and hist_now >= hist_prev
+            and (hist_now > 0.0 or price > open_px)
+            and price > open_px
+            and (ext_fast <= max_ext or cur_adx >= 45.0)
+        ):
+            action = SignalAction.BUY
+            conf = min(0.95, 0.60 + min(abs(sep_atr), 1.5) * 0.16 + min(cur_adx / 100.0, 0.12))
+            reason = f"Bullish EMA({fast_n}>{slow_n}>{macro_n}) turn + MACD hist rising (ADX={cur_adx:.1f})"
+        elif (
+            sep_atr <= -min_sep
+            and slow_now < macro_now
+            and cur_adx >= min_adx
+            and hist_now <= hist_prev
+            and (hist_now < 0.0 or price < open_px)
+            and price < open_px
+            and (-ext_fast <= max_ext or cur_adx >= 45.0)
+        ):
+            action = SignalAction.SELL
+            conf = min(0.95, 0.60 + min(abs(sep_atr), 1.5) * 0.16 + min(cur_adx / 100.0, 0.12))
+            reason = f"Bearish EMA({fast_n}<{slow_n}<{macro_n}) turn + MACD hist falling (ADX={cur_adx:.1f})"
+
+        return _make_signal(
+            self.strategy_id,
+            symbol,
+            action,
+            conf,
+            price,
+            cur_atr,
+            float(cfg["atr_sl_mult"]),
+            float(cfg["atr_tp_mult"]),
+            reason,
+            ts,
+            {"fast_ema": round(fast_now, 4), "slow_ema": round(slow_now, 4), "macd_hist": round(hist_now, 5), "adx": round(cur_adx, 2)},
+        )
+
+
+class StatArbPairsStrategy(Strategy):
+    strategy_id = "stat_arb_pairs"
+    name = "Statistical Arbitrage (OLS Hedge Pairs)"
+    category = "Relative Value"
+    description = "Estimates OLS hedge ratio beta against benchmark pair and fades stabilized spread Z-score extremes."
+    supported_assets = [AssetClass.EQUITY, AssetClass.CRYPTO, AssetClass.FUTURES]
+    default_params = {
+        "lookback": 40,
+        "z_entry": 1.55,
+        "atr_sl_mult": 1.6,
+        "atr_tp_mult": 3.2,
+    }
+    param_grid = {
+        "lookback": [30, 40, 60],
+        "z_entry": [1.35, 1.55, 1.9],
+    }
+
+    def evaluate(
+        self,
+        symbol: str,
+        bars: list[Bar],
+        params: Optional[dict[str, Any]] = None,
+        context: Optional[dict[str, Any]] = None,
+    ) -> StrategySignal:
+        cfg = {**self.params, **(params or {})}
+        ts = bars[-1].timestamp if bars else datetime.now(timezone.utc).isoformat()
+        if len(bars) < 35:
+            px = bars[-1].close if bars else 0.0
+            return _make_signal(self.strategy_id, symbol, SignalAction.HOLD, 0.0, px, px * 0.01, 1.6, 3.2, "Insufficient bars", ts)
 
         _, highs, lows, closes, _ = _extract_arrays(bars)
         atr_vals = atr(highs, lows, closes, 14)
@@ -426,30 +556,30 @@ class StatArbPairsStrategy(Strategy):
             bench_closes = np.array([b.close for b in bench_bars[-lb:]], dtype=float)
             y = closes[-len(bench_closes) :]
             x = bench_closes[-len(y) :]
-            beta, alpha, spread = ols_hedge_ratio(y, x)
+            beta, _, spread = ols_hedge_ratio(y, x)
         else:
-            # Causal smoothed trend factor fallback if standalone symbol
             y = closes[-lb:]
             x = ema(closes, max(10, lb // 2))[-lb:]
-            beta, alpha, spread = ols_hedge_ratio(y, x)
+            beta, _, spread = ols_hedge_ratio(y, x)
 
         sd = float(np.std(spread, ddof=0))
         mu = float(np.mean(spread))
         spread_z = float((spread[-1] - mu) / sd) if sd > 1e-12 else 0.0
+        prev_z = float((spread[-2] - mu) / sd) if (len(spread) >= 2 and sd > 1e-12) else spread_z
         z_entry = float(cfg["z_entry"])
 
         action = SignalAction.HOLD
         conf = 0.25
         reason = f"Pairs spread vs {bench_sym}: beta={beta:.2f}, z={spread_z:+.2f}"
 
-        if spread_z <= -z_entry:
+        if spread_z <= -z_entry and spread_z >= prev_z - 0.15:
             action = SignalAction.BUY
-            conf = min(0.95, 0.57 + min(abs(spread_z) - z_entry, 2.0) * 0.18)
-            reason = f"Long spread vs {bench_sym} (beta={beta:.2f}, Z={spread_z:.2f})"
-        elif spread_z >= z_entry:
+            conf = min(0.95, 0.60 + min(abs(spread_z) - z_entry, 2.0) * 0.16)
+            reason = f"Long stabilizing spread vs {bench_sym} (beta={beta:.2f}, Z={spread_z:.2f})"
+        elif spread_z >= z_entry and spread_z <= prev_z + 0.15:
             action = SignalAction.SELL
-            conf = min(0.95, 0.57 + min(abs(spread_z) - z_entry, 2.0) * 0.18)
-            reason = f"Short spread vs {bench_sym} (beta={beta:.2f}, Z={spread_z:.2f})"
+            conf = min(0.95, 0.60 + min(abs(spread_z) - z_entry, 2.0) * 0.16)
+            reason = f"Short stabilizing spread vs {bench_sym} (beta={beta:.2f}, Z={spread_z:.2f})"
 
         return _make_signal(
             self.strategy_id,
@@ -470,15 +600,15 @@ class OptionsVolSurfaceStrategy(Strategy):
     strategy_id = "options_vol_surface"
     name = "Options Volatility Surface & VRP"
     category = "Volatility / Options"
-    description = "Models Black-Scholes IV vs realized volatility (VRP) and skew to emit vol-aware directional signals with 30DTE Greeks."
+    description = "Models Black-Scholes IV vs realized volatility (VRP) to trade calm-vol pullbacks and vol-spike climax reversals with 30DTE Greeks."
     supported_assets = [AssetClass.EQUITY, AssetClass.CRYPTO, AssetClass.FUTURES, AssetClass.OPTIONS]
     default_params = {
         "rv_period": 20,
-        "vrp_low": 0.90,
-        "vrp_high": 1.22,
+        "vrp_calm": 1.05,
+        "vrp_spike": 0.88,
         "momentum_period": 10,
-        "atr_sl_mult": 2.0,
-        "atr_tp_mult": 3.2,
+        "atr_sl_mult": 1.6,
+        "atr_tp_mult": 3.3,
     }
     param_grid = {
         "rv_period": [14, 20, 30],
@@ -494,25 +624,29 @@ class OptionsVolSurfaceStrategy(Strategy):
     ) -> StrategySignal:
         cfg = {**self.params, **(params or {})}
         ts = bars[-1].timestamp if bars else datetime.now(timezone.utc).isoformat()
-        if len(bars) < 25:
+        if len(bars) < 30:
             px = bars[-1].close if bars else 0.0
-            return _make_signal(self.strategy_id, symbol, SignalAction.HOLD, 0.0, px, px * 0.01, 2.0, 3.2, "Insufficient bars", ts)
+            return _make_signal(self.strategy_id, symbol, SignalAction.HOLD, 0.0, px, px * 0.01, 1.6, 3.3, "Insufficient bars", ts)
 
-        _, highs, lows, closes, _ = _extract_arrays(bars)
+        opens, highs, lows, closes, _ = _extract_arrays(bars)
         rv_series = realized_volatility(closes, int(cfg["rv_period"]))
         atr_vals = atr(highs, lows, closes, 14)
+        e21 = ema(closes, 21)
+        e50 = ema(closes, 50)
+        r5 = rsi(closes, 5)
+        z20 = zscore(closes, 20)
 
         price = float(closes[-1])
+        open_px = float(opens[-1])
         cur_atr = max(float(atr_vals[-1]), price * 0.002)
         cur_rv = max(0.08, float(rv_series[-1]))
         long_rv = max(0.08, float(np.mean(rv_series[-min(len(rv_series), 60) :])))
-        # Synthetic implied volatility surface estimate (long-run vol anchor + skew premium)
-        observed_iv = float(context.get("implied_vol")) if context and context.get("implied_vol") else max(0.10, 0.65 * long_rv + 0.35 * cur_rv * 1.12)
+        observed_iv = (
+            float(context.get("implied_vol"))
+            if context and context.get("implied_vol")
+            else max(0.10, 0.65 * long_rv + 0.35 * cur_rv * 1.12)
+        )
         vrp_ratio = observed_iv / cur_rv
-
-        mom_p = int(cfg["momentum_period"])
-        short_ema = float(ema(closes, mom_p)[-1])
-        trend_pct = (price - short_ema) / max(short_ema, 1e-9)
 
         atm_call = price_and_greeks(
             spot=price,
@@ -523,22 +657,33 @@ class OptionsVolSurfaceStrategy(Strategy):
             option_type=OptionType.CALL,
         )
 
+        vrp_calm = float(cfg.get("vrp_calm", 1.05))
+        vrp_spike = float(cfg.get("vrp_spike", 0.88))
+        e21_now = float(e21[-1])
+        e50_now = float(e50[-1])
+        r5_now, r5_prev = float(r5[-1]), float(r5[-2])
+        prev_z = float(z20[-2])
+
         action = SignalAction.HOLD
         conf = 0.25
         reason = f"VRP IV/RV={vrp_ratio:.2f} (IV={observed_iv:.1%}, RV={cur_rv:.1%})"
 
-        if vrp_ratio <= float(cfg["vrp_low"]) and trend_pct > 0.002:
+        if vrp_ratio >= vrp_calm and price > e21_now and e21_now > e50_now and r5_prev < 45.0 and r5_now > r5_prev and price > open_px:
             action = SignalAction.BUY
-            conf = min(0.95, 0.58 + min(1.0 - vrp_ratio, 0.4) * 0.6)
-            reason = f"Cheap vol breakout (IV/RV={vrp_ratio:.2f}, 30DTE Call Δ={atm_call.delta:.2f}, Γ={atm_call.gamma:.4f})"
-        elif vrp_ratio >= float(cfg["vrp_high"]) and trend_pct < -0.002:
+            conf = min(0.95, 0.62 + min(vrp_ratio - 1.0, 0.35) * 0.45)
+            reason = f"Calm VRP ({vrp_ratio:.2f}) uptrend pullback turn (30DTE Call Δ={atm_call.delta:.2f}, Γ={atm_call.gamma:.4f})"
+        elif vrp_ratio >= vrp_calm and price < e21_now and e21_now < e50_now and r5_prev > 55.0 and r5_now < r5_prev and price < open_px:
             action = SignalAction.SELL
-            conf = min(0.95, 0.58 + min(vrp_ratio - 1.0, 0.5) * 0.5)
-            reason = f"Elevated IV stress + negative drift (IV/RV={vrp_ratio:.2f}, Θ/day={atm_call.theta:.3f})"
-        elif abs(trend_pct) > 0.015:
-            action = SignalAction.BUY if trend_pct > 0 else SignalAction.SELL
-            conf = 0.56
-            reason = f"Vol-surface drift regime ({trend_pct:+.2%}, IV={observed_iv:.1%}, Vega={atm_call.vega:.3f})"
+            conf = min(0.95, 0.62 + min(vrp_ratio - 1.0, 0.35) * 0.45)
+            reason = f"Calm VRP ({vrp_ratio:.2f}) downtrend pullback turn (Θ/day={atm_call.theta:.3f})"
+        elif vrp_ratio <= vrp_spike and prev_z <= -1.7 and price > open_px:
+            action = SignalAction.BUY
+            conf = min(0.92, 0.60 + min(1.0 - vrp_ratio, 0.35) * 0.45)
+            reason = f"Vol-spike exhaustion bounce (IV/RV={vrp_ratio:.2f}, prevZ={prev_z:.2f}, Vega={atm_call.vega:.3f})"
+        elif vrp_ratio <= vrp_spike and prev_z >= 1.7 and price < open_px:
+            action = SignalAction.SELL
+            conf = min(0.92, 0.60 + min(1.0 - vrp_ratio, 0.35) * 0.45)
+            reason = f"Vol-spike climax reversal (IV/RV={vrp_ratio:.2f}, prevZ={prev_z:.2f}, Vega={atm_call.vega:.3f})"
 
         return _make_signal(
             self.strategy_id,
@@ -585,9 +730,28 @@ class StrategyRegistry:
             if self.db:
                 saved = self.db.get_strategy_config(strat.strategy_id)
                 if saved:
-                    strat.enabled = saved["enabled"]
-                    strat.version = saved["version"]
-                    strat.params = {**strat.default_params, **saved["params"]}
+                    saved_params = saved["params"] or {}
+                    is_untouched_v1 = saved["version"] == 1 and (
+                        float(saved_params.get("atr_sl_mult", 2.0)) >= 1.75
+                        and saved_params != strat.default_params
+                    )
+                    if is_untouched_v1:
+                        strat.enabled = saved["enabled"]
+                        strat.version = 2
+                        strat.params = dict(strat.default_params)
+                        self.db.save_strategy_config(
+                            strat.strategy_id,
+                            enabled=strat.enabled,
+                            version=2,
+                            params=strat.params,
+                            source="research_v2",
+                            note="Upgraded to empirically validated v2 bounce-confirmed + partial-TP defaults",
+                            record_version=True,
+                        )
+                    else:
+                        strat.enabled = saved["enabled"]
+                        strat.version = saved["version"]
+                        strat.params = {**strat.default_params, **saved_params}
                 else:
                     self.db.save_strategy_config(
                         strat.strategy_id,

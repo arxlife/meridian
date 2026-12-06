@@ -40,6 +40,39 @@ export const TopBar: React.FC<TopBarProps> = ({
   const unrPnl = account?.unrealized_pnl ?? 0;
   const activeMode = status?.trading_mode ?? (status?.active_broker === "paper" ? "paper" : "live");
   const activeBroker = status?.active_broker ?? "paper";
+  const feedMode = status?.market_data_mode ?? "live";
+  const liveCount = status?.live_quotes_count ?? 0;
+  const universeSize = status?.universe_size ?? 0;
+
+  const handleFeedModeSwitch = async (mode: "live" | "simulated") => {
+    setBusy(true);
+    try {
+      await api.setMarketDataMode(mode);
+      await onRefresh();
+      onNotify(
+        mode === "live"
+          ? "Switched paper quotes to LIVE market feed (Yahoo / Kraken / Alpaca)"
+          : "Switched paper quotes to offline SIMULATED feed"
+      );
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : "Failed to switch market feed", true);
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleSyncLive = async () => {
+    setBusy(true);
+    try {
+      const res = await api.syncLiveMarketData();
+      await onRefresh();
+      onNotify(`Synced ${res.synced}/${res.total} real market quotes & 1h bars`);
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : "Live market sync failed", true);
+    } finally {
+      setBusy(false);
+    }
+  };
 
   const handleModeSwitch = async (mode: "paper" | "live", broker?: string | null) => {
     setBusy(true);
@@ -130,7 +163,7 @@ export const TopBar: React.FC<TopBarProps> = ({
             const target = e.target.value;
             void handleModeSwitch(target === "paper" ? "paper" : "live", target);
           }}
-          style={{ width: 132, padding: "3px 6px", fontSize: 11.5 }}
+          style={{ width: 126, padding: "3px 6px", fontSize: 11.5 }}
         >
           {adapters.length === 0 ? (
             <option value="paper">Meridian Paper</option>
@@ -142,6 +175,40 @@ export const TopBar: React.FC<TopBarProps> = ({
             ))
           )}
         </select>
+
+        {/* Live Real-Market Feed Toggle & Sync */}
+        <div className="mode-switcher" role="group" aria-label="Paper Market Feed Switch">
+          <button
+            id="btn-feed-live"
+            type="button"
+            className={`mode-btn ${feedMode === "live" ? "active-paper" : ""}`}
+            disabled={busy}
+            onClick={() => handleFeedModeSwitch("live")}
+            title={`Real market quotes (${liveCount}/${universeSize} live)`}
+          >
+            FEED: LIVE ({liveCount})
+          </button>
+          <button
+            id="btn-feed-sim"
+            type="button"
+            className={`mode-btn ${feedMode === "simulated" ? "active-live" : ""}`}
+            disabled={busy}
+            onClick={() => handleFeedModeSwitch("simulated")}
+            title="Offline synthetic random walk simulation"
+          >
+            SIM
+          </button>
+        </div>
+        <button
+          id="btn-feed-sync"
+          type="button"
+          className="btn btn-sm"
+          disabled={busy}
+          onClick={handleSyncLive}
+          title={status?.live_data_synced_at ? `Last live sync: ${status.live_data_synced_at}` : "Sync real quotes now"}
+        >
+          Sync
+        </button>
       </div>
 
       <div className="topbar-metrics">

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import csv
 import io
 import math
@@ -14,6 +15,26 @@ from meridian.adapters.registry import AdapterRegistry
 from meridian.db import Database
 from meridian.market_data import DEFAULT_UNIVERSE, MarketDataHub, SymbolSpec
 from meridian.models import AssetClass, Bar
+
+
+_YAHOO_FX_MAP: dict[str, str] = {
+    "EUR-USD": "EURUSD=X",
+    "GBP-USD": "GBPUSD=X",
+    "USD-JPY": "USDJPY=X",
+    "AUD-USD": "AUDUSD=X",
+    "USD-CAD": "USDCAD=X",
+    "USD-CHF": "USDCHF=X",
+}
+_YAHOO_FUTURES: set[str] = {"ES", "NQ", "MES", "MNQ", "RTY", "YM", "GC", "SI", "CL", "NG", "ZB", "ZN"}
+
+
+def _yahoo_symbol(sym: str) -> str:
+    up = sym.upper()
+    if up in _YAHOO_FX_MAP:
+        return _YAHOO_FX_MAP[up]
+    if up in _YAHOO_FUTURES:
+        return f"{up}=F"
+    return up
 
 
 CATALOG_INSTRUMENTS: tuple[dict[str, Any], ...] = (
@@ -340,11 +361,7 @@ async def fetch_historical_bars(
 
     # 3) Yahoo Finance Public Chart Endpoint
     if not bars and src in {"yahoo", "kraken", "alpaca"}:
-        y_sym = sym
-        if sym in {"ES", "NQ", "GC", "CL", "MES", "MNQ", "SI", "NG", "ZB"}:
-            y_sym = f"{sym}=F"
-        elif sym == "EUR-USD":
-            y_sym = "EURUSD=X"
+        y_sym = _yahoo_symbol(sym)
         tf_cfg = {
             "1m": ("1m", "5d"),
             "5m": ("5m", "1mo"),
@@ -355,7 +372,7 @@ async def fetch_historical_bars(
         }
         y_int, y_range = tf_cfg.get(tf, ("60m", "3mo"))
         try:
-            async with httpx.AsyncClient(timeout=8.0, headers={"User-Agent": "Meridian/0.1"}) as client:
+            async with httpx.AsyncClient(timeout=8.0, headers={"User-Agent": "Mozilla/5.0 Meridian/1.0"}) as client:
                 r = await client.get(
                     f"https://query1.finance.yahoo.com/v8/finance/chart/{y_sym}",
                     params={"interval": y_int, "range": y_range},
@@ -399,6 +416,10 @@ async def fetch_historical_bars(
     if bars and db is not None:
         db.upsert_market_bars(sym, tf, bars, source=used_source)
 
+    if bars and tf == "1h" and used_source != "recorded" and market_data is not None:
+        if market_data.get_spec(sym) is not None:
+            market_data.replace_bars_from_live(sym, bars, source=used_source)
+
     return {
         "symbol": sym,
         "timeframe": tf,
@@ -406,6 +427,217 @@ async def fetch_historical_bars(
         "bar_count": len(bars),
         "start_ts": bars[0].timestamp if bars else None,
         "end_ts": bars[-1].timestamp if bars else None,
+    }
+
+
+async def fetch_live_quotes_batch(
+    symbols: list[str],
+    market_data: MarketDataHub,
+    adapters: Optional[AdapterRegistry] = None,
+) -> dict[str, dict[str, Any]]:
+    """Fetch real-time prices/quotes concurrently across Kraken, Alpaca (if configured), and Yahoo Finance."""
+    results: dict[str, dict[str, Any]] = {}
+    clean_syms = [s.upper() for s in symbols if s]
+    if not clean_syms:
+        return results
+
+    crypto_syms: list[str] = []
+    equity_syms: list[str] = []
+    other_syms: list[str] = []
+
+    for sym in clean_syms:
+        ac = market_data.get_asset_class(sym)
+        if ac == AssetClass.CRYPTO or ("-USD" in sym and sym not in _YAHOO_FX_MAP):
+            crypto_syms.append(sym)
+        elif ac == AssetClass.EQUITY:
+            equity_syms.append(sym)
+        else:
+            other_syms.append(sym)
+
+    kraken_pair_map = {"BTC-USD": "XXBTZUSD", "ETH-USD": "XETHZUSD", "SOL-USD": "SOLUSD"}
+
+    # 1) Kraken batch public Ticker for all crypto symbols
+    if crypto_syms:
+        req_pairs = [kraken_pair_map.get(s, s.replace("-", "")) for s in crypto_syms]
+        try:
+            async with httpx.AsyncClient(timeout=6.0) as client:
+                r = await client.get(
+                    "https://api.kraken.com/0/public/Ticker",
+                    params={"pair": ",".join(req_pairs)},
+                )
+                if r.status_code == 200:
+                    payload = r.json().get("result", {})
+                    for s in crypto_syms:
+                        target_k = kraken_pair_map.get(s, s.replace("-", ""))
+                        row = payload.get(target_k)
+                        if row is None:
+                            alt_s = s.replace("-USD", "USD")
+                            for k, v in payload.items():
+                                ku = k.upper().replace("XBT", "BTC").replace("/", "-")
+                                if ku == s or k.upper().replace("/", "") == alt_s:
+                                    row = v
+                                    break
+                        if isinstance(row, dict):
+                            try:
+                                last_px = float(row["c"][0])
+                                bid_px = float(row["b"][0])
+                                ask_px = float(row["a"][0])
+                                prev_px = float(row.get("o") or last_px)
+                                vol_24 = float(row.get("v", [0, 0])[1])
+                                if last_px > 0:
+                                    results[s] = {
+                                        "last": last_px,
+                                        "bid": bid_px if bid_px > 0 else None,
+                                        "ask": ask_px if ask_px > 0 else None,
+                                        "prev_close": prev_px if prev_px > 0 else None,
+                                        "volume": vol_24,
+                                        "source": "kraken",
+                                    }
+                            except (KeyError, ValueError, TypeError, IndexError):
+                                pass
+        except Exception:
+            pass
+
+    # 2) Alpaca Data v2 Snapshots if Alpaca credentials are configured
+    remaining_equities = list(equity_syms)
+    if equity_syms and adapters is not None:
+        try:
+            alpaca = adapters.get("alpaca")
+            if alpaca.is_configured():
+                async with httpx.AsyncClient(timeout=6.0) as client:
+                    r = await client.get(
+                        "https://data.alpaca.markets/v2/stocks/snapshots",
+                        params={"symbols": ",".join(equity_syms)},
+                        headers=alpaca._headers(),  # type: ignore[attr-defined]
+                    )
+                    if r.status_code == 200:
+                        snaps = r.json() or {}
+                        for sym in equity_syms:
+                            snap = snaps.get(sym)
+                            if not isinstance(snap, dict):
+                                continue
+                            trade = snap.get("latestTrade") or {}
+                            lq = snap.get("latestQuote") or {}
+                            prev_bar = snap.get("prevDailyBar") or {}
+                            day_bar = snap.get("dailyBar") or {}
+                            last_px = float(trade.get("p") or day_bar.get("c") or 0.0)
+                            if last_px > 0:
+                                bid_px = float(lq.get("bp") or 0.0)
+                                ask_px = float(lq.get("ap") or 0.0)
+                                prev_px = float(prev_bar.get("c") or 0.0)
+                                vol = float(day_bar.get("v") or 0.0)
+                                results[sym] = {
+                                    "last": last_px,
+                                    "bid": bid_px if bid_px > 0 else None,
+                                    "ask": ask_px if ask_px >= bid_px > 0 else None,
+                                    "prev_close": prev_px if prev_px > 0 else None,
+                                    "volume": vol if vol > 0 else None,
+                                    "source": "alpaca",
+                                }
+                                if sym in remaining_equities:
+                                    remaining_equities.remove(sym)
+        except Exception:
+            pass
+
+    # 3) Concurrent Yahoo Finance chart meta live prices for remaining stocks, futures, FX, and un-synced crypto
+    yahoo_targets = [s for s in (remaining_equities + other_syms + crypto_syms) if s not in results]
+    if yahoo_targets:
+        sem = asyncio.Semaphore(6)
+        async with httpx.AsyncClient(timeout=6.0, headers={"User-Agent": "Mozilla/5.0 Meridian/1.0"}) as client:
+            async def _fetch_one(sym: str) -> None:
+                y_sym = sym if ("-USD" in sym and sym not in _YAHOO_FX_MAP) else _yahoo_symbol(sym)
+                async with sem:
+                    try:
+                        r = await client.get(
+                            f"https://query1.finance.yahoo.com/v8/finance/chart/{y_sym}",
+                            params={"interval": "5m", "range": "1d"},
+                        )
+                        if r.status_code != 200:
+                            return
+                        res_list = r.json().get("chart", {}).get("result") or []
+                        if not res_list:
+                            return
+                        meta = res_list[0].get("meta") or {}
+                        q_ind = (res_list[0].get("indicators") or {}).get("quote", [{}])[0]
+                        closes = [c for c in (q_ind.get("close") or []) if c is not None]
+                        last_px = float(meta.get("regularMarketPrice") or (closes[-1] if closes else 0.0))
+                        prev_px = float(meta.get("chartPreviousClose") or meta.get("previousClose") or 0.0)
+                        vol = float(meta.get("regularMarketVolume") or 0.0)
+                        if last_px > 0:
+                            results[sym] = {
+                                "last": last_px,
+                                "bid": None,
+                                "ask": None,
+                                "prev_close": prev_px if prev_px > 0 else None,
+                                "volume": vol if vol > 0 else None,
+                                "source": "yahoo",
+                            }
+                    except Exception:
+                        pass
+
+            await asyncio.gather(*[_fetch_one(sym) for sym in yahoo_targets])
+
+    return results
+
+
+async def sync_live_universe(
+    market_data: MarketDataHub,
+    db: Optional[Database] = None,
+    adapters: Optional[AdapterRegistry] = None,
+    symbols: Optional[list[str]] = None,
+) -> dict[str, Any]:
+    """Synchronize real historical 1h bars and freshest L1 quotes into MarketDataHub for live paper trading."""
+    targets = [s.upper() for s in (symbols or market_data.symbols())]
+    if not targets:
+        return {"synced": 0, "total": 0, "sources": {}}
+
+    sem = asyncio.Semaphore(6)
+
+    async def _fetch_bars_safe(sym: str) -> tuple[str, dict[str, Any]]:
+        async with sem:
+            try:
+                res = await fetch_historical_bars(
+                    symbol=sym,
+                    timeframe="1h",
+                    limit=300,
+                    source="auto",
+                    db=db,
+                    market_data=market_data,
+                    adapters=adapters,
+                )
+                return sym, res
+            except Exception:
+                return sym, {"symbol": sym, "source": "error", "bar_count": 0}
+
+    bars_task = asyncio.gather(*[_fetch_bars_safe(s) for s in targets])
+    quotes_task = fetch_live_quotes_batch(targets, market_data=market_data, adapters=adapters)
+    bar_results, live_quotes = await asyncio.gather(bars_task, quotes_task)
+
+    synced_sources: dict[str, str] = {}
+    for sym, info in bar_results:
+        src = str(info.get("source", "recorded"))
+        if src not in {"recorded", "error", "simulated"} and info.get("bar_count", 0) > 0:
+            synced_sources[sym] = src
+
+    for sym, qdata in live_quotes.items():
+        updated = market_data.apply_live_quote(
+            symbol=sym,
+            last=float(qdata["last"]),
+            bid=qdata.get("bid"),
+            ask=qdata.get("ask"),
+            prev_close=qdata.get("prev_close"),
+            volume=qdata.get("volume"),
+            source=str(qdata.get("source", "yahoo")),
+        )
+        if updated is not None:
+            synced_sources[sym] = str(qdata.get("source", "yahoo"))
+
+    return {
+        "synced": len(synced_sources),
+        "total": len(targets),
+        "live_quotes_count": market_data.live_quotes_count(),
+        "sources": synced_sources,
+        "synced_at": market_data.last_live_sync_at,
     }
 
 

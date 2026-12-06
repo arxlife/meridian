@@ -50,23 +50,31 @@ DEFAULT_UNIVERSE: tuple[SymbolSpec, ...] = (
 
 
 class MarketDataHub:
-    """Multi-asset OHLCV & L1 quote hub with SQLite recording and multi-timeframe resampling."""
+    """Multi-asset OHLCV & L1 quote hub with SQLite recording and live/simulated feed support."""
 
     def __init__(
         self,
         initial_bars: int = 340,
         seed: int = 42,
         db: Optional["Database"] = None,
+        mode: str = "simulated",
     ) -> None:
         self._lock = threading.RLock()
         self._seed = seed
         self._initial_bars = initial_bars
         self.db = db
+        self.mode: str = mode if mode in {"live", "simulated"} else "live"
         self._specs: dict[str, SymbolSpec] = {s.symbol: s for s in DEFAULT_UNIVERSE}
         self._bars: dict[str, list[Bar]] = {}
         self._quotes: dict[str, Quote] = {}
+        self._sources: dict[str, str] = {}
+        self._prev_closes: dict[str, float] = {}
+        self._live_bids: dict[str, float] = {}
+        self._live_asks: dict[str, float] = {}
+        self._prev_rets: dict[str, float] = {}
         self._rngs: dict[str, np.random.Generator] = {}
         self._tick_counter = 0
+        self.last_live_sync_at: Optional[str] = None
         self._base_time = datetime.now(timezone.utc) - timedelta(hours=initial_bars)
 
         if self.db is not None:
@@ -132,20 +140,22 @@ class MarketDataHub:
         dt = 1.0 / (252.0 * 24.0)
         sigma_bar = spec.annual_vol * np.sqrt(dt)
         price = spec.base_price
+        prev_ret = 0.0
         bars: list[Bar] = []
 
         for i in range(n_bars):
             ts = (self._base_time + timedelta(hours=i)).isoformat()
             regime_wave = np.sin((i + spec.seed_offset) / 26.0) * 0.45
             corr_component = 0.48 * market_factor[i]
-            idio_component = 0.88 * rng.normal(0.0, 1.0)
-            drift = 0.00018 * regime_wave
+            idio_component = 0.85 * rng.normal(0.0, 1.0)
+            drift = 0.00018 * regime_wave + 0.22 * prev_ret
             ret = drift + sigma_bar * (corr_component + idio_component)
+            prev_ret = float(ret)
 
             open_px = price
             close_px = max(0.01, open_px * float(np.exp(ret)))
-            wick_up = abs(float(rng.normal(0.0, sigma_bar * 0.7)))
-            wick_dn = abs(float(rng.normal(0.0, sigma_bar * 0.7)))
+            wick_up = abs(float(rng.normal(0.0, sigma_bar * 0.35)))
+            wick_dn = abs(float(rng.normal(0.0, sigma_bar * 0.35)))
             high_px = max(open_px, close_px) * (1.0 + wick_up)
             low_px = max(0.001, min(open_px, close_px) * (1.0 - wick_dn))
             vol_mult = 1.0 + abs(ret) / max(sigma_bar, 1e-6) * 0.55 + abs(float(rng.normal(0.0, 0.25)))
@@ -163,6 +173,7 @@ class MarketDataHub:
                 )
             )
             price = close_px
+        self._prev_rets[spec.symbol] = prev_ret
         return bars
 
     def _bootstrap(self, n_bars: int) -> None:
@@ -173,12 +184,17 @@ class MarketDataHub:
             if self.db is not None:
                 stored = self.db.list_market_bars(spec.symbol, "1h", limit=1000)
                 if len(stored) >= min(n_bars, 120):
+                    src = self.db.list_market_bars_latest_source(spec.symbol, "1h") or "recorded"
+                    self._sources[spec.symbol] = "simulated" if src == "recorded" else src
                     self._rngs[spec.symbol] = np.random.default_rng(self._seed + spec.seed_offset)
                     self._bars[spec.symbol] = stored
                     self._quotes[spec.symbol] = self._build_quote(spec, stored)
+                    if self._quotes[spec.symbol].is_live:
+                        self.last_live_sync_at = stored[-1].timestamp
                     continue
 
             bars = self._generate_bars_for_spec(spec, n_bars, market_factor=market_factor)
+            self._sources[spec.symbol] = "simulated"
             self._bars[spec.symbol] = bars
             self._quotes[spec.symbol] = self._build_quote(spec, bars)
             if self.db is not None:
@@ -207,6 +223,7 @@ class MarketDataHub:
             )
             self._specs[sym] = normalized
             bars = self._generate_bars_for_spec(normalized, self._initial_bars)
+            self._sources[sym] = "simulated"
             self._bars[sym] = bars
             quote = self._build_quote(normalized, bars)
             self._quotes[sym] = quote
@@ -233,6 +250,10 @@ class MarketDataHub:
             self._specs.pop(sym, None)
             self._bars.pop(sym, None)
             self._quotes.pop(sym, None)
+            self._sources.pop(sym, None)
+            self._prev_closes.pop(sym, None)
+            self._live_bids.pop(sym, None)
+            self._live_asks.pop(sym, None)
             self._rngs.pop(sym, None)
             if self.db is not None:
                 self.db.delete_instrument(sym)
@@ -240,9 +261,18 @@ class MarketDataHub:
 
     def _build_quote(self, spec: SymbolSpec, bars: list[Bar]) -> Quote:
         last_bar = bars[-1]
-        prev_close = bars[-24].close if len(bars) >= 24 else bars[0].open
-        last = last_bar.close
-        half_spread = last * (spec.spread_bps / 10_000.0) * 0.5
+        last = float(last_bar.close)
+        prev_close = self._prev_closes.get(spec.symbol)
+        if not prev_close or prev_close <= 0.0:
+            prev_close = bars[-24].close if len(bars) >= 24 else bars[0].open
+
+        bid = self._live_bids.get(spec.symbol)
+        ask = self._live_asks.get(spec.symbol)
+        if bid is None or ask is None or bid <= 0.0 or ask < bid:
+            half_spread = last * (spec.spread_bps / 10_000.0) * 0.5
+            bid = max(0.0001, last - half_spread)
+            ask = last + half_spread
+
         highs = np.array([b.high for b in bars[-60:]], dtype=float)
         lows = np.array([b.low for b in bars[-60:]], dtype=float)
         closes = np.array([b.close for b in bars[-60:]], dtype=float)
@@ -250,19 +280,27 @@ class MarketDataHub:
         latest_atr = float(atr_vals[-1]) if len(atr_vals) else max(last * 0.01, 1e-4)
         change_pct = ((last - prev_close) / prev_close * 100.0) if prev_close > 0 else 0.0
         decimals = 4 if spec.asset_class == AssetClass.FOREX else 2
+        src = self._sources.get(spec.symbol, "simulated")
+        is_live = src not in {"simulated", "recorded"}
         return Quote(
             symbol=spec.symbol,
             asset_class=spec.asset_class,
-            bid=round(max(0.0001, last - half_spread), decimals),
-            ask=round(last + half_spread, decimals),
+            bid=round(float(bid), decimals),
+            ask=round(float(ask), decimals),
             last=round(last, decimals),
-            prev_close=round(prev_close, decimals),
+            prev_close=round(float(prev_close), decimals),
             change_pct=round(change_pct, 3),
             volume=last_bar.volume,
             atr=round(max(latest_atr, last * 0.002), 4),
             contract_multiplier=spec.contract_multiplier,
+            data_source=src,
+            is_live=is_live,
             timestamp=last_bar.timestamp,
         )
+
+    def live_quotes_count(self) -> int:
+        with self._lock:
+            return sum(1 for q in self._quotes.values() if q.is_live)
 
     def symbols(self) -> list[str]:
         with self._lock:
@@ -414,12 +452,14 @@ class MarketDataHub:
                 prev_close = bars[-1].close
                 sigma_bar = spec.annual_vol * np.sqrt(dt)
                 regime = np.sin((len(bars) + spec.seed_offset) / 24.0) * 0.4
-                ret = 0.00015 * regime + sigma_bar * (0.45 * shared_shock + 0.89 * float(rng.normal(0.0, 1.0)))
+                prev_ret = self._prev_rets.get(symbol, 0.0)
+                ret = 0.00015 * regime + 0.22 * prev_ret + sigma_bar * (0.45 * shared_shock + 0.85 * float(rng.normal(0.0, 1.0)))
+                self._prev_rets[symbol] = float(ret)
 
                 open_px = prev_close
                 close_px = max(0.01, open_px * float(np.exp(ret)))
-                wick_up = abs(float(rng.normal(0.0, sigma_bar * 0.65)))
-                wick_dn = abs(float(rng.normal(0.0, sigma_bar * 0.65)))
+                wick_up = abs(float(rng.normal(0.0, sigma_bar * 0.35)))
+                wick_dn = abs(float(rng.normal(0.0, sigma_bar * 0.35)))
                 high_px = max(open_px, close_px) * (1.0 + wick_up)
                 low_px = max(0.001, min(open_px, close_px) * (1.0 - wick_dn))
                 vol = round(spec.base_volume * max(0.3, 1.0 + abs(float(rng.normal(0.0, 0.35)))), 2)
@@ -437,6 +477,11 @@ class MarketDataHub:
                 if len(bars) > 1000:
                     del bars[: len(bars) - 1000]
 
+                self._sources[symbol] = "simulated"
+                self._live_bids.pop(symbol, None)
+                self._live_asks.pop(symbol, None)
+                self._prev_closes.pop(symbol, None)
+
                 if self.db is not None:
                     self.db.upsert_market_bars(symbol, "1h", [bar], source="recorded")
 
@@ -445,6 +490,145 @@ class MarketDataHub:
                 updated[symbol] = quote
 
             return updated
+
+    def replace_bars_from_live(
+        self,
+        symbol: str,
+        bars: list[Bar],
+        source: str,
+        live_price: Optional[float] = None,
+        bid: Optional[float] = None,
+        ask: Optional[float] = None,
+        prev_close: Optional[float] = None,
+    ) -> Optional[Quote]:
+        """Replace a symbol's bar history and live quote cleanly from a real external market feed."""
+        if not bars:
+            return None
+        with self._lock:
+            sym = symbol.upper()
+            spec = self._specs.get(sym)
+            if not spec:
+                return None
+
+            clean = sorted(bars, key=lambda b: b.timestamp)[-1000:]
+            self._bars[sym] = clean
+            self._sources[sym] = source
+
+            if bid is not None and bid > 0.0 and ask is not None and ask >= bid:
+                self._live_bids[sym] = float(bid)
+                self._live_asks[sym] = float(ask)
+            else:
+                self._live_bids.pop(sym, None)
+                self._live_asks.pop(sym, None)
+
+            if prev_close is not None and prev_close > 0.0:
+                self._prev_closes[sym] = float(prev_close)
+            else:
+                self._prev_closes.pop(sym, None)
+
+            if self.db is not None:
+                self.db.delete_market_bars_by_source(sym, "1h", ("recorded", "simulated"))
+                self.db.upsert_market_bars(sym, "1h", clean, source=source)
+
+            if live_price is not None and live_price > 0.0:
+                self.apply_live_quote(
+                    symbol=sym,
+                    last=live_price,
+                    bid=bid,
+                    ask=ask,
+                    prev_close=prev_close,
+                    source=source,
+                )
+
+            quote = self._build_quote(spec, self._bars[sym])
+            self._quotes[sym] = quote
+            self.last_live_sync_at = datetime.now(timezone.utc).isoformat()
+            return quote
+
+    def apply_live_quote(
+        self,
+        symbol: str,
+        last: float,
+        bid: Optional[float] = None,
+        ask: Optional[float] = None,
+        prev_close: Optional[float] = None,
+        volume: Optional[float] = None,
+        source: str = "yahoo",
+        timestamp: Optional[str] = None,
+    ) -> Optional[Quote]:
+        """Update live bid/ask/last quote & current hourly candle from external market telemetry without random drift."""
+        if last <= 0.0:
+            return None
+        with self._lock:
+            sym = symbol.upper()
+            spec = self._specs.get(sym)
+            if not spec:
+                return None
+
+            ts_str = timestamp or datetime.now(timezone.utc).isoformat()
+            try:
+                now_dt = datetime.fromisoformat(ts_str.replace("Z", "+00:00"))
+            except ValueError:
+                now_dt = datetime.now(timezone.utc)
+                ts_str = now_dt.isoformat()
+
+            self._sources[sym] = source
+            if bid is not None and bid > 0.0 and ask is not None and ask >= bid:
+                self._live_bids[sym] = float(bid)
+                self._live_asks[sym] = float(ask)
+            else:
+                self._live_bids.pop(sym, None)
+                self._live_asks.pop(sym, None)
+
+            if prev_close is not None and prev_close > 0.0:
+                self._prev_closes[sym] = float(prev_close)
+
+            bars = self._bars.setdefault(sym, [])
+            same_hour = False
+            if bars:
+                try:
+                    last_dt = datetime.fromisoformat(bars[-1].timestamp.replace("Z", "+00:00"))
+                    same_hour = (
+                        last_dt.year == now_dt.year
+                        and last_dt.month == now_dt.month
+                        and last_dt.day == now_dt.day
+                        and last_dt.hour == now_dt.hour
+                    )
+                except ValueError:
+                    same_hour = False
+
+            if bars and same_hour:
+                cur = bars[-1]
+                cur.high = round(max(cur.high, last), 4)
+                cur.low = round(min(cur.low, last), 4)
+                cur.close = round(float(last), 4)
+                if volume is not None and volume > 0.0:
+                    cur.volume = round(max(cur.volume, float(volume)), 2)
+                cur.timestamp = ts_str
+                persisted_bar = cur
+            else:
+                prev_px = bars[-1].close if bars else float(last)
+                new_bar = Bar(
+                    symbol=sym,
+                    timestamp=ts_str,
+                    open=round(prev_px, 4),
+                    high=round(max(prev_px, last), 4),
+                    low=round(min(prev_px, last), 4),
+                    close=round(float(last), 4),
+                    volume=round(float(volume), 2) if (volume is not None and volume > 0.0) else spec.base_volume,
+                )
+                bars.append(new_bar)
+                if len(bars) > 1000:
+                    del bars[: len(bars) - 1000]
+                persisted_bar = new_bar
+
+            if self.db is not None:
+                self.db.upsert_market_bars(sym, "1h", [persisted_bar], source=source)
+
+            quote = self._build_quote(spec, bars)
+            self._quotes[sym] = quote
+            self.last_live_sync_at = ts_str
+            return quote
 
     def set_synthetic_price(self, symbol: str, new_price: float) -> Optional[Quote]:
         """Inject an explicit market price tick (useful for testing & replay)."""

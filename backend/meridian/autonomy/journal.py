@@ -26,19 +26,21 @@ def _now_iso() -> str:
 class AutonomyConfig(BaseModel):
     """Tunable guardrails preventing churn, whipsaw reversals, and high-volatility oversizing."""
 
-    min_confidence: float = Field(default=0.65, ge=0.40, le=0.95)
+    min_confidence: float = Field(default=0.60, ge=0.40, le=0.95)
     flip_confidence: float = Field(default=0.74, ge=0.50, le=0.98)
-    min_hold_ticks: int = Field(default=6, ge=0, le=200)
-    cooldown_ticks: int = Field(default=8, ge=0, le=200)
+    min_hold_ticks: int = Field(default=5, ge=0, le=200)
+    cooldown_ticks: int = Field(default=6, ge=0, le=200)
     regime_filter_enabled: bool = True
-    consensus_required: bool = True
+    consensus_required: bool = False
     adaptive_sizing_enabled: bool = True
+    partial_tp_enabled: bool = True
+    loss_streak_breaker: bool = True
     auto_review_on_stop: bool = True
 
 
 TREND_STRATEGIES = {"momentum_breakout", "dual_ema_macd_trend"}
-REVERSION_STRATEGIES = {"mean_reversion_zscore", "vwap_microstructure", "stat_arb_pairs"}
-VOL_STRATEGIES = {"options_vol_surface"}
+REVERSION_STRATEGIES = {"mean_reversion_zscore", "stat_arb_pairs"}
+HYBRID_STRATEGIES = {"vwap_microstructure", "options_vol_surface"}
 
 
 def detect_market_regime(bars: list[Bar]) -> dict[str, Any]:
@@ -81,22 +83,28 @@ def regime_weight(strategy_id: str, regime: str, enabled: bool = True) -> float:
     if not enabled:
         return 1.0
     if regime == "high_vol":
-        return 0.90 if strategy_id in VOL_STRATEGIES else 0.82
+        return 0.94 if strategy_id in HYBRID_STRATEGIES else 0.85
     if regime == "trending":
         if strategy_id in TREND_STRATEGIES:
             return 1.18
+        if strategy_id in HYBRID_STRATEGIES:
+            return 1.08
         if strategy_id in REVERSION_STRATEGIES:
             return 0.65
         return 0.95
     if regime == "mean_reverting":
         if strategy_id in REVERSION_STRATEGIES:
             return 1.16
+        if strategy_id in HYBRID_STRATEGIES:
+            return 1.04
         if strategy_id in TREND_STRATEGIES:
             return 0.72
         return 1.0
     # choppy
     if strategy_id in REVERSION_STRATEGIES:
-        return 0.92
+        return 0.95
+    if strategy_id in HYBRID_STRATEGIES:
+        return 0.88
     if strategy_id in TREND_STRATEGIES:
         return 0.55
     return 0.80
@@ -182,6 +190,26 @@ class AutonomyAdvisor:
         self.strategies = strategies
         self.settings = settings
         self.ai = ai_router
+
+    def strategy_loss_streak(self, strategy_id: str) -> int:
+        """Count trailing consecutive net-losing trades for a strategy."""
+        recent = self.db.list_trade_journal(limit=12, strategy_id=strategy_id)
+        streak = 0
+        for row in recent:
+            if float(row.get("net_pnl", 0.0)) < 0.0:
+                streak += 1
+            else:
+                break
+        return streak
+
+    @staticmethod
+    def circuit_breaker_multiplier(streak: int) -> float:
+        """Throttle risk after >=2 consecutive losses (0.5x) and >=4 losses (0.25x)."""
+        if streak >= 4:
+            return 0.25
+        if streak >= 2:
+            return 0.50
+        return 1.0
 
     def strategy_performance_stats(self, strategy_id: str) -> tuple[float, float, float]:
         """Return Bayesian-smoothed (win_rate, payoff_ratio, size_multiplier) across all recorded history."""

@@ -21,6 +21,7 @@ def temp_settings(tmp_path: Path) -> Settings:
         autonomous=False,
         webhook_secret="meridian-test-secret",
         initial_capital=100_000.0,
+        market_data_mode="simulated",
     )
 
 
