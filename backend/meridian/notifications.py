@@ -39,6 +39,7 @@ class NotificationConfig(BaseModel):
     slack_webhook_url: str = ""
     ntfy_topic: str = ""
     ntfy_server: str = "https://ntfy.sh"
+    ntfy_token: str = ""
     alert_webhook_url: str = ""
     alert_webhook_secret: str = ""
 
@@ -101,10 +102,12 @@ class NotificationManager:
             telegram_chat_id=self._read_var("TELEGRAM_CHAT_ID"),
             discord_webhook_url=self._read_var("DISCORD_WEBHOOK_URL"),
             slack_webhook_url=self._read_var("SLACK_WEBHOOK_URL"),
-            ntfy_topic=self._read_var("NTFY_TOPIC"),
+            ntfy_topic=self._read_var("NTFY_TOPIC_URL") or self._read_var("NTFY_TOPIC"),
             ntfy_server=self._read_var("NTFY_SERVER", "https://ntfy.sh") or "https://ntfy.sh",
+            ntfy_token=self._read_var("NTFY_TOKEN"),
             alert_webhook_url=self._read_var("MERIDIAN_ALERT_WEBHOOK_URL"),
-            alert_webhook_secret=self._read_var("MERIDIAN_WEBHOOK_SECRET", self.settings.webhook_secret),
+            alert_webhook_secret=self._read_var("MERIDIAN_ALERT_WEBHOOK_SECRET")
+            or self._read_var("MERIDIAN_WEBHOOK_SECRET", self.settings.webhook_secret),
         )
         return self.config
 
@@ -197,13 +200,20 @@ class NotificationManager:
                 json_body={"text": f"*{prefix}*\n{message}"},
             )
         if channel == "ntfy":
-            base = self.config.ntfy_server.rstrip("/")
-            url = f"{base}/{self.config.ntfy_topic.lstrip('/')}"
+            topic = self.config.ntfy_topic.strip()
+            if topic.startswith(("http://", "https://")):
+                url = topic
+            else:
+                base = self.config.ntfy_server.rstrip("/")
+                url = f"{base}/{topic.lstrip('/')}"
             prio = "5" if severity in {"critical", "high"} else ("4" if severity == "warning" else "3")
+            headers = {"Title": prefix[:120], "Priority": prio, "Tags": event_type}
+            if self.config.ntfy_token:
+                headers["Authorization"] = f"Bearer {self.config.ntfy_token}"
             return await self._http_post(
                 url,
                 data=message.encode("utf-8"),
-                headers={"Title": prefix[:120], "Priority": prio, "Tags": event_type},
+                headers=headers,
             )
         if channel == "webhook":
             payload = {
